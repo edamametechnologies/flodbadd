@@ -126,31 +126,31 @@ The inheritance system supports complex hierarchical structures with circular de
 
 ### Inheritance Resolution Algorithm
 
-The system implements depth-first inheritance resolution with cycle detection:
+The system implements depth-first inheritance resolution with cycle detection.
+A whitelist already visited is skipped: a cycle terminates without an error,
+and a parent reached through two children contributes its endpoints once. A
+name that is not defined is an error.
 
 ```rust
 fn get_all_endpoints(&self, whitelist_name: &str, visited: &mut HashSet<String>) -> Result<Vec<WhitelistEndpoint>> {
-    if visited.contains(whitelist_name) {
-        return Err(anyhow!("Circular dependency detected in whitelist inheritance"));
-    }
-    
     visited.insert(whitelist_name.to_string());
-    
+
     let info = self.whitelists.get(whitelist_name)
         .ok_or_else(|| anyhow!("Whitelist not found: {}", whitelist_name))?;
-    
-    let mut endpoints = info.endpoints.clone();
-    
-    // Recursively collect from parent whitelists
-    if let Some(extends) = &info.extends {
-        for parent_name in extends {
-            let parent_endpoints = self.get_all_endpoints(parent_name, visited)?;
-            endpoints.extend(parent_endpoints);
+    let mut all_endpoints = info.endpoints.clone();
+    let extends = info.extends.clone();
+    drop(info);
+
+    // Recursively collect from the parent whitelists not visited yet
+    if let Some(extends) = extends {
+        for parent in extends {
+            if !visited.contains(&parent) {
+                visited.insert(parent.clone());
+                all_endpoints.extend(self.get_all_endpoints(&parent, visited)?);
+            }
         }
     }
-    
-    visited.remove(whitelist_name);
-    Ok(endpoints)
+    Ok(all_endpoints)
 }
 ```
 
@@ -222,32 +222,16 @@ non-conforming) and returns an error.
 Support for merging multiple whitelist sources:
 
 ```rust
-pub fn merge_custom_whitelists(json_a: &str, json_b: &str) -> Result<String> {
-    let whitelist_a: WhitelistsJSON = serde_json::from_str(json_a)?;
-    let whitelist_b: WhitelistsJSON = serde_json::from_str(json_b)?;
-    
-    // Combine whitelists with conflict resolution
-    let mut combined_whitelists = whitelist_a.whitelists;
-    
-    for whitelist_b_info in whitelist_b.whitelists {
-        if let Some(existing) = combined_whitelists.iter_mut()
-            .find(|w| w.name == whitelist_b_info.name) {
-            // Merge endpoints, avoiding duplicates
-            merge_whitelist_endpoints(existing, &whitelist_b_info);
-        } else {
-            combined_whitelists.push(whitelist_b_info);
-        }
-    }
-    
-    let merged = WhitelistsJSON {
-        date: chrono::Utc::now().format("%B %dth %Y").to_string(),
-        signature: None, // Re-signing required after merge
-        whitelists: combined_whitelists,
-    };
-    
-    serde_json::to_string(&merged).map_err(Into::into)
+impl Whitelists {
+    pub fn merge_custom_whitelists(json_a: &str, json_b: &str) -> Result<String> { /* see code */ }
 }
 ```
+
+Whitelists with the same `name` have their endpoints concatenated and
+deduplicated: two endpoints are the same when their domains, addresses, ports,
+protocol, AS fields, process and `unresolved_only` are equal (the description
+is not compared). `extends` comes from the first input that sets it, and
+`date` and `signature` are kept from the first JSON.
 
 ## Pattern Matching Implementation
 
@@ -257,53 +241,59 @@ The domain matching system supports sophisticated wildcard patterns:
 
 ```rust
 fn domain_matches(session_domain: Option<&str>, endpoint_domain: &Option<String>) -> bool {
-    let (Some(session_domain), Some(endpoint_domain)) = (session_domain, endpoint_domain.as_ref()) else {
-        return false;
-    };
-    
-    // Exact match
-    if session_domain == endpoint_domain {
-        return true;
+    match endpoint_domain {
+        Some(pattern) => session_domain
+            .map(|d| single_domain_matches(d, pattern))
+            .unwrap_or(false),
+        None => true, // no pattern: no constraint
     }
-    
-    // Wildcard patterns
-    if endpoint_domain.contains('*') {
-        return wildcard_match(session_domain, endpoint_domain);
-    }
-    
-    false
 }
 
-fn wildcard_match(domain: &str, pattern: &str) -> bool {
-    if pattern.starts_with("*.") {
+fn single_domain_matches(session_domain: &str, pattern: &str) -> bool {
+    // Case-insensitive
+    let domain = session_domain.to_lowercase();
+    let pattern = pattern.to_lowercase();
+
+    if pattern.contains('*') {
         // Prefix wildcard: *.example.com
-        let suffix = &pattern[2..];
-        return domain != suffix && 
-               domain.ends_with(suffix) && 
-               domain.len() > suffix.len() + 1 &&
-               domain.chars().nth(domain.len() - suffix.len() - 1) == Some('.');
-    }
-    
-    if pattern.ends_with(".*") {
+        if pattern.starts_with("*.") {
+            let suffix = &pattern[2..];
+            if domain == suffix {
+                return false;
+            }
+            return domain.ends_with(suffix)
+                && domain.len() > suffix.len()
+                && domain.as_bytes()[domain.len() - suffix.len() - 1] == b'.';
+        }
         // Suffix wildcard: example.*
-        let prefix = &pattern[..pattern.len() - 2];
-        return domain.starts_with(prefix) && 
-               (domain.len() == prefix.len() || 
-                domain.chars().nth(prefix.len()) == Some('.'));
-    }
-    
-    if let Some(star_pos) = pattern.find('*') {
+        if pattern.ends_with(".*") {
+            let prefix = &pattern[..pattern.len() - 2];
+            if domain.starts_with(prefix) {
+                if domain.len() == prefix.len() {
+                    return true;
+                }
+                if domain.len() > prefix.len() && domain.as_bytes()[prefix.len()] == b'.' {
+                    return true;
+                }
+            }
+            return false;
+        }
         // Middle wildcard: api.*.example.com
-        let (prefix, suffix) = pattern.split_at(star_pos);
-        let suffix = &suffix[1..]; // Remove the '*'
-        return domain.starts_with(prefix) && 
-                domain.ends_with(suffix) &&
-               domain.len() > prefix.len() + suffix.len();
+        if let Some(pos) = pattern.find('*') {
+            let (pre, suf_with) = pattern.split_at(pos);
+            let suf = &suf_with[1..];
+            return domain.starts_with(pre)
+                && domain.ends_with(suf)
+                && domain.len() > pre.len() + suf.len();
+        }
+        return false;
     }
-    
-    false
+    domain == pattern
 }
 ```
+
+An endpoint's `domains` list matches when any of its patterns does
+(`domains_match`); when `domains` is set, the single `domain` is not consulted.
 
 ### CIDR, IP List and IP Range Matching
 
@@ -326,68 +316,26 @@ pub async fn recompute_whitelist_for_sessions(
     whitelist_exceptions: &Arc<CustomRwLock<Vec<Session>>>,
     whitelist_conformance: &Arc<AtomicBool>,
     last_exception_time: &Arc<CustomRwLock<DateTime<Utc>>>,
-) {
-    let whitelist_name = whitelist_name_arc.read().await.clone();
-    
-    if whitelist_name.is_empty() {
-        return; // No whitelist configured
-    }
-    
-    let mut new_exceptions = Vec::new();
-    let mut conformance = true;
-    
-    // Evaluate only egress sessions (originating from self/local but not local-local) against the current whitelist
-    for session_entry in sessions.iter() {
-        let session_info = session_entry.value();
-        
-        // Skip if already marked as blacklisted (higher priority)
-        if session_info.criticality.contains("blacklist:") {
-            continue;
-        }
-        
-        let (is_conforming, reason) = is_session_in_whitelist(
-            session_info.dst_domain.as_deref(),
-            Some(&session_info.session.dst_ip.to_string()),
-            session_info.session.dst_port,
-            &session_info.session.protocol.to_string(),
-            &whitelist_name,
-            session_info.dst_asn.as_ref().map(|asn| asn.as_number),
-            session_info.dst_asn.as_ref().map(|asn| asn.country.as_str()),
-            session_info.dst_asn.as_ref().map(|asn| asn.owner.as_str()),
-            session_info.l7.as_ref().map(|l7| l7.process_name.as_str()),
-        ).await;
-        
-        // Update session whitelist state
-        let new_state = if is_conforming {
-            WhitelistState::Conforming
-        } else {
-            WhitelistState::NonConforming
-        };
-        
-        if let Some(mut entry) = sessions.get_mut(session_entry.key()) {
-            let info = entry.value_mut();
-            if info.is_whitelisted != new_state {
-                info.is_whitelisted = new_state;
-                info.whitelist_reason = reason;
-                info.last_modified = Utc::now();
-                
-                if !is_conforming {
-                    new_exceptions.push(session_entry.key().clone());
-                    conformance = false;
-                }
-            }
-        }
-    }
-    
-    // Update global state atomically
-    *whitelist_exceptions.write().await = new_exceptions;
-    whitelist_conformance.store(conformance, Ordering::Relaxed);
-    
-    if !conformance {
-        *last_exception_time.write().await = Utc::now();
-    }
-}
+) { /* see code */ }
 ```
+
+Each pass:
+
+1. Returns at once when no whitelist name is set and no custom whitelist is
+   loaded.
+2. Selects the sessions to evaluate: every session after the whitelist model
+   changed (update, custom load, reset), otherwise the sessions modified since
+   the previous pass or still in the `Unknown` state, plus the current
+   exceptions.
+3. Evaluates snapshots of them without holding locks. A session that is not
+   egress (`is_egress_session`) is marked conforming and leaves the
+   exceptions; an egress session goes through `is_session_in_whitelist`.
+4. Writes `is_whitelisted` (`Conforming` or `NonConforming`) and
+   `whitelist_reason` back, moving `last_modified` only when one of them
+   changed.
+5. Replaces the exception list and sets the conformance flag: `false` while
+   an exception remains (`last_exception_time` moves to now), `true`
+   otherwise.
 
 ## Cloud Model Integration
 
@@ -406,35 +354,47 @@ impl CloudSignature for Whitelists {
     }
 }
 
+// Condensed: logging and the revision counter are left out
 pub async fn update(branch: &str, force: bool) -> Result<UpdateStatus> {
-    LISTS.update(branch, force, |data| {
+    let status = LISTS.update(branch, force, |data| {
         let whitelist_info_json: WhitelistsJSON = serde_json::from_str(data)
             .with_context(|| "Failed to parse JSON data")?;
         Ok(Whitelists::new_from_json(whitelist_info_json))
-    }).await
+    }).await?;
+
+    // The flattened endpoints are stale and every session is evaluated again
+    ENDPOINT_CACHE.clear();
+    NEED_FULL_RECOMPUTE_WHITELIST.store(true, Ordering::SeqCst);
+    Ok(status)
 }
 
 pub async fn set_custom_whitelists(whitelist_json: &str) -> Result<(), anyhow::Error> {
+    // An empty string resets to the built-in lists
     if whitelist_json.is_empty() {
         LISTS.reset_to_default().await;
+        ENDPOINT_CACHE.clear();
+        NEED_FULL_RECOMPUTE_WHITELIST.store(true, Ordering::SeqCst);
         return Ok(());
     }
-    
-    let whitelist_result = serde_json::from_str::<WhitelistsJSON>(whitelist_json);
-    
-    match whitelist_result {
-        Ok(whitelist_data) => {
-            let whitelist = Whitelists::new_from_json(whitelist_data);
-            LISTS.set_custom_data(whitelist).await;
-            Ok(())
-        }
-        Err(e) => {
-            LISTS.reset_to_default().await;
-            Err(anyhow!("Error parsing custom whitelist JSON: {}", e))
-        }
-    }
+
+    // All or nothing: a JSON that fails the check leaves the current whitelists in place
+    let mut whitelist_data = parse_custom_whitelists(whitelist_json)
+        .map_err(|e| anyhow!("Refusing custom whitelist JSON: {:#}", e))?;
+
+    // Each whitelist is factorized before loading
+    whitelist_data.whitelists = whitelist_data.whitelists.into_iter()
+        .map(|info| Whitelists::factorize_whitelist(&info))
+        .collect();
+
+    LISTS.set_custom_data(Whitelists::new_from_json(whitelist_data)).await;
+    ENDPOINT_CACHE.clear();
+    NEED_FULL_RECOMPUTE_WHITELIST.store(true, Ordering::SeqCst);
+    Ok(())
 }
 ```
+
+While a custom whitelist is loaded, `update` is skipped unless forced
+(`UpdateStatus::SkippedCustom`).
 
 ## Usage Examples
 
@@ -447,8 +407,8 @@ use flodbadd::capture::FlodbaddCapture;
 async fn main() -> anyhow::Result<()> {
     let capture = FlodbaddCapture::new();
     
-    // Set a predefined whitelist
-    capture.set_whitelist("corporate_standard").await?;
+    // Set a predefined whitelist (a name that is not defined returns an error)
+    capture.set_whitelist("github").await?;
     
     // Or create a custom whitelist from current traffic
     let custom_whitelist = capture.create_custom_whitelists().await?;
@@ -503,15 +463,15 @@ mod tests {
 
 ### Caching and Optimization
 
-- **Endpoint Resolution Caching**: Inheritance chains are cached to avoid repeated computation
-- **Pattern Matching Optimization**: Common patterns are pre-compiled for faster matching
-- **Concurrent Access**: CustomDashMap provides lock-free concurrent access for high-throughput scenarios
+- **Endpoint Resolution Caching**: Inheritance chains are flattened once per whitelist name and cached to avoid repeated computation
+- **Single-flight Flattening**: Concurrent evaluations of a whitelist that is not cached yet wait for one flattening instead of repeating it
+- **Concurrent Access**: CustomDashMap provides sharded concurrent access for high-throughput scenarios; sessions are evaluated on snapshots, without holding its locks
 
 ### Memory Management
 
-- **Lazy Loading**: Only active whitelists are loaded into memory
-- **Automatic Cleanup**: Unused whitelist caches are periodically cleaned
-- **Incremental Updates**: Only modified sessions are re-evaluated during whitelist changes
+- **Lazy Flattening**: Every whitelist of the model is loaded; an `extends` chain is flattened the first time its whitelist is evaluated
+- **Cache Invalidation**: The endpoint cache is cleared when the model changes (update, custom load, reset), not on a timer
+- **Incremental Updates**: Between model changes only modified sessions and the current exceptions are re-evaluated; a model change triggers a full pass
 
 ## Security Considerations
 
@@ -568,7 +528,7 @@ mod tests {
 
 ### Common Issues
 
-1. **Inheritance Loops**: Check for circular dependencies in extends chains
+1. **Inheritance**: Check that every whitelist named in `extends` is defined: an undefined parent makes the whitelist impossible to evaluate, and every egress session is then non-conforming. A cycle in `extends` chains is tolerated
 2. **Pattern Syntax**: Verify wildcard patterns follow supported formats
 3. **Case Sensitivity**: Remember that protocols, countries, and owners are case-insensitive
 4. **CIDR Notation**: Ensure IP ranges use valid CIDR format

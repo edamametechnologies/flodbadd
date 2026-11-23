@@ -9,9 +9,9 @@
 //   sudo cargo test --features packetcapture --test l7_macos_libproc_test -- --nocapture
 //
 // Sudoers entry (if you prefer passwordless):
-//   %staff ALL=(ALL) NOPASSWD: /Users/flyonnet/.cargo/bin/cargo
+//   %staff ALL=(ALL) NOPASSWD: /Users/<you>/.cargo/bin/cargo
 //   # Or more precisely, allow the test binary:
-//   %staff ALL=(ALL) NOPASSWD: /Users/flyonnet/Programming/flodbadd/target/debug/deps/l7_macos_libproc_test-*
+//   %staff ALL=(ALL) NOPASSWD: /Users/<you>/<checkout>/flodbadd/target/debug/deps/l7_macos_libproc_test-*
 
 #![cfg(target_os = "macos")]
 

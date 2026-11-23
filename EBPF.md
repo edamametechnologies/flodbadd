@@ -10,12 +10,20 @@ now four distinct sensors sharing one object:
 |---|---|---|
 | L7 session attribution | 4 kprobes + 2 hash maps | `l7.rs` session resolution |
 | Process lifecycle stream | 3 `sched` tracepoints + ringbuf | `process_events.rs` ring |
-| Cross-process task access (BS-9) | `ptrace_may_access` kprobe, BPF-LSM fallback | `process_events.rs` ring |
+| Cross-process task access | `ptrace_may_access` kprobe, BPF-LSM fallback | `process_events.rs` ring |
 | Kernel-time egress intent | 4 cgroup `sock_addr` programs | `process_events.rs` ring |
 
-A fifth Linux kernel sensor ships with the same feature but is not BPF:
-`fim_fanotify.rs` uses fanotify for FIM writer attribution. It is documented
-here because it rides the `ebpf` feature set and joins the BPF exec stream.
+Two more Linux kernel sensors ship with the same feature but are not BPF.
+Both use fanotify, and both are documented here because they ride the `ebpf`
+feature set (its `nix` dependency):
+
+| Sensor | Mechanism | Consumer |
+|---|---|---|
+| FIM writer and creator attribution | Two fanotify groups, `fim_fanotify.rs` (needs `fim` as well) | `fim.rs` tiered attribution, `store_writers.rs` record |
+| Credential-open memory | fanotify `FAN_OPEN` marks plus an inotify creation watch, `credential_opens.rs` | `credential_opens::recent_for_pid` |
+
+The first also joins the BPF exec stream, to name a writer that has already
+exited.
 
 Everything except the L7 attribution path is fail-open and non-critical: a
 program that cannot load or attach logs at `debug!` and the stream is simply
@@ -47,6 +55,14 @@ context, where the same helper returns the kernel thread (`swapper/0`). The
 connect probes write `socket_to_process` keyed by the socket pointer;
 `tcp_set_state` reads that row back and only falls through to the current
 task when there is none.
+
+The kernel side cannot resolve an image. `process_info` carries the pid, the
+uid, a username formatted from the uid, and the connecting thread's `comm`,
+which also fills the path slot as a placeholder (and a worker thread's name
+is not the process's). While
+`/proc/<pid>` exists, `l7.rs` replaces name and path with the image from
+`/proc/<pid>/exe` (`enrich_ebpf_l7_from_proc`, a4be01b) and clears the path
+when the link cannot be read, rather than keep a thread name as a path.
 
 Connection lifetime (since 2026-09-29): on `TCP_CLOSE` the same probe
 deletes the `socket_to_process` row (also for a connect that never got
@@ -152,10 +168,38 @@ drains the ringbuf and pushes into the cross-platform ring in
 `src/process_events.rs` (macOS fills the same ring from Endpoint Security,
 Windows from the NT Kernel Logger).
 
+That ring is a bounded window, not a store. `PROCESS_EVENT_RING_MAX` is
+16,384 events (8,192 until 2027134, 2026-11-04); a full ring evicts its
+oldest entry, and a push never blocks: the ring lock is taken with a
+try-lock and an event that loses it is dropped. Both are counted (`evicted`,
+`dropped_locked` in `process_events::counters()`). Readers take
+`recent(limit)`, `since(since_ms, limit)` (the events at or after a
+timestamp, with the timestamp of the oldest event still held, for a consumer
+in another process that keeps a watermark; 8108961) or
+`latest_exec_image(pid)` (the in-place lookup the fanotify writer resolution
+uses). The per-minute coalescing of repeated task accesses belongs to the
+macOS sensor; here the in-kernel filters below are what bound the volume.
+
 Exec argv never crosses the kernel boundary. The consumer reads
 `/proc/<pid>/cmdline` at delivery time and stores only a SHA-256 digest plus
 the argument count (invariant I5). A process that is already gone yields
-`None`, which reads as unmeasured rather than empty.
+`None`, which reads as unmeasured rather than empty. An exec's `ppid` is the
+`proc_parent` row when the fork was seen after attach, else the parent in
+`/proc/<pid>/stat`.
+
+Exec and fork events carry `process_start_ms`, the process's start as the
+kernel records it, in milliseconds since the Unix epoch (cd07651). The
+consumer reads it at delivery through `process_events::process_start_ms(pid)`,
+the one function every sensor and every other reader of a live process
+shares. On Linux it adds the start ticks of `/proc/<pid>/stat` (field 22, at
+100 ticks a second) to `btime` of `/proc/stat`, which the reading process
+reads once. Unlike the event's own timestamp the start does not depend on when
+the event was delivered, and it stays the same across an exec, so a pid and a
+start together name one process. The boot time is in whole seconds and the
+kernel derives it from the current clock, so two processes reading the same
+start can differ by a second: compare with a tolerance of at least one. A
+process that is already gone yields `None`; exit, task-access and net-connect
+events leave the field unset.
 
 ### Tracepoint records are not layout-stable
 
@@ -164,8 +208,8 @@ the argument count (invariant I5). A process that is already gone yields
 `sched_process_exit` are not. Kernel 6.17 moved the fork comm fields to
 `__data_loc`, shrinking the record from 48 bytes to 24. A program that
 touches the context past the real record size is rejected at ATTACH time
-(`perf_event_set_bpf_prog` refuses `max_ctx_offset > record size`), so on the
-6.17 dogfood host fork and exit never fired at all and the failure surfaced
+(`perf_event_set_bpf_prog` refuses `max_ctx_offset > record size`), so on a
+6.17 kernel fork and exit never fired at all and the failure surfaced
 only as a `bpf_link_create failed` debug line.
 
 The fix (c5e2a44) is to stop hard-coding those offsets. The loader parses
@@ -177,7 +221,7 @@ direct context access, so there is no `max_ctx_offset` for the kernel to trip
 on, and they return early while `cfg->valid` is 0. Unreadable tracefs means
 no fork/exit stream, not a failed load.
 
-### Task access (BS-9)
+### Task access
 
 `ptrace_may_access(task, mode)` is the choke point for every cross-process
 memory primitive: `ptrace` attach, `process_vm_readv` / `writev`, and every
@@ -186,7 +230,9 @@ fires on the attempt, before the kernel decides, which is the half an
 observer wants: the attempt that Yama refuses is exactly the interesting one.
 
 Only the requester tgid, the target tgid, the mode bits and the target comm
-leave the kernel. The consumer resolves both images from `/proc`.
+leave the kernel. The consumer resolves both images from `/proc`, along with
+the requester's parent and real uid (on the wire the `uid` slot carries the
+mode word).
 
 Two in-kernel filters carry the design (6caca3c):
 
@@ -205,7 +251,10 @@ reading one's own `/proc/self/*` is not cross-process access.
 The wire field is `task_access_mode` (18d1134), not an overload of
 `argv_len`. The vocabulary is shared by all three platform backends: 1 READ
 (macOS `GET_TASK_READ`, Linux `PTRACE_MODE_READ`), 2 ATTACH (macOS `GET_TASK`
-control port, Linux `PTRACE_MODE_ATTACH`).
+control port, Linux `PTRACE_MODE_ATTACH`). `task_access_mode` keeps those two
+bits only (`mode & 0x3`); the raw PTRACE_MODE word, with its `_FSCREDS` /
+`_REALCREDS` / `_NOAUDIT` flags, rides beside it in `task_access_mask`
+(2216091).
 
 ### BPF-LSM is a fallback, never a second source
 
@@ -217,7 +266,7 @@ The loader attaches it **only** when the kprobe could not load or attach, and
 never alongside it (70848fb). The reason is ordering: LSM hooks run in
 `lsm=` boot-line order and stop at the first refusal, and `bpf` is last. An
 access that Yama or AppArmor denies therefore never reaches the BPF hook,
-while the kprobe still sees the attempt. Verified on the Lima VM booted with
+while the kprobe still sees the attempt. Verified on a Lima VM booted with
 `lsm=...,bpf`: the sibling `/proc/<pid>/mem` read Yama refuses is reported by
 the kprobe only. Loading an LSM program requires kernel BTF
 (`aya::Btf::from_sys_fs()`); without it there is no task-access stream.
@@ -226,14 +275,13 @@ the kprobe only. Loading an LSM program requires kernel BTF
 
 `cgroup/connect{4,6}` fires at `connect(2)` for TCP and connected UDP;
 `cgroup/sendmsg{4,6}` fires at every unconnected UDP send, DNS queries
-included. That is the "who asked for which destination" half of BS-5, and the
+included. That is the "who asked for which destination" record, and the
 attach point a future cgroup deny would return 0 from. All four return 1
 (allow).
 
 They attach to `/sys/fs/cgroup` as plain BPF links in `CgroupAttachMode::Single`.
 Links coexist with other links and with systemd's own cgroup programs; aya's
-link API rejects the allow-multi flag, so Single is the mode that works. (The
-C source comment still says allow-multi; the loader is authoritative.)
+link API rejects the allow-multi flag, so Single is the mode that works.
 
 Volume is bounded in the kernel by `net_intent_seen`, an LRU keyed on
 `(tgid, family, proto, port, addr)` that drops repeats inside a 1 second
@@ -254,36 +302,51 @@ protocol at 1, port (network order) at 2, 16-byte address at 4, comm at 20.
 Before it, Linux FIM used `notify` (inotify), which reports *what* changed
 but never *who*. The writer was resolved after the fact by running `lsof`
 against the path, which loses the race whenever the writer closes the file
-before the poll. That is the shape of every credential-drop trigger, and the
-security gate showed the consequence directly: `file_events` findings with a
-null writer, graded LOW, on ubuntu-arm64 on 2026-09-07.
+before the poll. That is the shape of a short script that writes a file and
+exits, and such writes reached consumers with no writer.
 
 fanotify delivers `FAN_MODIFY` / `FAN_CLOSE_WRITE` with the writer's pid and
-an open fd on the file, at kernel time.
+an open fd on the file, at kernel time. The module runs two notification
+groups over the same directories: the writer group, and since 562ef62
+(2026-11-05) a creation group in FID mode, described under "Creation group"
+below.
 
 | Property | Value |
 |---|---|
-| Init flags | `FAN_CLASS_NOTIF \| FAN_CLOEXEC`, notification class only, no permission events |
-| Mark mask | `FAN_MODIFY \| FAN_CLOSE_WRITE \| FAN_EVENT_ON_CHILD` |
-| Marking | Each FIM root and its subdirectories, breadth-first, no symlink following |
-| Mark cap | 4096, against a kernel default `max_user_marks` of 8192 per user |
-| Table | Path to writer, 60 s TTL, pruned when it reaches 50,000 entries |
-| Privilege | `CAP_SYS_ADMIN` |
+| Init flags, writer group | `FAN_CLASS_NOTIF \| FAN_CLOEXEC`, notification class only, no permission events |
+| Init flags, creation group | The same plus `FAN_REPORT_DFID_NAME` (Linux 5.9) |
+| Mark mask, writer group | `FAN_MODIFY \| FAN_CLOSE_WRITE \| FAN_EVENT_ON_CHILD` |
+| Mark mask, creation group | `FAN_CREATE \| FAN_ONDIR \| FAN_EVENT_ON_CHILD`; on a store directory also `FAN_DELETE \| FAN_MOVED_FROM \| FAN_MOVED_TO` |
+| Marking | Each FIM root, each published store root no FIM root covers, and their subdirectories, breadth-first, no symlink following |
+| Mark cap | 4096 directories, against a kernel default `max_user_marks` of 8192 per user; the start-time walk stops at 3584 and leaves 512 for directories created later |
+| Writer table | Path to writer, 60 s TTL, pruned when it reaches 50,000 entries |
+| Creator table | Created directory to its creator, 15 s TTL, same pruning bound |
+| Threads | `fim-fanotify` (writer group), `fim-fanotify-dir` (creation group) |
+| Privilege | `CAP_SYS_ADMIN`; the creation group also needs `CAP_DAC_READ_SEARCH` |
 
-Marks are per directory, so a directory created after startup would be
-invisible. The notify watcher closes that gap: on a `Create(Folder)` event it
-calls `fim_fanotify::remark_directory()` for the new path.
+Marks are per directory, so a directory created after startup is invisible
+until a mark lands on it. Two things put one there. The notify watcher calls
+`fim_fanotify::remark_directory()` on a directory-creation event, and
+`forget_directory()` on a directory removal: the kernel drops a mark with its
+inode, and the key left behind kept counting against the cap and stopped a
+directory created again at the same path from being marked again. And the
+creation group marks a new directory from the sensor thread itself, the
+moment the kernel reports it.
+
+The start-time walk does not spend the whole cap (eb69348). It is
+breadth-first over whatever already exists under a broad root, and it used to
+leave nothing for a directory created afterwards. `RUNTIME_MARK_RESERVE`
+(512) now stays out of its budget: within the walk's share any new directory
+is marked, and beyond it only a watch root or a directory at most two levels
+below one (`RESERVE_MAX_DEPTH`) takes a reserved mark.
 
 The table lives for the process, and `init()` is re-entrant: a FIM restart
-with other paths (the daemon starts the watcher with the default roots at
-startup since 2.0.0; the operator or the security gate restarts it with
-custom roots afterwards) marks the roots the table does not cover yet and
-logs `FIM fanotify writer attribution extended`. Until 2026-09-20 the second
-call returned at once, so every root added by a restart resolved its writers
-by `lsof` only: the posture gate's `package_install_lifecycle` scenario, a
-one-second open/write/close loop under `~/.cursor/rules`, produced no
-attributed event on either ubuntu leg from the moment the startup pass
-began marking the default roots first.
+with other paths (a host may start the watcher with its default roots and
+restart it with custom roots afterwards) marks the roots the table does not
+cover yet and logs `FIM fanotify writer attribution extended`. Until
+2026-09-20 the second call returned at once, so every root added by a restart
+resolved its writers by `lsof` only: a one-second open/write/close loop under
+such a root produced no attributed event.
 
 The reader thread resolves the event path by reading
 `/proc/self/fd/<event fd>` and skips events whose pid is its own. Writer
@@ -296,18 +359,183 @@ image resolution is three steps, in order:
 Step 3 is the cross-sensor join that actually closes the race. A
 `sh -c 'echo secret > file'` writer is gone before the reader thread wakes,
 so procfs has nothing; the `sched_process_exec` event for that pid still
-carries the image path.
+carries the image path. The lookup, `process_events::latest_exec_image()`,
+searches the ring in place, newest first (e76fb5b): copying the ring out for
+every such event held its lock long enough to drop the sensor's pushes.
 
 `fim::kernel_table_attribution()` reads this table as Tier 1, the same slot
-Endpoint Security occupies on macOS and ETW FileIo on Windows. Tier 2 is the
-in-memory `lsof` cache, Tier 3 the live `lsof` probe.
+Endpoint Security occupies on macOS and ETW FileIo on Windows. Tier 1b, Linux
+only, is the inferred creator described below:
+`best_effort_process_attribution()` asks it when the event is translated, and
+the later backfill asks the exact table only. Tier 2 is the in-memory `lsof`
+cache, Tier 3 the live `lsof` probe. That probe is bounded (2412358): one
+`lsof` gets 2 s, and after an overrun none is run for 600 s.
 
 Unlike the macOS and Windows tables, the fanotify table needs no watch-root
 confinement. ES and ETW sessions see every file event on the machine, so both
 guard their insert with `fim_attribution::is_attributable()` to avoid filling
 the table with rows that expire unread. fanotify is mark-based: the kernel
-only delivers events for directories that were explicitly marked, which are
-by construction the FIM roots.
+only delivers events for what was explicitly marked, which is by construction
+the FIM roots and the published store roots.
+
+### Creation group
+
+A mark that arrives through inotify and the notify watcher lands after the
+files a process writes in the millisecond it creates their directory. Those
+first files reached FIM with no writer. The creation group closes that window
+from the kernel side.
+
+It is a second fanotify group in FID mode (`FAN_REPORT_DFID_NAME`), marked
+for `FAN_CREATE | FAN_ONDIR` on every directory the writer group marks. Its
+events carry no fd: each carries the parent directory's file handle and the
+new name, which the module parses by hand from the `fanotify_event_info_fid`
+record and resolves with `open_by_handle_at` against an open handle it keeps
+per watch root. Then, for each creation:
+
+- **A directory** is marked at once in both groups, with up to 64
+  subdirectories that already exist in it (`CREATED_SUBTREE_MARKS`: the ones
+  made in the race before the mark), under the reserve rules above. Its
+  creator goes into the creator table.
+- **A file** names its creator exactly: the entry goes into the writer table,
+  as a write would.
+
+`get_inferred_creator_attribution(path)` covers the file no mark caught. It
+walks up from the path, at most eight levels and never to a watch root, and
+returns the creator of the nearest directory the group saw created, provided
+that was within `CREATOR_TTL` (15 s). FIM consults it after the exact table
+and sets `writer_inferred` on the event, so a consumer can tell an inferred
+writer from a measured one. The TTL is short on purpose: past it a write in
+that directory is somebody's, not the creator's by assumption.
+
+The group fails open in three ways, and its counters say which:
+
+| Condition | Effect | Evidence |
+|---|---|---|
+| The kernel refuses FID mode (before 5.9) | No creation group | `creation_group_active()` is false; `FIM fanotify directory-creation group unavailable` at info |
+| The kernel refuses the FID marks (a filesystem without file handles) | Group inert on that root | `creation_marks_total()` stays 0; `creation_mark_failures()` counts, with the last errno |
+| `open_by_handle_at` is refused (no `CAP_DAC_READ_SEARCH`, as under a Docker container's default capabilities) | Creations reported but not resolved | `creation_unresolved_total()` counts, with the last errno; one info line |
+
+In every case the writer table works as it did before the group existed: new
+directories are marked from the notify watcher only.
+
+### Store-writer record
+
+Both groups also feed `src/store_writers.rs` (3f348ac, 9adb115). A store is a
+set of directories an application keeps one file per unit of work in; the
+file monitor publishes the stores when it starts and withdraws them when it
+stops. While they are published the record keeps, per store file and within
+fixed bounds, the processes that operated on it (pid, kernel start, the
+operations as a bit mask, first and last time), the creation the sensor saw,
+and what each store vouches for (its gaps, its directories without a watch,
+lost events). It holds what the sensors reported and never opens a file.
+Endpoint Security and the ETW FileIo session feed the same record on the
+other platforms.
+
+What fanotify contributes:
+
+- The writer group reports a write with the file's size and its (device,
+  inode), as the event's descriptor gives them.
+- The creation group reports a file's creation and, on store directories, a
+  removal and both ends of a move, each with the process that made it. A
+  store root's parent is marked for removals and moves too, so the root
+  itself renamed or removed is reported.
+- Each store file is marked itself (an inode mark) in both groups:
+  `FAN_MODIFY | FAN_CLOSE_WRITE` in the writer group, `FAN_ATTRIB` in the
+  creation group. A write through another name of the file, and a change of
+  its attributes or of its number of names, then reach the record under the
+  store path. At most 2,048 files hold such a mark (`MAX_STORE_FILE_MARKS`);
+  a file past the bound, a refused mark and a symbolic link are recorded as a
+  file without a mark.
+- A table entry never stands for a mark. The store-file mark is added again
+  on every operation (`FAN_MARK_ADD` is idempotent), and an entry is used
+  only while its path still names that inode.
+- A store root that does not exist yet is awaited (`await_roots()`): the
+  nearest existing directory above it is marked for creations only, then each
+  directory created on the way, and the root, once created, is marked with
+  what is already in it.
+- A directory created in a store, or moved into one, is marked and walked;
+  the window before its mark is recorded as a gap of the store. A directory
+  removed or moved away marks the records below it.
+- A queue overflow in either group (`FAN_Q_OVERFLOW`) is reported as lost
+  events. While stores are published each group also records up to when it
+  had read every queued event; it then waits with a 500 ms poll instead of
+  blocking in the read.
+
+`store_writers::sensor()` reports this sensor as `fanotify`: active when the
+table runs, and delivering entry events (creations, removals and moves with
+their process) only while the creation group runs and holds at least one FID
+mark.
+
+## Credential-open sensor via fanotify
+
+`src/credential_opens.rs`, added in 980e253.
+
+The open-file poll only sees a credential file while it is held open. A
+process that reads a key and closes it within microseconds is never caught
+holding it. The kernel sees the open, so this module remembers, per process,
+which credential files it opened recently, after the descriptor is closed.
+The table is cross-platform (macOS records from a dedicated Endpoint Security
+client, Windows from the ETW FileIo session); the Linux backend is a fanotify
+group of its own, compiled with the `ebpf` feature and started by
+`credential_opens::start()` when a capture starts.
+
+Only the cold set is covered: the catalog labels whose files are opened
+rarely enough to take a notification per open, read from the published
+sensitive-paths catalog (`sensitive-paths-db.json::credential_opens`:
+`cold_labels`, the token files in `cold_files`, less the `hot_subpaths`).
+Files that are opened continuously stay on the open-file poll.
+
+| Property | Value |
+|---|---|
+| Init flags | `FAN_CLASS_NOTIF \| FAN_CLOEXEC`, notification class only |
+| Mark mask | `FAN_OPEN \| FAN_EVENT_ON_CHILD` |
+| Homes | The non-hidden entries of `/home`, plus `/root` and `$HOME`, at most 64 |
+| Marking | Each cold location under each home and its subdirectories (breadth-first, 64 directories per root, no symlink following); one that does not exist yet contributes its parent, so it is seen when it appears |
+| Mark cap | 512 directories, from at most 1,024 watch prefixes |
+| Table | One slot per (pid, path) holding the time of the last open; 32 paths per pid, 4,096 pids; TTL `credential_opens.open_ttl_secs` (900 s in the embedded catalog) |
+| Threads | `credential-open-fanotify` (reader), `credential-open-dirwatch` (inotify), `credential-open-remark` (periodic pass) |
+| Privilege | As the FIM writer group (`CAP_SYS_ADMIN`) |
+
+A mark lives on an inode, and the kernel drops it when the directory is
+deleted. Two mechanisms put it back (2027134):
+
+- **Every pass adds every mark again.** A pass runs every 60 s
+  (`REMARK_INTERVAL`). `FAN_MARK_ADD` on a marked inode changes nothing, so
+  the pass does not skip a directory whose (device, inode) is unchanged. It
+  used to, and a filesystem can hand a freed inode number straight back to
+  the next directory created under the same name (reproduced on ext4, kernel
+  6.8): a credential directory deleted and created again kept its identity,
+  the sensor believed it marked, the kernel held no mark, and the directory
+  stayed unwatched for the life of the process. An inode identity is never
+  proof that a mark is still there.
+- **A directory creation re-marks at once.** An inotify instance watches the
+  homes, each prefix's parent and every marked directory for
+  `IN_CREATE | IN_MOVED_TO` on directories. A directory appearing in one of
+  them triggers a pass 200 ms later (`CREATION_SETTLE`, so the
+  subdirectories of a `mkdir -p` exist too). Without inotify the periodic
+  pass runs alone.
+
+`mark_action()` names what a pass does with a directory: `New` (never marked:
+takes a mark while the budget of 512 lasts), `Renew` (another identity under
+the same path: marked whatever the budget) and `Refresh` (the same identity:
+marked again all the same).
+
+A pass is planned before it marks. The watch prefixes are resolved with one
+listing per directory (67ed301): each path component is matched
+case-insensitively against what is on disk, and every pattern of a home reads
+the same listing. Each directory is then planned once however many prefixes
+reach it (94327f6); most missing prefixes of a home fall back to the home
+itself, which used to be walked and marked again for each of them.
+
+The reader resolves the opened path from `/proc/self/fd/<event fd>`, the
+image from `/proc/<pid>/exe` and the uid from `/proc/<pid>/status`, then calls
+`record_open()`, which keeps cold-set paths only and drops the sensor's own
+pid and its own image. `recent_for_pid(pid, process_path)` returns what a
+process opened within the TTL, newest first; when the caller knows the image
+it must match the one that did the opens, so a reused pid inherits nothing.
+As with the process-event ring, a record that meets a contended table is
+dropped and counted (`credential_opens::counters()`) rather than blocking the
+sensor thread, and nothing is written to disk.
 
 ## FIM watch roots (657ee49)
 
@@ -315,12 +543,11 @@ Not an eBPF change, but the same subsystem and the most expensive failure in
 this file's history.
 
 In CI mode the FIM watch list fell back to `std::env::current_dir()` when
-`GITHUB_WORKSPACE` was unset. The systemd-started runner-protection daemon has
-cwd `/`, so it watched the whole filesystem recursively. The inotify walk went
-through `/proc` and `/sys` and never finished: 28,551 watches after five
-hours and still adding, with bookkeeping growing roughly 40 MB per minute,
-reaching 17-24 GB RSS in 6-8 hours on the Azure runners until the kernel
-OOM-killed the GitHub runner service during the 1.8.4 release on 2026-09-03.
+`GITHUB_WORKSPACE` was unset. A daemon started by systemd has cwd `/`, so it
+watched the whole filesystem recursively. The inotify walk went through
+`/proc` and `/sys` and never finished: 28,551 watches after five hours and
+still adding, with bookkeeping growing roughly 40 MB per minute, reaching
+17-24 GB RSS in 6-8 hours until the kernel's OOM killer ended it.
 
 Two independent guards now exist:
 
@@ -334,11 +561,16 @@ Two independent guards now exist:
 - `FimWatcher::start()` independently refuses a recursive watch on a root or
   top-level system tree whatever the caller passed, and logs the refusal.
 
-The forbidden-root list is platform-neutral by design: it carries the Unix
-trees (`/bin`, `/proc`, `/sys`, `/usr`, `/var`, the macOS `/Applications`,
-`/Library`, `/System`, `/Users`, `/Volumes`, `/private`) and the Windows drive
-roots (`C:\`, `C:\Windows`, `C:\Program Files`, `C:\Program Files (x86)`,
-`C:\Users`). `/tmp` and `/var/tmp` are not in the list and stay watchable.
+The forbidden-root list is published data, not code (d17783c): it is read
+from the sensitive-paths catalog
+(`sensitive-paths-db.json::fim_forbidden_watch_roots`, with the embedded
+snapshot as fallback), which carries one list per platform family. Windows
+reads `windows` (the drive roots: `C:\`, `C:\Windows`, `C:\Program Files`,
+`C:\Program Files (x86)`, `C:\Users`); every other platform reads `unix`
+(`/bin`, `/proc`, `/sys`, `/usr`, `/var` and the other top-level Unix trees,
+plus the macOS `/Applications`, `/Library`, `/System`, `/Users`, `/Volumes`,
+`/private`). The filesystem root is refused whatever the list says. `/tmp`
+and `/var/tmp` are not in the list and stay watchable.
 
 ## RLIMIT_MEMLOCK before load (ab753b8)
 
@@ -346,8 +578,7 @@ roots (`C:\`, `C:\Windows`, `C:\Program Files`, `C:\Program Files (x86)`,
 `Ebpf::load()`. On kernels below 5.11, and in locked-down containers, BPF map
 memory is charged against `RLIMIT_MEMLOCK`, whose default makes
 `BPF_MAP_CREATE` fail with `EPERM`. The visible symptom was
-`failed to create map 'socket_to_process' with code -1`, a Sentry issue with
-23,000 events across production hosts on 1.4.1 through 1.8.3.
+`failed to create map 'socket_to_process' with code -1` (1.4.1 through 1.8.3).
 
 Failing to raise the limit is not itself fatal; the load below reports the
 real outcome.
@@ -355,8 +586,8 @@ real outcome.
 The same commit demoted the load failure from `error!` to `warn!`. An eBPF
 load or kprobe failure is an environment limitation: capture degrades to the
 non-eBPF L7 path and the `Disabled: ...` status is surfaced to the operator.
-At `error!` it was producing one Sentry event per process start on every
-affected host.
+At `error!` it produced one error report per process start on every affected
+host.
 
 ## Build
 
@@ -368,10 +599,16 @@ flodbadd = { version = "*", features = ["packetcapture", "ebpf"] }
 ```
 
 `ebpf = [ "aya", "bytemuck", "nix", "l7_ebpf_program" ]`. `aya` 0.13,
-`bytemuck` (map key/value `Pod` impls) and `nix` (with `user`, `resource` and
-`fanotify`) are declared under
+`bytemuck` (map key/value `Pod` impls) and `nix` (with `user`, `resource`,
+`fanotify` and `inotify`) are declared under
 `cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))`.
 aya does not support 32-bit, so those are the two supported architectures.
+
+The feature alone compiles the two BPF loaders and the Linux backend of
+`credential_opens` (which a capture starts, so in practice with
+`packetcapture`). `fim_fanotify` needs `fim` as well
+(`cfg(all(target_os = "linux", feature = "fim", feature = "ebpf"))`); without
+`fim` there is no watcher for it to attribute for.
 
 ### Toolchain
 
@@ -431,8 +668,9 @@ that produces the objects the crate actually embeds.
 | Kernel (`proc_events` ringbuf) | 5.8 (`BPF_MAP_TYPE_RINGBUF`) |
 | Kernel (cgroup links) | 5.7 |
 | BPF-LSM | `CONFIG_BPF_LSM`, `bpf` present in the `lsm=` boot line, and kernel BTF at `/sys/kernel/btf/vmlinux` |
-| fanotify | `CAP_SYS_ADMIN` |
-| Privileges | root, or `CAP_BPF` + `CAP_SYS_ADMIN` |
+| fanotify (FIM writer group, credential opens) | `CAP_SYS_ADMIN` |
+| fanotify (FIM creation group) | Kernel 5.9 (`FAN_REPORT_DFID_NAME`), a filesystem that gives file handles, `CAP_DAC_READ_SEARCH` for `open_by_handle_at` |
+| Privileges | root, or `CAP_BPF` + `CAP_SYS_ADMIN`; while `unprivileged_bpf_disabled` is 1 or 2 the loader preflight accepts root only |
 | Kernel config | `CONFIG_BPF=y`, `CONFIG_BPF_SYSCALL=y` |
 
 ### Loader preflight
@@ -491,6 +729,11 @@ services:
       - seccomp:unconfined
 ```
 
+The fanotify creation group needs `DAC_READ_SEARCH` on top of that list
+(Docker's default capabilities lack it too) and a filesystem that gives file
+handles. Without them it is inert and everything else works; see "Creation
+group".
+
 ## Failure behaviour
 
 Failure is layered, and the layers are not equivalent.
@@ -506,9 +749,12 @@ breaks.
 **Fail-open (stream absent).** Everything added in 2026. The connect probes,
 the three tracepoints, `proc_tp_cfg` installation, the task-access kprobe and
 its LSM fallback, the four cgroup programs, the ringbuf consumer thread, and
-fanotify: each logs at `debug!` (fanotify at `info!`) and leaves its stream
-absent. Consumers see that through the `process_events` counters, or through
-fanotify simply having no table and FIM reverting to `lsof`.
+the fanotify sensors: each logs at `debug!` (fanotify at `info!`) and leaves
+its stream absent. Consumers see that through the `process_events` counters,
+through fanotify simply having no table and FIM reverting to `lsof`, through
+the creation group's own counters (`creation_marks_total`,
+`creation_mark_failures`, `creation_unresolved_total`), or through
+`credential_opens::recent_for_pid` reading nothing.
 
 ### Status string
 
@@ -534,8 +780,7 @@ Each figure below comes from a named source. Nothing here is estimated.
 | Figure | What it measures | Source |
 |---|---|---|
 | 26,000 events/s | Feedback loop from the consumer's own `/proc/<pid>/exe` readlinks re-entering `ptrace_may_access`, without the self-tgid filter | 6caca3c bring-up |
-| 23,000 Sentry events | `failed to create map 'socket_to_process' with code -1` across production hosts, 1.4.1 through 1.8.3 | Sentry, ab753b8 |
-| 28,551 watches, 17-24 GB RSS in 6-8 h | Recursive inotify walk from cwd `/` on the Azure runners | 657ee49, 1.8.4 release 2026-09-03 |
+| 28,551 watches, 17-24 GB RSS in 6-8 h | Recursive inotify walk from cwd `/` on CI hosts | 657ee49 |
 | 10 reads -> 10 events, 0 evictions | Task-access probe fidelity, 10 sibling `/proc/<pid>/mem` reads | Lima VM, kernel 6.8, 6caca3c |
 | 4 programs attached, NTP/DNS/HTTPS observed with pid and image | cgroup net-intent bring-up | Lima VM, 70848fb |
 | 1 event/s per flow | Net-intent LRU ceiling per `(tgid, family, proto, port, addr)` | `NET_INTENT_WINDOW_NS`, by construction |
@@ -554,7 +799,7 @@ For the full per-platform benchmark tables, see L7.md.
 ### eBPF not loading
 
 ```
-[l7_ebpf] Failed to load eBPF object: no BTF parsed for object
+Failed to load eBPF program: ... no BTF parsed for object
 ```
 
 BTF was stripped from the object. Check that nothing runs `llvm-strip -g` on
@@ -583,7 +828,8 @@ target function, or SELinux/AppArmor blocking BPF. In order:
 4. For containers, `--privileged` or the capability set above.
 5. SELinux: `ausearch -m avc -ts recent`.
 
-`make ebpf_setup` performs steps 2 and 3 plus the bpffs mount.
+`make ebpf_setup` performs steps 2 and 3 plus the bpffs mount, and sets
+`kernel.unprivileged_bpf_disabled=0` and `net.core.bpf_jit_enable=1`.
 
 ### Process info shows "swapper/0"
 
@@ -618,8 +864,34 @@ refused. All four programs are optional and log at debug.
 
 `FIM fanotify writer attribution unavailable: ...` at info level means no
 `CAP_SYS_ADMIN` or no fanotify; attribution falls back to `lsof` with the
-race it always had. `directory mark cap (4096) reached` means deeper
-directories under the watch roots are `lsof`-attributed only.
+race it always had. `directory walk budget (3584 of 4096 marks) reached` at
+warn level means the root it names and deeper directories under the watch
+roots are `lsof`-attributed only; the other 512 marks stay reserved for
+directories created later.
+
+### Writers missing or inferred in new directories
+
+`FIM fanotify directory-creation group unavailable: ...` (kernel before 5.9)
+or `a directory-creation record could not be resolved (open_by_handle_at: ...)`
+(no `CAP_DAC_READ_SEARCH`, typically a container), both at info level, mean
+the creation group is off or inert. New directories are then marked from the
+notify watcher only, and the first files of a directory created after start
+can reach FIM without a writer. `creation_marks_total()` at 0 with
+`creation_mark_failures()` counting is the third case: a filesystem that
+refuses FID marks.
+
+An event with `writer_inferred` set is not a fault of this sensor. Here it
+means the file landed before its directory's mark and the directory's creator
+was named instead; the `lsof` tier sets the same flag for the holder of a
+directory.
+
+### Closed credential reads are not remembered
+
+`credential-open fanotify unavailable: ...` at info level means fanotify
+could not be initialised; nothing is recorded and `recent_for_pid` reads
+empty. `no inotify for directory creations` means a credential directory
+created later is picked up by the 60 s pass only. The sensor starts with the
+capture: a process that never starts one never starts it.
 
 ### Map lookups return None
 
@@ -633,7 +905,8 @@ directories under the watch roots are `lsof`-attributed only.
 ## Testing
 
 ```bash
-# Full Linux suite with eBPF (sets up debugfs, bpffs, sysctls first)
+# Full Linux suite with eBPF and FIM (sets up debugfs, bpffs, sysctls first),
+# then the ignored fanotify end-to-end tests, all as root
 make linux_test
 
 # Same without the feature, for comparison
@@ -648,9 +921,31 @@ cargo test --features packetcapture,ebpf --test ebpf_l7_integration_test -- --no
 cargo test --features packetcapture,ebpf --test dns_ebpf_integration_test -- --nocapture
 cargo test --features packetcapture,ebpf --test ipv6_ebpf_test -- --nocapture
 
-# fanotify end-to-end, needs root, ignored by default
-sudo -E cargo test --features fim,ebpf -- --ignored fanotify
+# fanotify end-to-end, needs root, ignored by default; serial, because the
+# table is one per process (this is the second command of make linux_test)
+sudo -E cargo test --features packetcapture,asyncpacketcapture,ebpf,fim --lib -- --ignored fanotify --nocapture --test-threads=1
+
+# credential-open re-mark, needs root, ignored by default, not run by make
+sudo -E cargo test --features ebpf credential_directory -- --ignored
 ```
+
+The Makefile recipes and `tests/ebpf_test.sh` do not rely on `sudo -E` alone
+for the root cargo (77554c5, 20cf1bf): they pass `HOME`, `RUSTUP_HOME`,
+`CARGO_HOME` and the caller's active `RUSTUP_TOOLCHAIN` through `env`
+(`ROOT_CARGO_ENV` in the Makefile). On an image without a default toolchain,
+rustup under root otherwise has no version of cargo to run.
+
+The root tests run where their sensor can and skip, with a message, where it
+cannot (3f1242b, 289948e, 0d53f37).
+`a_file_written_into_a_directory_just_created_is_attributed_to_its_creator`
+returns early when the creation group is unavailable, when every FID mark was
+refused, when the creation records could not be resolved, or when `python3`
+is not installed (its writer is a `python3` process).
+`fanotify_feeds_the_store_writer_record` returns early without a running
+creation group or without a FID mark; where the group runs but cannot resolve
+its records, the writer half is still asserted and the creation half skipped.
+A container with Docker's default capabilities takes the unresolved-record
+skip.
 
 ### Diagnostics
 
@@ -676,9 +971,8 @@ make lima_shell
 make lima_status
 ```
 
-`LIMA_VM_NAME` defaults to `ebpf-test`; the workspace VM used for the 2026
-bring-up validations is `core-ebpf-test`, passed as
-`make lima_test LIMA_VM_NAME=core-ebpf-test`. Alternative guest images:
+`LIMA_VM_NAME` defaults to `ebpf-test`; to use a VM of another name, pass it
+(`make lima_test LIMA_VM_NAME=<name>`). Alternative guest images:
 `Lima.ubuntu2004-test.yml`, `Lima.ubuntu2204-test.yml`,
 `Lima.alpine-test.yml`, `Lima.alpine315-test.yml`.
 
@@ -700,7 +994,9 @@ flodbadd/
 │   ├── l7_ebpf.rs              # aya loader, attach sequence, ringbuf consumer
 │   ├── dns_ebpf.rs             # aya loader for the DNS object
 │   ├── process_events.rs       # Cross-platform process-event ring (I5 argv digest)
-│   ├── fim_fanotify.rs         # Linux FIM writer attribution
+│   ├── fim_fanotify.rs         # Linux FIM writer and creator attribution, store-writer feed
+│   ├── credential_opens.rs     # Credential-open table; Linux fanotify backend
+│   ├── store_writers.rs        # Per-file process record for the published stores
 │   ├── fim.rs                  # Watch roots, tiered attribution
 │   └── capture.rs
 ├── examples/
@@ -718,6 +1014,7 @@ flodbadd/
 - `CAP_BPF` (5.8+) for the BPF syscall subset.
 - `CAP_PERFMON` may be required for perf_event-based kprobes.
 - `CAP_SYS_ADMIN` for fanotify.
+- `CAP_DAC_READ_SEARCH` for the fanotify creation group (`open_by_handle_at`).
 
 ### Observe only
 
@@ -727,12 +1024,19 @@ them can deny anything today. The attach points were chosen so that a future
 enforce mode has somewhere to live (`ptrace_access_check` returning `-EPERM`,
 `cgroup/connect*` returning 0), but that is not what ships.
 
+The fanotify groups are notification class (`FAN_CLASS_NOTIF`) with no
+permission events: they never hold up an open, a write or a creation.
+
 ### Data leaving the kernel
 
 The task-access hook exports only the requester tgid, the target tgid, the
 PTRACE_MODE bits and the target's 16-byte comm. Image paths are resolved in
 userspace from `/proc`. Raw argv never enters the process-event ring, only a
 SHA-256 digest and the argument count.
+
+The fanotify sensors keep what happened to a file, never what is in it:
+paths, pids, process images, times, and for store files a size and a
+(device, inode). All of it is in memory only.
 
 ### Kernel lockdown
 

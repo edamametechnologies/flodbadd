@@ -1,67 +1,173 @@
 # Flodbadd Architecture
 
-Network visibility and traffic analysis library powering the EDAMAME security platform.
+Host visibility library powering the EDAMAME security platform: network
+sessions, the processes behind them, and what those processes do to files and
+to each other.
 
 ## Overview
 
-Flodbadd transforms raw network packets into enriched, security-aware sessions and applies multiple layers of analysis:
+Flodbadd has two halves that share one process table.
 
-1. **Packet Capture** - Platform-specific capture (pcap/Npcap/eBPF)
+The network half transforms raw packets into enriched, security-aware sessions:
+
+1. **Packet Capture** - pcap on Linux and macOS, Npcap on Windows
 2. **Session Reconstruction** - Stateful TCP/UDP tracking with Zeek-style history
-3. **Security Analysis** - Whitelists, blacklists, ML anomaly detection
-4. **Intelligence Enrichment** - ASN, DNS, mDNS, process attribution
-5. **File Integrity Monitoring** - Cross-platform filesystem change detection (feature: `fim`)
+3. **Intelligence Enrichment** - ASN, DNS, TLS SNI, mDNS, process attribution
+4. **Security Analysis** - Whitelists, blacklists, ML anomaly detection
+
+The host half observes the kernel through one sensor per desktop platform
+(eBPF and fanotify on Linux, Endpoint Security on macOS, Event Tracing for
+Windows) and turns what it delivers into:
+
+5. **Session-to-process attribution** - which process owns a session, with its lineage
+6. **File Integrity Monitoring** - file events with the writing process attached (feature: `fim`)
+7. **A process-event stream** - exec, fork, exit and cross-process memory access
+8. **Credential-open and store-writer records** - which process opened a
+   credential file, and which processes operated on an application's own files
+
+Every sensor is observe-only and fail-open: nothing in flodbadd blocks or
+delays a syscall, and a sensor that cannot start leaves its consumers on
+their polling fallbacks.
 
 ## Module Structure
 
 ```
 src/
-├── capture.rs          # Main orchestration (FlodbaddCapture)
-├── packets.rs          # Packet parsing and session processing
-├── sessions.rs         # Session data structures
-├── interface.rs        # Network interface enumeration
+│   Network capture and sessions
+├── capture.rs            # Main orchestration (FlodbaddCapture); starts the sensors
+├── packets.rs            # Packet parsing and session processing
+├── sessions.rs           # Session data structures, retention constants
+├── packetstats.rs        # Capture counters
+├── interface.rs          # Network interface enumeration
+├── ip.rs                 # IP utilities, local-network detection
 │
-├── analyzer.rs         # Extended Isolation Forest ML (12D features)
-├── whitelists.rs       # Rule-based whitelist engine
-├── blacklists.rs       # IP-based blacklist with CIDR
+│   Session analysis
+├── analyzer.rs           # Extended Isolation Forest anomaly detection (12 features)
+├── whitelists.rs         # Rule-based whitelist engine
+├── blacklists.rs         # IP-based blacklist with CIDR
 │
-├── dns.rs              # Passive DNS processing
-├── resolver.rs         # Active DNS with caching
-├── mdns.rs             # Multicast DNS discovery
-├── asn.rs              # ASN lookups
-├── l7.rs               # L7 process attribution (netstat)
-├── l7_ebpf.rs          # L7 via eBPF (Linux)
-├── dns_ebpf.rs         # DNS via eBPF (Linux)
+│   Name and network intelligence
+├── dns.rs                # Passive DNS processing
+├── resolver.rs           # Active DNS with caching
+├── sni.rs                # TLS ClientHello server-name extraction
+├── dns_patterns.rs       # Hostname shape helpers (reverse-DNS patterns); always compiled
+├── mdns.rs               # Multicast DNS discovery
+├── asn.rs                # ASN lookups (asn_v4_db.rs, asn_v6_db.rs)
 │
-├── arp.rs              # MAC address resolution
-├── broadcast.rs        # ICMP broadcast ping
-├── neighbors.rs        # Neighbor table scanning
+│   Session-to-process attribution (L7)
+├── l7.rs                 # Resolution dispatch, retry queue, port and host caches
+├── l7_endpoints.rs       # The endpoint-consistency rule every fallback shares
+├── l7_macos.rs           # libproc socket-to-pid mapping (macOS)
+├── l7_trait.rs           # Common backend surface (defined, not yet implemented)
+├── open_files.rs         # A session process's open files, sensitive ones labelled
+├── process_args.rs       # Exact command-line read on macOS (KERN_PROCARGS2)
 │
-├── device_info.rs      # Device information aggregation
-├── oui.rs              # MAC OUI vendor lookup
-├── profiles.rs         # Device type identification
-├── port_vulns.rs       # Port vulnerability database
-├── vendor_vulns.rs     # Vendor vulnerability tracking
+│   Kernel sensors
+├── l7_ebpf.rs            # Linux: eBPF loader, connection map, process events
+├── dns_ebpf.rs           # Linux: DNS query-to-process tracking
+├── l7_es.rs              # macOS: Endpoint Security client, process and file tables
+├── l7_etw.rs             # Windows: both ETW sessions and their tables
+├── etw_fileio_payload.rs # Pure decoder for ETW FileIo events (tested on every host)
+├── etw_process_payload.rs# Pure decoder for ETW Process events (tested on every host)
+├── win_path_normalize.rs # One canonical spelling for a Windows path
+├── process_events.rs     # The cross-platform process-event ring
+├── credential_opens.rs   # Which process opened a cold credential file
+├── store_writers.rs      # Per file of a published store: the processes that operated on it
 │
-├── fim.rs              # File integrity watcher (feature: fim)
-└── fim_events.rs       # FIM event store and data types (feature: fim)
+│   File integrity monitoring (feature: fim)
+├── fim.rs                # Watcher, event-source selection, writer attribution, backfill
+├── fim_events.rs         # FimEvent and the bounded event store
+├── fim_es.rs             # macOS: Endpoint Security as the event source
+├── fim_fanotify.rs       # Linux: kernel-time writer and creator tables (needs ebpf too)
+├── fim_attribution.rs    # Watch roots published to the sensors; always compiled
+├── fim_delivery.rs       # Delivery probe: do events still reach the watcher
+├── sensitive_paths.rs    # The sensitive-path catalog (labels, watch roots, credential set)
+├── temp_paths.rs         # Temp-directory predicate; always compiled
+│
+│   LAN discovery
+├── arp.rs                # MAC address resolution
+├── broadcast.rs          # ICMP broadcast ping
+├── neighbors.rs          # Neighbor table scanning
+├── device_info.rs        # Device information aggregation
+├── oui.rs                # MAC OUI vendor lookup
+├── profiles.rs           # Device type identification
+├── port_info.rs          # Open-port record of a scanned device
+├── port_vulns.rs         # Port vulnerability database
+├── vendor_vulns.rs       # Vendor vulnerability tracking
+├── vulnerability_info.rs # Vulnerability record type
+│
+│   Support
+├── cloud_model_fallback.rs # Encoding of the embedded model snapshots
+├── windows_npcap.rs      # Npcap SDK and runtime setup (Windows)
+├── task.rs               # Stoppable task handle
+└── error.rs              # Error types
 ```
+
+Six data sets are published models with an embedded snapshot (`*_db.rs`):
+whitelists, blacklists, device profiles, port vulnerabilities, vendor
+vulnerabilities and the sensitive-path catalog. The snapshot is what the
+library runs on before the first download and whenever the published model
+cannot be fetched. The ASN and OUI tables (`asn_v4_db.rs`, `asn_v6_db.rs`,
+`oui_db.rs`) are compiled in and change only with a release.
 
 ### File Integrity Monitoring Path
 
-`fim.rs` wraps the platform watcher backend from `notify`, translates raw
-filesystem events into `FimEvent`, and enriches them with:
+`FimWatcher` (`fim.rs`) turns filesystem events into `FimEvent`s in a bounded
+store (`FimEventStore`: 10,000 events, 8 hours). Where the events come from
+depends on the platform:
+
+| Platform | Event source | Writer attached by |
+|---|---|---|
+| macOS | Endpoint Security (`fim_es.rs`) when its client is up; FSEvents through `notify` otherwise, handing over to Endpoint Security if the client comes up later | The ES message itself |
+| Linux | inotify through `notify` | The fanotify writer and creator tables (`fim_fanotify.rs`) |
+| Windows | `ReadDirectoryChangesW` through `notify` | The ETW FileIo tables (`l7_etw.rs`), with a deferred worker that asks again at 2 s and 8 s |
+
+The roots come in three classes (`FimWatchRoots`). Every event under an
+**operator** root is kept. Events under a **default** root (the catalog's
+watch roots, the temp roots) are kept only when the path is sensitive, under a
+temp root or labelled by the sensitive-path catalog. A **store** root is
+published to the kernel sensors for the store-writer record
+(`store_writers.rs`) and adds no file event of its own. Build outputs and
+browser caches named by the catalog's exclusion patterns are dropped whatever
+the root, and a filesystem root or top-level system tree is never watched
+recursively.
+
+Each event carries:
 
 - File size (always populated -- needed for dedup keys)
 - BLAKE3 content hash (**only when `is_sensitive == true`**; see below)
-- Sensitive-path labels from `open_files.rs`
-- Best-effort process attribution on macOS/Linux via `lsof` plus `sysinfo`
+- Sensitive-path labels from the catalog (`sensitive_paths.rs`)
+- The process that wrote, deleted or renamed it, its pid (`process_pid`) so a
+  consumer can join it to the process-event stream, and two flags that keep an
+  unproven writer from reading as a measured one: `writer_inferred` (a guess,
+  such as a process holding the parent directory open, or a directory's creator
+  on Linux) and `writer_unmeasured` (the kernel source was not running yet)
 
-Process attribution is intentionally limited to sensitive or temp-ish paths so
-the watcher stays cheap on the common path while still giving the vulnerability
-detector enough context to correlate suspicious file activity.
+Attribution is a ladder, tried in order:
 
-**Sensitive-gated content hashing (FP-CI-2).** Content hashing is gated on
+1. The kernel table of the platform's sensor, answered at event time. On
+   Linux, a file no fanotify mark caught can still take the creator of the
+   new directory it landed in, as an inferred writer.
+2. A path-keyed cache of earlier answers (5,000 entries, 10 s, 60 s for a
+   negative answer).
+3. A live probe of who holds the path open: `lsof` plus `sysinfo` on macOS and
+   Linux (a 2 s deadline; one overrun suspends `lsof` for ten minutes), the
+   file system's own list of handle holders (`FileProcessIdsUsingFileInformation`)
+   on Windows, which for a sensitive event may also walk up to two parent
+   directories (an inferred writer). Only four such probes run per backfill pass.
+
+A delete or rename is attributed to its actor only where the kernel names
+that actor: the Endpoint Security event itself on macOS, the ETW namespace
+table on Windows. fanotify reports writers only, so on Linux a delete is not
+looked up. Attribution is limited to sensitive and temp-staging paths so the
+watcher stays cheap on the common path.
+
+The watcher also proves that it still receives events
+(`FimWatcher::delivery_status`, `fim_delivery.rs`): every 30 s it creates a file
+in a directory of its own, watched through the same source as the roots, and
+reports delivery as failed when a probe has not come back within 45 s.
+
+**Sensitive-gated content hashing.** Content hashing is gated on
 `is_sensitive == true` symmetrically across all platforms:
 
 - macOS / Linux: `translate_notify_event` computes the hash synchronously
@@ -72,12 +178,10 @@ detector enough context to correlate suspicious file activity.
 
 This prevents the FIM read-handle from racing with build-tool exclusive
 opens on transient temp-staging files (Dart pub temp tarballs, MSBuild
-`*.tlog`, in-flight `.vcxproj`, MSIX intermediate files, etc.) on Windows
-runners, and eliminates wasted I/O on Linux/macOS. The vulnerability
-detector only consumes `FimEvent.hash` for change-tracking of *sensitive*
-findings -- non-sensitive hash values are never alerted on, so the gate
-is lossless from the detector's perspective. See
-[`registry/ci.md`](../edamame_core/docs/ai-security/registry/ci.md#fp-ci-2) § FP-CI-2 for the case study.
+`*.tlog`, in-flight `.vcxproj`, MSIX intermediate files, etc.) on Windows,
+and eliminates wasted I/O on Linux/macOS. `FimEvent.hash` is therefore
+`None` for a non-sensitive file: a consumer that tracks content changes does
+so for sensitive files only.
 
 ## Data Flow
 
@@ -86,18 +190,26 @@ Raw Packet → Parse → Normalize Direction → Update Session Stats
                                                │
               ┌────────────────────────────────┼────────────────────────────────┐
               ↓                                ↓                                ↓
-         ASN Lookup                    DNS Lookup (passive/active)       L7 Resolution
+         ASN Lookup              Names: DNS answers, TLS SNI,         L7 Resolution
+                                 reverse lookups                (kernel sensor, then polling)
               │                                │                                │
               └────────────────────────────────┼────────────────────────────────┘
-                                               ↓
-                                    Anomaly Scoring (iForest)
-                                               │
                                                ↓
                                     Whitelist/Blacklist Matching
                                                │
                                                ↓
-                                    Session with Criticality Tag
+                        Session (is_whitelisted, criticality "blacklist:...")
+
+  Sessions handed to SessionAnalyzer by the embedding application
+                                               ↓
+                               Anomaly Scoring (Extended Isolation Forest)
+                                               ↓
+                        criticality "anomaly:normal|suspicious|abnormal"
 ```
+
+Capture does the upper half on its own. The analyzer is a separate object the
+application feeds with sessions; it adds the `anomaly:` tag next to any
+`blacklist:` tag already there.
 
 ## Session Tracking
 
@@ -142,7 +254,8 @@ let new_sessions = capture.get_sessions(true).await;
 | `get_whitelist_exceptions(incremental)` | Sessions not matching whitelist |
 
 **Incremental fetch behavior:**
-- Each method tracks its own `last_fetch_timestamp`
+- Each method tracks its own fetch timestamp (`last_get_sessions_fetch_timestamp`,
+  `last_get_current_sessions_fetch_timestamp`, ...)
 - When `incremental=true`: returns sessions where `last_modified > last_fetch_timestamp`
 - Timestamp is updated after **every** fetch (both full and incremental)
 - Sessions are only returned once unless they are modified again
@@ -170,16 +283,22 @@ loop {
 
 Sessions are managed with time-based retention policies defined in `sessions.rs`:
 
-| Timeout | Duration | Purpose |
+| Bound | Value | Purpose |
 |---------|----------|---------|
-| `CONNECTION_ACTIVITY_TIMEOUT` | 60s | Session considered "active" if activity within this window |
-| `CONNECTION_CURRENT_TIMEOUT` | 180s | Session included in "current sessions" list |
-| `CONNECTION_RETENTION_TIMEOUT` | 8 hours | Session pruned after no activity for this duration |
+| `CONNECTION_ACTIVITY_TIMEOUT` | 60 s | Session considered "active" if activity within this window |
+| `CONNECTION_CURRENT_TIMEOUT` | 180 s | Session included in "current sessions" list |
+| `CONNECTION_RETENTION_TIMEOUT` | 2 hours | Session pruned after no activity for this duration |
+| `CONNECTION_VIOLATION_RETENTION_TIMEOUT` | 1 week | Same, for a session carrying an unresolved verdict (whitelist non-conforming, or a `blacklist:` tag) |
+| `MAX_TRACKED_SESSIONS` | 100,000 | Hard cap on tracked sessions |
 
 **Key behavior:**
-- Active sessions (receiving packets) are never pruned - this is correct behavior
-- Inactive sessions are pruned after 8 hours of no activity
-- The `update_sessions_status()` function in `capture.rs` handles pruning
+- Active sessions (receiving packets) are never pruned by age
+- A session is pruned 2 hours after its last activity; one carrying an
+  unresolved verdict is kept for a week, so an end-of-run whitelist or
+  blacklist check still sees it however long the run took
+- Past the session cap, inactive sessions go first (benign before
+  verdict-bearing, oldest first within each), then active ones in the same order
+- `update_sessions_status()` in `capture.rs` handles pruning and the cap
 
 ### Bounded Data Structures
 
@@ -194,7 +313,11 @@ To prevent unbounded memory growth on high-activity devices:
 | `resolver_queue` | `resolver.rs` | 10,000 entries | New entries dropped when full |
 | `per_flow_downsample` | `analyzer.rs` | 200,000 entries | Cleared when exceeded |
 | `recent_data` buffer | `analyzer.rs` | 800 samples | Training data sliding window |
-| `port_process_cache` | `l7.rs` | 10,000 entries | L7 resolution cache |
+| port cache | `l7.rs` | 10,000 entries (`PORT_CACHE_MAX_ENTRIES`), 5 min TTL | L7 resolution cache |
+| `FimEventStore` | `fim_events.rs` | 10,000 events (`FIM_MAX_EVENTS`), 8 hours | FIM event store |
+| process-event ring | `process_events.rs` | 16,384 events (`PROCESS_EVENT_RING_MAX`) | Oldest evicted and counted |
+| store-writer record | `store_writers.rs` | 1,024 files (`MAX_FILES`), 4 process rows each | What leaves is counted |
+| credential opens | `credential_opens.rs` | 4,096 processes (`MAX_PIDS`), 32 paths each | Least recently active dropped |
 
 ### Analyzer Caches
 
@@ -210,74 +333,131 @@ See [GAPS.md](GAPS.md) for known limitations and planned improvements.
 
 ## Anomaly Detection
 
-12-dimensional Extended Isolation Forest:
+12-dimensional Extended Isolation Forest (`SessionAnalyzer`), trained on the
+host's own recent sessions. Every feature is standardised with a robust scaler
+(median and MAD) fitted at each training.
 
-| Feature | Description |
-|---------|-------------|
-| Process Hash | Categorical hash of process name |
-| Duration | Session duration (seconds) |
-| Total Bytes | Combined traffic volume |
-| Total Packets | Combined packet count |
-| Segment Interarrival | Average time between segments |
-| In/Out Ratio | Traffic directionality |
-| Avg Packet Size | Mean packet size |
-| Interarrival Regularity | 0..1 proximity to uniform |
-| Packet Rate | Packets per second |
-| Missed Bytes | Packet loss indicator |
-| Segments | Segment count |
-| Dest Port | Categorical hash |
+| # | Feature | Encoding |
+|---|---------|----------|
+| 1 | ProcessPrevalence | How common the process is in the training window, `ln(count + 1)`; 0 without a process |
+| 2 | Duration | Seconds, `ln(1 + x)` |
+| 3 | Bytes | Inbound + outbound, `ln(1 + x)` |
+| 4 | Packets | Both directions, `ln(1 + x)` |
+| 5 | SegmentInterarrival | Seconds, `ln(1 + x)` |
+| 6 | InOutRatio | Raw |
+| 7 | AvgPacketSize | Bytes, raw |
+| 8 | InterarrivalRegularity | 0..1 proximity to uniform interarrival |
+| 9 | PacketRate | Packets per second, `ln(1 + x)` |
+| 10 | MissedData | Missed bytes, `ln(1 + x)` |
+| 11 | Segments | Count, `ln(1 + x)` |
+| 12 | DstPort | How common the port is in the training window, `ln(count + 1)` |
 
-**Thresholds** (dynamic percentile-based):
-- Suspicious: 99.5th percentile
-- Abnormal: 99.75th percentile
+**Model:** 100 trees (`FOREST_TREES`), sample size up to 256
+(`FOREST_SAMPLE_SIZE`), a window of 800 samples, blacklisted sessions excluded
+from training.
+
+**Thresholds** (percentiles of the training scores, recomputed hourly with a retrain):
+- Suspicious: 99.5th percentile (`DEFAULT_SUSPICIOUS_PERCENTILE`)
+- Abnormal: 99.75th percentile (`DEFAULT_ABNORMAL_PERCENTILE`)
+
+**Warm-up:** at least 60 s (`WARMUP_DELAY`), 180 s by default
+(`WARMUP_DURATION_DEFAULT`), and 200 distinct samples
+(`WARMUP_MIN_UNIQUE_SAMPLES`) before anything is classified.
 
 See [ANALYZER.md](ANALYZER.md) for complete details.
 
 ## Kernel sensors
 
-Each platform has one privileged sensor that observes the kernel directly.
-They started as L7 accelerators and now carry three kinds of evidence:
-session-to-process attribution, kernel-time file-writer attribution, and a
-cross-platform process-event stream.
+Each desktop platform has one privileged sensor that observes the kernel
+directly. They started as L7 accelerators and now carry five kinds of
+evidence: session-to-process attribution, kernel-time file-writer attribution,
+a cross-platform process-event stream, credential-file opens, and the
+store-writer record.
 
 | Platform | Sensor | Feature | Doc |
 |---|---|---|---|
-| Linux | eBPF via Aya, plus fanotify for file events | `ebpf` | [EBPF.md](EBPF.md) |
+| Linux | eBPF via Aya (kprobes, tracepoints, cgroup hooks), plus fanotify for file events | `ebpf` (fanotify also needs `fim`) | [EBPF.md](EBPF.md) |
 | macOS | Endpoint Security | `endpointsecurity` | [ENDPOINTSECURITY.md](ENDPOINTSECURITY.md) |
-| Windows | Event Tracing for Windows, two sessions | `etw` | [ETW.md](ETW.md) |
+| Windows | Event Tracing for Windows: the NT Kernel Logger and a private audit session | `etw` | [ETW.md](ETW.md) |
 
-```
-User Space                    Kernel Space (eBPF, Linux)
-+-----------------+          +------------------------+
-| Query session   |--peek--->| kprobe: tcp_v4_connect |
-|                 |          | kprobe: tcp_set_state  |
-| Get ProcessInfo |<--map----| l7_connections map     |
-+-----------------+          +------------------------+
-```
+What each sensor feeds:
 
-**Requirements**: Linux kernel 5.3+, CAP_SYS_ADMIN or root
-**Fallback**: netstat2 crate when eBPF unavailable
+| Evidence | Linux | macOS | Windows |
+|---|---|---|---|
+| Session to process | `tcp_v4_connect` / `tcp_v6_connect` / `tcp_set_state` kprobes into the `l7_connections` map | libproc names the pid; the ES process table adds identity and lineage | TcpIp events (netstat2 resolves first in practice) |
+| File writer | fanotify writer group, plus a creation group in FID mode | The ES file events themselves | FileIo initiation events |
+| Process events | `sched_process_exec` / `fork` / `exit` tracepoints | `NOTIFY_EXEC` / `FORK` / `EXIT`, a rundown of running processes at subscribe time | Process Start / End, and the DCStart rundown |
+| Cross-process memory access | `ptrace_may_access` kprobe (`lsm/ptrace_access_check` as fallback) | `NOTIFY_GET_TASK`, `NOTIFY_GET_TASK_READ` | `PsOpenProcess` from the Kernel-Audit-API-Calls provider |
+| Egress intent | cgroup `connect4/6`, `sendmsg4/6` hooks | -- | -- |
+| Credential opens | fanotify open marks on the credential directories | A second ES client with target-path muting | FileIo opens, filtered |
+| Store writers | Both fanotify groups | ES file events | FileIo events, with the directory notification |
 
-Every sensor is fail-open. When one cannot start it attaches nothing, the
-subsystems that read it fall back to their polling paths, and the failure
-reaches the operator as a status string rather than as an error.
+Every sensor is observe-only and fail-open. None takes an authorization or
+permission event, and the hooks that could deny (the LSM fallback, the cgroup
+hooks) always allow, so no sensor blocks or delays a syscall. When one cannot
+start it attaches nothing, the subsystems that read it fall back to their
+polling paths, and the failure reaches the operator as a status string rather
+than as an error. `capture.rs` starts all of them when capture starts, and
+`fim.rs` starts Endpoint Security when the file monitor starts.
 
 ### The process-event stream
 
 `src/process_events.rs` is the convergence point. All three sensors push
-`Exec`, `Fork`, `Exit`, `TaskAccess` and `NetConnect` events into one bounded
-ring of 8,192 entries with atomic counters. Two properties are load-bearing:
+`ProcessEvent`s into one bounded ring of 16,384 entries
+(`PROCESS_EVENT_RING_MAX`) with atomic counters. The kinds are `Exec`, `Fork`,
+`Exit`, `TaskAccess` (another process asked for this one's memory),
+`NetConnect` (Linux egress intent) and `Running` (a process that was already
+running when the sensor started, from the macOS rundown or the Windows DCStart
+rundown, so the ancestry of its children does not stop one step short).
+Properties that are load-bearing:
 
 - **One vocabulary.** Task access is graded in PTRACE_MODE terms on every
   platform, where 1 is a read-only view and 2 is attach-grade control. A
   macOS read task port, a Windows `PROCESS_VM_READ` open and a Linux
-  `PTRACE_MODE_READ` therefore grade identically.
+  `PTRACE_MODE_READ` therefore grade identically. The raw request rides along
+  as `task_access_mask` where the platform has one.
+- **One process identity.** Each event carries the process's start as the
+  kernel records it (`process_start_ms`, read by `process_events::process_start_ms`
+  on every platform), so two events with the same pid and start are the same
+  process across an exec, and a reused pid is told apart.
+- **Unmeasured is `None`.** A field a platform cannot vouch for (signing
+  identity outside macOS, for instance) stays `None`, never a guessed value.
 - **Argv never enters the ring raw.** Only a SHA-256 digest and an argument
   count, because argv routinely carries secrets.
+- **A window, not a store.** At the sensors' rate the ring holds minutes; a
+  consumer drains it on a short cadence (`process_events::since`). Repeated
+  task-port reads on macOS are coalesced at the sensor to one event per
+  requester, target and mode per minute, so a process monitor polling every
+  task port cannot turn the ring over.
 
 Pushes come from kernel-callback threads, so the ring is taken through a
 non-blocking try-lock and a contended push is dropped and counted rather than
 blocking a sensor thread.
+
+### Credential opens
+
+`src/credential_opens.rs` remembers which process opened a credential file
+after the descriptor is closed: a process that reads a key and closes it in
+microseconds is never seen by an open-file poll. Only the cold part of the
+sensitive-path catalog is watched (files a healthy host opens a few times an
+hour), so the kernel delivers only those paths. The table keeps one slot per
+(process, path), bounded (`MAX_PIDS`, `MAX_PATHS_PER_PID`) and expired after
+the catalog's `open_ttl_secs`; nothing is written to disk.
+
+### The store-writer record
+
+`src/store_writers.rs` keeps, per file under the roots of a published store
+(a directory where an application keeps one file per unit of work), the
+processes that operated on it: pid, kernel start, the operations as a bit mask
+(`ops::CREATE`, `WRITE`, `TRUNCATE`, `RENAME_TO`, `REMOVE`, ...), first and
+last time, and which process created it. The file monitor publishes the
+stores (`FimWatchRoots::with_stores`); the three sensors report into the
+record from their handlers. A reader takes what changed (`take_dirty`,
+`rows_since`) and reads the files itself: the record holds no file content.
+It says what it can vouch for: anything that leaves the bounded record, a
+lost-event report from a sensor, or a store directory without a watch moves
+the file's completeness forward (`complete_since_ms`) or records a gap
+(`store_coverage`).
 
 ## L7 Process Attribution
 
@@ -287,9 +467,10 @@ primary mechanism varies by platform:
 - **Linux**: eBPF kprobes (`l7_ebpf.rs`) when the `ebpf` feature is enabled.
   The 4-tuple to PID join happens in the kernel, so instant-close sessions
   resolve. Falls back to netstat polling via the `netstat2` crate.
-- **macOS**: Endpoint Security supplies the PID set and `libproc`
-  (`l7_macos.rs`) probes those PIDs' sockets. Falls back to a full `libproc`
-  scan plus `sysinfo`.
+- **macOS**: one shared `libproc` socket snapshot (`l7_macos.rs`, 1 s TTL)
+  names the pid, and the Endpoint Security process table supplies its
+  identity and lineage as the kernel recorded them. Without Endpoint
+  Security, `libproc` plus `sysinfo`.
 - **Windows**: netstat polling via `netstat2`, which calls
   `GetExtendedTcpTable` and is already fast enough to resolve instant-close
   sessions. ETW is tried first but is never observed to win the race, so the
@@ -303,10 +484,14 @@ See [L7.md](L7.md) for the measured comparison.
 |---------|-------------|
 | `packetcapture` | Live packet capture (requires root/CAP_NET_RAW) |
 | `asyncpacketcapture` | Async capture API over pcap; enables async channel-based packet delivery. Depends on `packetcapture` being enabled in the consuming crate. |
-| `ebpf` | Linux eBPF acceleration (x86_64/aarch64) |
-| `etw` | Windows ETW kernel trace: process lineage, file-writer attribution, task access |
-| `endpointsecurity` | macOS Endpoint Security framework (requires entitlement and root) |
+| `ebpf` | Linux eBPF sensor (x86_64/aarch64) and the fanotify credential-open sensor; with `fim`, also the fanotify writer tables |
+| `etw` | Windows ETW kernel sessions: process lineage, file-writer attribution, task access |
+| `endpointsecurity` | macOS Endpoint Security client (requires entitlement, provisioning profile and root) |
 | `fim` | File integrity monitoring via notify + BLAKE3 hashing |
+| `platform_certs` | Default. Trust the OS certificate store for model downloads and the Npcap installer download |
+| `appstore` | App Store builds only: sysinfo without the private process-enumeration API (no process lineage) |
+| `lock-diagnostics` | undeadlock hold-time and contention instrumentation in release builds |
+| `examples` | Build the example binaries |
 
 ## Platform Support
 
@@ -334,8 +519,13 @@ See [L7.md](L7.md) for the measured comparison.
 ## Dependencies
 
 - `edamame_backend` - Backend data structures
+- `threatmodels_rs` - Download and refresh of the published data models, with embedded fallbacks
 - `extended-isolation-forest` - ML anomaly detection
 - `pcap` / `Npcap` - Packet capture
-- `aya` - eBPF framework (Linux)
+- `aya` - eBPF loader (Linux); `nix` for fanotify and inotify
+- `endpoint-sec` - Endpoint Security bindings (macOS)
+- `windows` - Win32 ETW, file-handle, Restart Manager (lock-file holders) and IP Helper APIs (Windows)
+- `netstat2`, `sysinfo` - Socket tables and process information (polling fallbacks)
+- `notify`, `blake3` - File watching and content hashing
 - `tokio` - Async runtime
-- `dashmap` - Concurrent hash maps
+- `undeadlock` - Instrumented `CustomRwLock` / `CustomMutex` / `CustomDashMap`; `arc-swap` for lock-free snapshots

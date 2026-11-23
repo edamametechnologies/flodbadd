@@ -263,7 +263,7 @@ lima_test: lima_start
 	@echo "============================================================"
 	@echo ""
 	limactl shell $(LIMA_VM_NAME) -- bash -c '\
-		cd /Users/flyonnet/Programming/flodbadd && \
+		cd $(CURDIR) && \
 		source $$HOME/.cargo/env && \
 		cargo build --release --features packetcapture,asyncpacketcapture,ebpf --examples && \
 		echo "" && \
@@ -279,7 +279,7 @@ lima_test: lima_start
 lima_test_ebpf: lima_start
 	@echo "Running eBPF-specific tests in Lima VM..."
 	limactl shell $(LIMA_VM_NAME) -- bash -c '\
-		cd /Users/flyonnet/Programming/flodbadd && \
+		cd $(CURDIR) && \
 		source $$HOME/.cargo/env && \
 		sudo -E env $(ROOT_CARGO_ENV) \
 			$$HOME/.cargo/bin/cargo test --features packetcapture,asyncpacketcapture,ebpf test_ebpf -- --nocapture \
@@ -289,7 +289,7 @@ lima_test_ebpf: lima_start
 lima_test_dns_ebpf: lima_start
 	@echo "Running DNS eBPF tests in Lima VM..."
 	limactl shell $(LIMA_VM_NAME) -- bash -c '\
-		cd /Users/flyonnet/Programming/flodbadd && \
+		cd $(CURDIR) && \
 		source $$HOME/.cargo/env && \
 		cargo build --release --features packetcapture,asyncpacketcapture,ebpf --examples && \
 		echo "=== DNS eBPF Check ===" && \
@@ -354,7 +354,7 @@ alpine_test: alpine_start
 	@echo "============================================================"
 	@echo ""
 	limactl shell $(ALPINE_VM_NAME) -- sh -c '\
-		cd /Users/flyonnet/Programming/flodbadd && \
+		cd $(CURDIR) && \
 		. $$HOME/.cargo/env && \
 		cargo build --release --features packetcapture,asyncpacketcapture,ebpf --examples && \
 		BINARY_PATH=./target/release/examples/check_ebpf ./tests/ebpf_test.sh \
@@ -390,7 +390,7 @@ ubuntu2204_delete: lima_check
 ubuntu2204_test: ubuntu2204_start
 	@echo "Running eBPF tests on Ubuntu 22.04 LTS..."
 	limactl shell $(UBUNTU2204_VM_NAME) -- bash -c '\
-		cd /Users/flyonnet/Programming/flodbadd && \
+		cd $(CURDIR) && \
 		source $$HOME/.cargo/env && \
 		cargo build --release --features packetcapture,asyncpacketcapture,ebpf --examples && \
 		BINARY_PATH=./target/release/examples/check_ebpf ./tests/ebpf_test.sh \
@@ -427,7 +427,7 @@ alpine318_delete: lima_check
 alpine318_test: alpine318_start
 	@echo "Running eBPF tests on Alpine 3.18..."
 	limactl shell $(ALPINE318_VM_NAME) -- sh -c '\
-		cd /Users/flyonnet/Programming/flodbadd && \
+		cd $(CURDIR) && \
 		. $$HOME/.cargo/env && \
 		echo "=== Alpine 3.18 Environment ===" && \
 		echo "Kernel: $$(uname -r)" && \
@@ -469,7 +469,7 @@ ubuntu2004_delete: lima_check
 ubuntu2004_test: ubuntu2004_start
 	@echo "Running eBPF tests on Ubuntu 20.04 LTS (kernel 5.4)..."
 	limactl shell $(UBUNTU2004_VM_NAME) -- bash -c '\
-		cd /Users/flyonnet/Programming/flodbadd && \
+		cd $(CURDIR) && \
 		source $$HOME/.cargo/env && \
 		cargo build --release --features packetcapture,asyncpacketcapture,ebpf --examples && \
 		BINARY_PATH=./target/release/examples/check_ebpf ./tests/ebpf_test.sh \

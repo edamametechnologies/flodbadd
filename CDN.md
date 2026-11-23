@@ -20,13 +20,13 @@ The system uses several methods to resolve which domain a network session is act
 
 | Method | Source | Reliability | Availability |
 |--------|--------|-------------|--------------|
-| Forward DNS | Captured DNS queries | High | Requires eBPF on Linux |
-| SNI | TLS ClientHello | High | Available on all platforms |
-| Reverse DNS | PTR record lookup | Variable | Available on all platforms |
+| Forward DNS | DNS answers observed in the captured traffic | High | Wherever the capture runs (macOS, Linux, Windows) |
+| SNI | TLS ClientHello | High | Wherever the capture runs |
+| Reverse DNS | PTR record lookup | Variable | Wherever the capture runs |
 
-**Forward DNS** captures the actual DNS query made by the application (e.g., "What is the IP for github.com?"). This provides the exact domain the user intended to access.
+**Forward DNS** reads the DNS answers seen in the captured traffic (e.g., the answer to "What is the IP for github.com?") and names a session's address after the last answer observed for it on this host. This provides the domain the application asked for, without any lookup of our own.
 
-**SNI (Server Name Indication)** extracts the hostname from the TLS handshake. When a client connects to an HTTPS server, it sends the target hostname in the ClientHello message. This is reliable and platform-independent.
+**SNI (Server Name Indication)** extracts the hostname from the TLS handshake. When a client connects to an HTTPS server, it sends the target hostname in the ClientHello message. This is reliable and platform-independent, and it still works when the name was resolved over DNS over HTTPS. A destination named from its own ClientHello keeps that name.
 
 **Reverse DNS** performs a PTR lookup on the destination IP address. The response often reflects infrastructure naming rather than the requested domain. For example:
 - Requested: `github.com`
@@ -39,10 +39,10 @@ The system uses several methods to resolve which domain a network session is act
 The system maintains a list of known CDN/cloud provider keywords:
 
 ```
-fastly, cloudflare, amazon, aws, google, microsoft, azure, akamai, cloudfront, cdn
+akamai, amazon, aws, azure, cdn, cloudflare, cloudfront, edgecast, fastly, google, highwinds, imperva, incapsula, limelight, microsoft, stackpath
 ```
 
-Sessions are identified as CDN traffic when the destination ASN owner contains any of these keywords.
+Sessions are identified as CDN traffic when the destination ASN owner contains any of these keywords, case-insensitively (`is_shared_infrastructure_owner` in `whitelists.rs`). The code calls these networks shared infrastructure: CDNs and the cloud front ends (object storage, load balancers, edge caches), where an address names the provider, not the destination.
 
 ### Reverse DNS Pattern Detection
 
@@ -54,59 +54,60 @@ Reverse DNS responses from CDN infrastructure often follow predictable patterns 
 | Load balancer naming | `lb-140-82-112-21-iad.github.com` | Load balancer with datacenter code |
 | Cloud compute patterns | `ec2-54-171-230-55.eu-west-1.compute.amazonaws.com` | AWS EC2 instance |
 | Google Cloud patterns | `51.241.186.35.bc.googleusercontent.com` | GCP reverse DNS |
-| Azure patterns | `productionresultssa1.blob.core.windows.net` | Azure storage |
+| Letter-prefixed octets | `a23-46-189-51.deploy.static.akamaitechnologies.com` | Akamai edge node |
+| Octets as labels | `static.93.97.180.157.clients.your-server.de` | Four numeric labels anywhere in the name |
+| Google front ends | `pnorda-am-in-f14.1e100.net` | Any name under `1e100.net` |
+| Reverse zones | `1.2.3.4.in-addr.arpa` | Names under `in-addr.arpa` and `ip6.arpa` |
 
-These patterns are detected and flagged as unreliable for whitelisting purposes.
+These patterns are detected (`dns_patterns::is_reverse_dns_pattern`) and flagged as unreliable for whitelisting purposes: a name built from the address says nothing the address does not, so it does not count as a name, whoever owns the address. A provider-hosted name that is not built from the address, such as an Azure storage account (`productionresultssa19.blob.core.windows.net`), is a real name and is kept.
 
 ### Decision Matrix
 
-The whitelist generation applies the following logic for each session:
+The whitelist generation (`Whitelists::new_from_sessions`) applies the following logic for each session. A destination has an identifying name when its domain is set, is not a resolver placeholder (`Unknown`, `Resolving`) and is not a reverse DNS pattern (`is_identifying_domain`); the name can come from forward DNS, SNI, or a reverse lookup that returned a real name.
 
-| Domain Resolution | CDN Provider? | Reverse DNS Pattern? | Action |
-|-------------------|---------------|---------------------|--------|
-| Forward DNS | Yes/No | N/A | Include with domain |
-| SNI | Yes/No | N/A | Include with domain |
-| Reverse DNS | Yes | Yes | **Skip session** |
-| Reverse DNS | Yes | No | Include with domain |
-| Reverse DNS | No | Yes/No | Include with domain |
-| Unresolved | Yes | N/A | Include IP-only |
-| Unresolved | No | N/A | Include IP-only |
+| Identifying name? | CDN Provider? | Action |
+|-------------------|---------------|--------|
+| Yes | No | Include with domain; the address is kept as the stand-in for sessions without a name |
+| Yes | Yes | Include with domain only; the shared address is **not learned** |
+| No | Yes | Include the network (AS number, owner, country) with `unresolved_only: true`; no address |
+| No | No | Include IP-only |
 
-The key insight: **only CDN sessions with recognizable reverse DNS patterns are skipped**. All other sessions are included to ensure whitelist generation works across all deployment environments.
+Every entry carries the port and the protocol, and the AS fields when the session has them.
+
+The key insight: **no session is skipped for being on a CDN, and an address on a CDN is never learned**. A named destination is learned by name; unnamed traffic to a CDN is learned by network, for unnamed sessions only, so a learned CDN never admits a named destination. Matching reads the entries the same way: domain first, an address only for sessions without a name (see [WHITELISTS.md](WHITELISTS.md), "Matching").
 
 ## Platform Considerations
 
 ### Linux with eBPF
 
-On Linux systems with eBPF support, the system can:
-- Capture forward DNS queries directly from the kernel
-- Associate DNS responses with the processes that made the queries
-- Provide highly accurate domain resolution for whitelist generation
+On Linux systems with eBPF support, the system can additionally:
+- Record which process sent each DNS query, keyed by the query's source port (`dns_ebpf`)
+- Map network 4-tuples to local processes in near real time (`l7_ebpf`), one source of the process names that process-scoped entries (`include_process`) need
 
-This is the most precise configuration for CDN handling.
+The names themselves do not depend on eBPF: DNS answers and TLS ClientHellos are read from the captured traffic on every platform. eBPF adds attribution, not names.
 
 ### Windows, macOS, and Containers
 
-On platforms without eBPF support:
-- Forward DNS capture is not available
-- Domain resolution relies on reverse DNS lookups and SNI extraction
-- Reverse DNS may fail entirely for some IPs, resulting in "Unknown" domains
+On platforms without eBPF support the same three resolution methods apply. On any platform a destination can still end up without an identifying name:
+- Its DNS answer was not observed, for instance because the connection was opened before the capture started
+- No TLS ClientHello was seen for the session
+- Reverse DNS failed, resulting in an "Unknown" domain, or returned a name built from the address
 
-To support these environments, sessions with unresolved domains to CDN providers are **included** with IP-only matching. While this is less precise than domain-based whitelisting, it ensures that whitelist generation remains functional.
+To support these cases, sessions without a name to CDN providers are **included** by network, with `unresolved_only: true`, instead of by address. This is less precise than domain-based whitelisting, but it ensures that whitelist generation remains functional without admitting every domain behind a shared address.
 
 ### Security Trade-offs
 
-| Environment | Precision | Coverage | Risk |
-|-------------|-----------|----------|------|
-| Linux + eBPF | High | High | Low |
-| Any + SNI | High | Medium | Low |
-| Non-eBPF, no SNI | Medium | High | Medium |
+| What was observed | Entry learned | What it admits afterwards |
+|-------------------|---------------|---------------------------|
+| A named destination | Domain | That name; sessions without a name to its address too, when the address is not on a CDN |
+| Unnamed traffic to a CDN | Network, `unresolved_only: true` | Sessions without a name to that network on that port and protocol; never a named destination |
+| Unnamed traffic elsewhere | Address | That address on that port and protocol |
 
-In non-eBPF environments, the system accepts slightly reduced precision to maintain operational functionality. The reverse DNS pattern filtering still provides protection against the most obvious infrastructure-based false positives.
+The remaining imprecision is the network entry: it admits any unnamed session to the same provider network on the same port. The reverse DNS pattern filtering keeps address-built names from being learned as domains, which would stop matching as soon as the CDN answers from another address.
 
 ## Examples
 
-### Session: Forward DNS Resolution (eBPF)
+### Session: Forward DNS Resolution
 
 ```
 Source: 192.168.1.100:54321
@@ -115,8 +116,8 @@ Domain: github.com (Forward DNS)
 ASN Owner: FASTLY
 Resolution Type: Forward
 
-Action: INCLUDE with domain "github.com"
-Reason: Forward DNS provides reliable domain association
+Action: INCLUDE with domain "github.com", no address
+Reason: The name identifies the destination; the address is on a CDN and is not learned
 ```
 
 ### Session: SNI Resolution
@@ -128,11 +129,11 @@ Domain: example.com (SNI)
 ASN Owner: CLOUDFLARE
 Resolution Type: SNI
 
-Action: INCLUDE with domain "example.com"
-Reason: SNI provides reliable domain association
+Action: INCLUDE with domain "example.com", no address
+Reason: The name identifies the destination; the address is on a CDN and is not learned
 ```
 
-### Session: Reverse DNS Pattern (Skipped)
+### Session: Reverse DNS Pattern to CDN
 
 ```
 Source: 192.168.1.100:54323
@@ -141,8 +142,8 @@ Domain: cdn-185-199-111-133.github.com (Reverse DNS)
 ASN Owner: FASTLY
 Resolution Type: Reverse
 
-Action: SKIP
-Reason: Reverse DNS pattern detected for CDN provider
+Action: INCLUDE the FASTLY network with unresolved_only: true, no domain, no address
+Reason: The name is built from the address, so the destination has no identifying name
 ```
 
 ### Session: Unresolved Domain to CDN
@@ -154,21 +155,34 @@ Domain: Unknown
 ASN Owner: CLOUDFLARE
 Resolution Type: None
 
-Action: INCLUDE with IP only
-Reason: Supports non-eBPF environments where DNS capture unavailable
+Action: INCLUDE the CLOUDFLARE network with unresolved_only: true, no address
+Reason: An address on a CDN identifies nothing; the entry covers sessions without a name only
 ```
 
 ### Session: Non-CDN with Unresolved Domain
 
 ```
 Source: 192.168.1.100:54325
-Destination: 93.184.216.34:443
+Destination: 203.0.113.10:443
 Domain: Unknown
-ASN Owner: EDGECAST
+ASN Owner: EXAMPLE-HOSTING
 Resolution Type: None
 
 Action: INCLUDE with IP only
-Reason: Not a CDN provider, IP-only whitelisting acceptable
+Reason: Not a CDN provider, the address identifies the destination
+```
+
+### Session: Non-CDN with Resolved Domain
+
+```
+Source: 192.168.1.100:54326
+Destination: 140.82.112.5:443
+Domain: api.github.com (Forward DNS)
+ASN Owner: GITHUB
+Resolution Type: Forward
+
+Action: INCLUDE with domain "api.github.com" and address 140.82.112.5
+Reason: Not a CDN provider, the address stands in for later sessions without a name
 ```
 
 ## Configuration
@@ -177,24 +191,25 @@ The CDN filtering behavior is automatic and does not require configuration. The 
 
 1. Identifies CDN providers based on ASN owner keywords
 2. Detects reverse DNS patterns using heuristic matching
-3. Makes inclusion/exclusion decisions based on the matrix above
+3. Chooses what to learn for each destination (domain, network or address) based on the matrix above
 
 ### Process-Based Whitelisting
 
-When `include_process` is enabled during whitelist creation, an additional constraint applies: sessions must have a resolved process name. This provides defense-in-depth by ensuring whitelist entries are scoped to specific applications.
+When `include_process` is enabled during whitelist creation, an additional constraint applies: sessions must have a resolved process name, and a session without one is skipped. This provides defense-in-depth by ensuring whitelist entries are scoped to specific applications.
 
 ## Implications for Supply Chain Security
 
 The CDN filtering strategy directly impacts supply chain attack detection:
 
 1. **Legitimate CDN traffic** with proper domain resolution creates precise whitelist entries
-2. **Compromised dependencies** contacting CDN infrastructure with unresolved domains may create IP-only entries
-3. **New malicious connections** to CDN IPs not in the whitelist will be flagged as exceptions
+2. **Compromised dependencies** contacting CDN infrastructure with unresolved domains may create network entries, which cover sessions without a name only
+3. **New malicious connections** to a named destination on a CDN will be flagged as exceptions, even when it answers on an address the whitelist already saw: against a learned whitelist, a named session on a CDN matches by domain only
 
 For maximum security in CI/CD environments:
-- Use Linux runners with eBPF support when possible
+- Use Linux runners with eBPF support when possible (process attribution)
 - Enable `include_process` for process-scoped whitelisting
 - Review whitelist exceptions carefully during the learning phase
+- Review the `unresolved_only` entries of a learned whitelist: each admits unnamed traffic to a whole provider network on its ports and protocol
 
 ## References
 

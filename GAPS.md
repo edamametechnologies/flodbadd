@@ -12,17 +12,21 @@ L7 resolution maps network sessions (5-tuples) to the local process responsible.
 
 | Priority | Strategy | Platform | Mechanism |
 |----------|----------|----------|-----------|
-| 1 | eBPF kprobe | Linux | Kernel-level `tcp_set_state`, `tcp_v4_connect`, `tcp_v6_connect` kprobes via Aya; maps session 4-tuples to PID/UID/process in a BPF hashmap |
-| 2 | macOS libproc | macOS | `PROC_PIDFDSOCKETINFO` via `proc_pidfdinfo()`; iterates all process FDs for direct socket-to-PID binding |
-| 3 | Exact match (netstat) | All | `netstat2::get_sockets_info()` + `sysinfo::System::processes()`; matches full 4-tuple for TCP or the session's local IP/port for UDP, then a TCP listener owning one session end |
-| 4 | Host service cache | All | Caches known local services (local endpoint, peer when connected); fallback for inbound connections |
-| 5 | Port-process cache | All | Keyed by (local_port, protocol), answers only the conversation (local address, remote end) it was learned from; PID-reuse protection via process start time and grace period for terminated processes |
+| 1 | eBPF kprobe | Linux | Kernel-level `tcp_set_state`, `tcp_v4_connect`, `tcp_v6_connect` kprobes via Aya; maps session 4-tuples to PID/UID in a BPF hashmap; the image, arguments and lineage are read from `/proc` in userspace |
+| 2 | ETW connection table | Windows | TCP/IP Connect, Accept and Reconnect events key a 4-tuple to PID table; tried before netstat, but in the benchmarks it never answers first (see the Windows table) |
+| 3 | macOS libproc | macOS | `PROC_PIDFDSOCKETINFO` via `proc_pidfdinfo()`; iterates all process FDs for direct socket-to-PID binding, one sweep shared by every lookup (`l7_macos::socket_snapshot`). The process comes from the Endpoint Security table when it holds the PID, from `sysinfo` otherwise |
+| 4 | Exact match (netstat) | All | `netstat2::get_sockets_info()` + `sysinfo::System::processes()`; matches full 4-tuple for TCP or the session's local IP/port for UDP |
+| 5 | Host service cache | All | Caches known local services (local endpoint, peer when connected); fallback for inbound connections |
+| 6 | TCP listener | All | A listening socket in the netstat dump that owns one session end: an inbound connection whose accepted socket is gone |
+| 7 | Port-process cache | All | Keyed by (local_port, protocol), answers only the conversation (local address, remote end) it was learned from; PID-reuse protection via process start time and grace period for terminated processes |
 
-Every fallback (3 to 5, and the macOS libproc UDP scan) applies one rule, `l7_endpoints::evidence_end`: the evidence's local address and port must be one end of the session (a wildcard address only for an address the host owns), and its peer, when known, the other end. Until 2026-10 they matched on a port number alone, including the remote end's service port: on test-mint, WALinuxAgent's and avahi-daemon's short-lived sessions to 168.63.129.16:80 and :53 were attributed to `edamame_posture`.
+Strategies 1 to 3 also run inline when a session is first seen (the eager path); 4 to 7 run only in the resolver's rounds. `L7.md` describes both paths.
+
+Every fallback (4 to 7, and the macOS libproc UDP scan) applies one rule, `l7_endpoints::evidence_end`: the evidence's local address and port must be one end of the session (a wildcard address only for an address the host owns), and its peer, when known, the other end. Until 2026-10 they matched on a port number alone, including the remote end's service port: on a Linux cloud VM, WALinuxAgent's and avahi-daemon's short-lived sessions to 168.63.129.16:80 and :53 were attributed to `edamame_posture`.
 
 ### Resolution Sources Tracked
 
-Each resolution is tagged with its source: `Ebpf`, `MacosLibproc`, `ExactMatch`, `CacheHitRunning`, `CacheHitTerminated`, `HostCacheHitRunning`, `HostCacheHitTerminated`, `FailedMaxRetries`, `Unknown`.
+Each resolution is tagged with its source: `Ebpf`, `Etw`, `EndpointSecurity`, `MacosLibproc`, `ExactMatch`, `CacheHitRunning`, `CacheHitTerminated`, `HostCacheHitRunning`, `HostCacheHitTerminated`, `FailedMaxRetries`, `Unknown`. A listener match is tagged `ExactMatch`; on macOS a libproc match is tagged `EndpointSecurity` while the ES client runs and `MacosLibproc` otherwise.
 
 ### Platform-Specific Gaps
 
@@ -32,29 +36,30 @@ Each resolution is tagged with its source: `Ebpf`, `MacosLibproc`, `ExactMatch`,
 |-----|----------|---------|
 | TCP-only kprobe coverage | Medium | eBPF hooks `tcp_set_state`, `tcp_v4_connect`, `tcp_v6_connect` -- no UDP process attribution at the kernel level. UDP falls through to netstat exact match or port cache. |
 | BPF map size fixed at 65,536 | Low | `MAX_ENTRIES = 65536` in eBPF C program. Since 2026-09-29 `l7_connections` and `socket_to_process` hold live connections only (rows retired at `TCP_CLOSE`), so the cap bounds concurrent connections, not the process lifetime; closed rows go to the `l7_closed_connections` LRU (16,384). |
-| Kernel 5.3+ requirement | Low | Minimum kernel version for BTF/tracepoint support. Pre-5.3 kernels silently fall back to netstat. |
+| Kernel 5.3+ requirement | Low | Minimum kernel version for BTF/tracepoint support. Pre-5.3 kernels fall back to netstat; the loader logs a warning and reports `Disabled: kernel M.m < 5.3`. |
 | `unprivileged_bpf_disabled` pre-flight only | Low | Checked once at init. If sysctl changes at runtime, eBPF stays in its initial state (either loaded or not). |
 | Container/LinuxKit limitations | Medium | Docker Desktop (LinuxKit kernel) lacks kprobe support. eBPF silently disabled. Not clearly surfaced to the user beyond log messages. |
 | ~~No eBPF map garbage collection~~ | Fixed 2026-09-29 | The `tcp_set_state` probe retires a connection at `TCP_CLOSE`: its `l7_connections` row moves to the `l7_closed_connections` LRU and its `socket_to_process` row is deleted. Before, nothing deleted either (the `__sk_free` program was never attached) and both filled at 65,536. |
-| Process path limited to 256 bytes | Low | `process_path` field in eBPF `ProcessInfo` struct is 256 bytes. Deeply nested paths are truncated. |
+| No image path from the kernel | Low | The kernel side writes the connecting thread's name (`comm`) into `process_name` and, as a placeholder, into the 256-byte `process_path`. Since 2026-10-07 userspace replaces both with the image from `/proc/<pid>/exe` (`enrich_ebpf_l7_from_proc`) and reads arguments, working directory and lineage from `/proc`. A process whose `/proc/<pid>` is already gone when its session is resolved keeps the thread name as name and path and has no lineage; when the directory exists but `exe` cannot be read the path is left empty. The user is `root` or `uid-<n>`, never an account name. |
 | eBPF object embedded at compile time | Low | If clang/llvm not available at build time, eBPF object is empty and all lookups return `None`. Build-time dependency not always obvious. |
 
 #### macOS libproc (`l7_macos.rs`)
 
 | Gap | Severity | Details |
 |-----|----------|---------|
-| Full process scan each cycle | Medium | `scan_all_process_sockets()` calls `proc_listallpids()` then `proc_pidinfo(PROC_PIDLISTFDS)` + `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)` for every process. On systems with many processes, this is expensive (100+ ms). |
+| Full process scan each sweep | Medium | `scan_all_process_sockets()` calls `proc_listallpids()` then `proc_pidinfo(PROC_PIDLISTFDS)` + `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)` for every process. On systems with many processes, this is expensive (100+ ms). Since 2026-09-19 the sweep is shared (`l7_macos::socket_snapshot`): one per resolver round, rounds at least 250 ms apart, and the per-session eager lookups reuse it for up to 1 s and sweep again on a miss at most every 100 ms. Before, every new session swept on its own. |
 | Race with process exit | Low | A process may exit between `proc_listallpids()` and `proc_pidfdinfo()`. Handled gracefully (returns empty), but the connection may be missed. |
 | UDP fallback by local endpoint | Low | For UDP, falls back to the sockets in `all_entries` bound to the session's local end, since UDP sockets are often unconnected; a connected socket must have the session's other end as its peer. A port re-bound by another process between the packet and the scan is still attributed to the new owner. |
-| No kernel-level connection tracing | Medium | Endpoint Security delivers process events but never socket events, so macOS has no kernel-side 4-tuple to PID join. ES narrows libproc to kernel-known PIDs, which lifts the 50 ms bucket from 33% to 100%, but the floor stays at 50 ms because libproc probing is still the bottleneck. Apple's Network Extension framework could provide per-flow PID mapping and would need further entitlements. |
+| No kernel-level connection tracing | Medium | Endpoint Security delivers process events but never socket events, so macOS has no kernel-side 4-tuple to PID join: the join is a libproc sweep, and a socket closed before a sweep runs is missed. ES supplies the process once libproc has named the PID. The 50 ms floor in `L7.md`, and the lift of its 50 ms bucket from 33% to 100% with ES, were measured on the earlier eager path, where ES narrowed the per-session libproc probe to kernel-known PIDs; the shared-snapshot path has not been measured. Apple's Network Extension framework could provide per-flow PID mapping and would need further entitlements. |
 | Requires root or elevated entitlements | Low | `proc_pidfdinfo` for other processes requires root or appropriate entitlements. Without them, only the current process's sockets are visible. |
 
 #### Windows
 
 | Gap | Severity | Details |
 |-----|----------|---------|
-| No kernel-time socket-to-PID join | Low | Windows relies on `netstat2::get_sockets_info()` for the join. ETW is enabled and supplies a connection table, but its events arrive after `GetExtendedTcpTable` already sees the connection, so ETW never wins the race. Measured resolution is 100% at every hold duration including 0 ms, so this costs nothing in practice; it is listed because the mechanism differs from Linux. |
-| Sensitive file scan is expensive | Medium | `start_sensitive_scan_task` interval is 120s on Windows because `NtQuerySystemInformation` enumerates ALL handles system-wide. |
+| No kernel-time socket-to-PID join | Low | Windows relies on `netstat2::get_sockets_info()` for the join. ETW is enabled, supplies a connection table and is tried first, but in the benchmarks it never resolves a session: its events arrive asynchronously, after `GetExtendedTcpTable` already sees the connection (the IPv4 decode row under Kernel Sensors gives another possible cause). Measured resolution is 100% at every hold duration including 0 ms, so this costs nothing in practice; it is listed because the mechanism differs from Linux. |
+| Sensitive file scan is expensive | Medium | `start_sensitive_scan_task` interval is 120s on Windows because `NtQuerySystemInformation` enumerates ALL handles system-wide. The snapshot is now taken at most once per 2 s and shared by every per-PID lookup in that window (it was one snapshot per lookup); the interval is unchanged. |
+| Write-held handles are not enumerated | Low | A handle its owner holds with write, append, delete or ACL-change rights is left out of the open-files enumeration: resolving it would duplicate the handle and keep the file open against its writer. A file a process is writing therefore does not appear in its `open_files`. Lock files are recovered by path through the Restart Manager (one query per process per minute); other written files are the file monitor's to report. |
 | Username resolution via NetUserGetInfo | Low | Uses `NetApiBufferFree`/`NetUserGetInfo` Win32 API for UID-to-username mapping. May fail for domain accounts without network connectivity to the domain controller. |
 | No QUIC/UDP acceleration | Low | Same as Linux without eBPF -- UDP attribution relies on netstat exact match and port cache. |
 
@@ -70,8 +75,9 @@ Each resolution is tagged with its source: `Ebpf`, `MacosLibproc`, `ExactMatch`,
 |-----|----------|---------|
 | Short-lived connection race | Medium | All poll-based strategies (netstat, libproc) can miss connections that open and close between scan cycles. eBPF mitigates this on Linux for TCP only. |
 | PID reuse window | Low | Port-process cache checks `process_start_time` for PID reuse protection, but there is a small race window between process exit and the next sysinfo refresh where a recycled PID could be misattributed. Grace period mitigates this. |
-| `l7_map` unbounded for active sessions | Low | `l7_map` is a `CustomDashMap<Session, L7Resolution>` cleaned up by TTL, but while a session is active its entry is never evicted. Very long-running systems with 100k+ unique sessions could grow large. Mitigated by session pruning in `capture.rs`. |
-| No command-line argument capture | Low | `SessionL7.cmd` and `SessionL7.memory` fields exist but are populated only via `sysinfo::Process`; eBPF returns empty strings for these. |
+| `l7_map` has no size cap | Low | `l7_map` is a `CustomDashMap<Session, L7Resolution>` cleaned up by TTL only: an entry is evicted 5 minutes after it was written (cleanup every 60 s), whether or not its session is still active, and a current session is resolved again on the next update pass. Its size follows the number of sessions seen within that time; a burst of new sessions is not capped the way the session table is (`MAX_TRACKED_SESSIONS`). |
+| Kernel-table resolutions carry fewer fields | Low | `SessionL7.memory`, `run_time`, `cpu_usage`, `accumulated_cpu_time` and `disk_usage` are populated only via `sysinfo::Process`: a session resolved from the eBPF map, the Endpoint Security table or the ETW table carries zeros there, and a zero `start_time` too unless the ES row came from the rundown. eBPF resolutions read `cmd`, `cwd` and lineage from `/proc` while the process lives; ES resolutions carry `cmd` and lineage but no `cwd`; ETW resolutions carry no `cmd`. See "What a resolution carries" in `L7.md`. |
+| Exec in place after the first `sysinfo` listing | Low | `sysinfo` is asked for a process's image only while it has none, so the process table keeps the image it first read for a PID. On macOS a newer exec in the Endpoint Security table supersedes it ("Re-resolution after an exec" in `L7.md`). The eBPF and ETW tables do not record the fact, so on Linux and Windows a process that exec'd in place after its first listing is reported with its earlier image on the paths that read `sysinfo`. |
 | UDP attribution accuracy | Medium | Without kernel-level hooks, UDP process attribution is best-effort across all platforms. netstat2 reports no UDP peer, so a UDP row is matched by the session's local endpoint only: a local port re-bound by another process before the resolver round is attributed to the new owner. |
 | QUIC sessions | Medium | QUIC traffic appears as UDP. Process attribution works through standard UDP resolution paths but has no QUIC-specific awareness (no connection ID tracking, no 0-RTT visibility). |
 
@@ -81,26 +87,29 @@ Each resolution is tagged with its source: `Ebpf`, `MacosLibproc`, `ExactMatch`,
 
 ### Strategy Overview
 
-DNS resolution uses two complementary approaches that feed into a unified domain cache:
+DNS resolution uses two complementary approaches that feed into a unified domain cache, an eBPF hook that attributes DNS queries to processes, and the server name of a session's own TLS ClientHello:
 
 | Strategy | Module | Mechanism |
 |----------|--------|-----------|
 | Passive DNS (packet capture) | `dns.rs` | Intercepts DNS query/response packets from the wire; matches transaction IDs; stores IP-to-domain mappings |
 | Active reverse DNS | `resolver.rs` | Background task performs PTR lookups via hickory-resolver against Google, Cloudflare, and Quad9 DNS with retry and failover |
 | eBPF DNS process attribution | `dns_ebpf.rs` | Linux-only; hooks `udp_sendmsg`, `udpv6_sendmsg`, `__sys_sendto`, `ip4_datagram_connect`, `ip6_datagram_connect` to attribute DNS queries to processes |
+| TLS ClientHello (SNI) | `sni.rs`, `packets.rs` | The server name a session's own ClientHello asks for names its destination; a ClientHello split across TCP segments is reassembled. Not part of the domain cache: the name belongs to the session, not to the address |
 
 Forward DNS (from packet capture) takes priority over reverse DNS when both are available.
+
+A session records each name together with its source (`SessionInfo::record_resolved_names`, on both ends of the session): its own ClientHello, an observed DNS answer for the address, or a reverse lookup, ranked in that order by `DomainResolutionType::source_rank` (3, 2, 1). A different name replaces the current one and brings its own source; the same name from a better-ranked source raises the source. A destination named from the session's ClientHello keeps that name, because the resolver's names are per address and addresses are shared.
 
 ### DNS-Specific Gaps
 
 | Gap | Severity | Details |
 |-----|----------|---------|
-| Encrypted DNS invisible | High | DNS-over-HTTPS (DoH) and DNS-over-TLS (DoT) traffic is encrypted. Passive DNS capture sees nothing; these sessions appear as regular HTTPS/TLS connections to well-known DNS providers (1.1.1.1, 8.8.8.8). No domain attribution for sessions using DoH/DoT. |
+| Encrypted DNS invisible | High | DNS-over-HTTPS (DoH) and DNS-over-TLS (DoT) traffic is encrypted. Passive DNS capture sees nothing; these sessions appear as regular HTTPS/TLS connections to well-known DNS providers (1.1.1.1, 8.8.8.8). No observed-DNS name for the sessions of a client that resolves over DoH/DoT: a TLS session is still named from its own ClientHello (SNI), any other falls back to the reverse lookup. |
 | DNS-over-QUIC invisible | High | Same as DoH/DoT but using QUIC. Appears as UDP traffic to DNS providers with no domain extraction. |
 | No eBPF process attribution for DNS-over-TCP | Medium | `dns_ebpf.rs` hooks `udp_sendmsg`/`udpv6_sendmsg`/`__sys_sendto` -- UDP only. DNS queries sent over TCP (e.g., large responses, zone transfers) bypass these hooks and have no kernel-level process attribution. Passive packet capture still sees the DNS content but cannot attribute it to a process. |
 | No CNAME chain following | Low | Passive DNS captures A/AAAA records from responses but does not follow CNAME chains. If a domain resolves via CNAME, the final IP maps to the original query domain, not intermediate CNAMEs. This is usually the desired behavior but can miss alias relationships. |
-| Resolver drains entire queue at once | Low | `resolver.rs` collects all queued IPs with `drain(..)` before resolving. If the queue is at its 10,000 limit, this creates a burst of 10,000 concurrent reverse DNS lookups. Could spike memory and DNS provider rate limits. |
-| No negative caching TTL for reverse DNS | Low | Failed reverse DNS lookups are stored as `"Unknown"` indefinitely. IPs that later become resolvable (e.g., after DNS propagation) will not be retried. |
+| ~~Resolver drains entire queue at once~~ | Fixed 2026-10-14 | One pass of the resolver loop takes at most 256 addresses from the queue (`MAX_REVERSE_LOOKUPS_PER_PASS`) and runs at most 16 lookups at a time (`MAX_CONCURRENT_REVERSE_LOOKUPS`). Before, the whole queue, up to its 10,000 limit, was drained and looked up at once. |
+| No negative caching TTL for reverse DNS | Low | Failed reverse DNS lookups are stored as `"Unknown"` indefinitely, as are the addresses a stopped resolver had not looked up yet. IPs that later become resolvable (e.g., after DNS propagation) will not be retried while the entry stays in the cache; an observed DNS answer for the address replaces it. |
 | Forward DNS cache does not honor DNS TTL | Low | Passive DNS entries persist until LRU eviction (50,000 entries). A domain that changes IPs (e.g., CDN rotation) will retain stale mappings until evicted. |
 | DNS eBPF map not pruned | Low | `dns_sockets` BPF hashmap is written by kernel kprobes but never garbage-collected from user space. Long-running systems accumulate stale source-port entries. |
 | mDNS not integrated with resolver cache | Low | `mdns.rs` handles multicast DNS discovery separately. mDNS-resolved names are not injected into the reverse DNS cache used by sessions. |
@@ -118,6 +127,7 @@ Forward DNS (from packet capture) takes priority over reverse DNS when both are 
 | DNS resolution caches unbounded | **Fixed** | Added `DNS_CACHE_MAX_ENTRIES = 50,000` with LRU eviction in `dns.rs`. Both `dns_resolutions` and `dns_resolutions_with_process` now track insertion timestamps and evict oldest 10% when over capacity. |
 | Reverse DNS cache unbounded | **Fixed** | Added `REVERSE_DNS_CACHE_MAX_ENTRIES = 50,000` with LRU eviction in `resolver.rs`. Cache tracks insertion timestamps and evicts oldest 10% when over capacity during resolver task cycle. |
 | Resolver queue unbounded | **Fixed** | Added `RESOLVER_QUEUE_MAX_SIZE = 10,000` in `resolver.rs`. New IPs are dropped (with debug log) when queue is full. |
+| Reverse lookups unbounded per pass | **Fixed** | Added `MAX_CONCURRENT_REVERSE_LOOKUPS = 16` and `MAX_REVERSE_LOOKUPS_PER_PASS = 256` in `resolver.rs`. Previously a full queue started every lookup at once, each holding a socket until it answered or timed out. |
 
 ### Cache Size Limits
 
@@ -128,8 +138,11 @@ Forward DNS (from packet capture) takes priority over reverse DNS when both are 
 | `reverse_dns` | `resolver.rs` | 50,000 | LRU (oldest 10% evicted) |
 | `resolver_queue` | `resolver.rs` | 10,000 | Drop new entries |
 | `pending_dns_queries` | `dns.rs` | 65,535 | 30s TTL cleanup |
-| `port_process_cache` | `l7.rs` | 10,000 | TTL-based (5 min for both ephemeral and server ports) |
-| `l7_map` | `l7.rs` | Unbounded | TTL-based cleanup task |
+| `port_process_cache` | `l7.rs` | 10,000 | TTL-based: 5 min since last seen for ephemeral ports and ports below 1024; a port in between is kept past 5 min once it has 10 hits. Above the cap the oldest entries are trimmed |
+| `l7_map` | `l7.rs` | Unbounded | TTL-based cleanup task (5 min after an entry was written, every 60 s) |
+| `open_files_cache` | `open_files.rs` | 4,096 PIDs | 15 s TTL; full, expired entries are dropped, then the oldest half |
+| `locks_held_cache` (Windows) | `open_files.rs` | 4,096 PIDs | 60 s TTL; full, expired entries are dropped, then the oldest half |
+| process-event ring | `process_events.rs` | 16,384 events | Oldest evicted, evictions counted |
 | `per_flow_downsample` | `analyzer.rs` | 200,000 | Cleared when exceeded |
 | `recent_data` | `analyzer.rs` | 800 samples | Sliding window |
 
@@ -171,33 +184,34 @@ confirmed it.
 
 | Gap | Platforms | Closed by | Confirmed on |
 |---|---|---|---|
-| File attribution recorded the last reader, not the writer | macOS, Windows | `7b23842` | Security gate, 2026-09-08 |
-| Writer lost to the `lsof` race when the writer closed first | Linux | `18b7b56` (fanotify) | ubuntu-arm64 gate, 2026-09-07 |
+| File attribution recorded the last reader, not the writer | macOS, Windows | `7b23842` | CI, 2026-09-08 |
+| Writer lost to the `lsof` race when the writer closed first | Linux | `18b7b56` (fanotify) | CI (arm64), 2026-09-07 |
 | Atomic replace left the final path unattributed | macOS | `ea48a38` (rename destination) | |
-| No task-access telemetry at all | Windows | `e566ffd` | Azure Windows runner |
-| Any `PROCESS_VM_READ` open graded as attach | Windows | `157cd5e` | Azure runner: 0x0410 no event, 0x0438 mode 2 |
-| Processes started after the sensor had no image path | Windows | `59be337` | Azure runner: `exec_with_path` 0 of 5 to 8 of 8 |
-| Short-name and device-path spellings split one file's identity | Windows | `8e5b85c`, `7a644b0` | Gate run 34520133863 |
-| `EVENT_TRACE_FLAG_FILE_IO` flooded 6-7 MB/s of discarded events | Windows | `ee6f5f4` | Dogfood host shiawase |
-| BPF map create failed under `RLIMIT_MEMLOCK` | Linux | `ab753b8` | 23,000 Sentry events on 1.4.1 to 1.8.3 |
-| Fork and exit tracepoints never attached on kernel 6.17 | Linux | `c5e2a44` | 6.17 dogfood host |
+| No task-access telemetry at all | Windows | `e566ffd` | Windows Server 2022 |
+| Any `PROCESS_VM_READ` open graded as attach | Windows | `157cd5e` | Windows Server 2022: 0x0410 no event, 0x0438 mode 2 |
+| Processes started after the sensor had no image path | Windows | `59be337` | Windows Server 2022: `exec_with_path` 0 of 5 to 8 of 8 |
+| Short-name and device-path spellings split one file's identity | Windows | `8e5b85c`, `7a644b0` | CI, Windows |
+| `EVENT_TRACE_FLAG_FILE_IO` flooded 6-7 MB/s of discarded events | Windows | `ee6f5f4` | A Windows host running the helper |
+| BPF map create failed under `RLIMIT_MEMLOCK` | Linux | `ab753b8` | Error reports from 1.4.1 to 1.8.3 |
+| Fork and exit tracepoints never attached on kernel 6.17 | Linux | `c5e2a44` | A host on kernel 6.17 |
 | Sensor's own procfs reads re-triggered its ptrace probe | Linux | `6caca3c` | Lima VM 6.8, measured 26,000 ev/s before the filter |
-| CI watch-root fallback watched the filesystem root | all | `657ee49` | Azure runners, 17-24 GB RSS in 6-8 h |
+| CI watch-root fallback watched the filesystem root | all | `657ee49` | CI hosts, 17-24 GB RSS in 6-8 h |
 | Attribution tables recorded every file event on the machine | macOS, Windows | `0f42307` | |
+| A process older than the Endpoint Security client had no kernel row, and its children no ancestry past it | macOS | `2027134` (rundown of the running processes at subscribe) | |
 
 ### Open
 
 | Gap | Severity | Details |
 |---|---|---|
-| No per-sensor unmeasured marker | Medium | Where a sensor is absent it attaches nothing, so the evidence fields it would have set stay false. A consumer reading those fields cannot distinguish an absent sensor from a measured negative. This affects severity grading between a sandboxed host and a fully instrumented one. |
+| No per-sensor unmeasured marker | Medium | Where a sensor is absent it attaches nothing, so the evidence fields it would have set stay false. A consumer reading those fields cannot distinguish an absent sensor from a measured negative. This affects severity grading between a sandboxed host and a fully instrumented one. Closed for one case since 2026-10-16: a file event with no writer carries `writer_unmeasured` while the Endpoint Security client is expected but not subscribed yet (macOS only). The sensors also count what they lost (`l7_es::dropped_message_gaps`, `l7_etw::lost_event_reports`, the process-event ring's evictions). Session attribution and the other evidence fields still carry no marker. |
 | No overhead measurement for the eBPF programs | Medium | There is a measured cost for the Windows FileIo flood and for the L7 re-arm cadence, but no CPU or latency number for the eBPF programs themselves. `EBPF.md` carries only a qualitative claim. |
-| ETW availability decided after a fixed 500 ms sleep | Low | `FlodbaddL7Etw::init` sleeps 500 ms and then reads the flag, so a slow-starting trace session is reported unavailable for the life of the process. |
-| fanotify mark cap below the kernel default | Low | Marks are capped at 4096 against a kernel default `max_user_marks` of 8192 per user. A watch set exceeding the cap silently stops marking further subdirectories. |
+| ~~ETW availability decided after a fixed 500 ms sleep~~ | Fixed 2026-11-09 | `FlodbaddL7Etw::init` waits up to 3 s for the session thread to report whether the trace opened, and the availability flag and the status text are read live afterwards: a session that opens later is reported available, one that ends is reported unavailable. |
+| fanotify mark cap below the kernel default | Low | Directory marks are capped at 4096 against a kernel default `max_user_marks` of 8192 per user. The start-time walk takes at most 3584 of them; 512 stay reserved for directories created afterwards, down to two levels below a watch root. A watch set exceeding the walk's share logs a warning and leaves the deeper directories to `lsof` attribution. |
 | Net-intent LRU may coalesce distinct events | Low | The cgroup egress-intent hook drops repeats of `(tgid, family, proto, port, addr)` inside a 1 s window, so a burst of genuinely distinct connections to the same destination inside that window is reported once. |
 | Linux kernel-time file attribution is coupled to the `ebpf` feature | Low | `fim_fanotify` is gated on `fim` AND `ebpf`, the latter only because it supplies the `nix` dependency with its `fanotify` feature. A Linux build with `fim` but without `ebpf`, which is what 32-bit Linux gets, silently loses kernel-time writer attribution and falls back to the `lsof` race the fanotify work was written to close. |
-| ES file attribution untestable in-process | Low | Endpoint Security suppresses events from its client's own process tree including children, so a single test binary is its own client and never sees its own writes. `tests/fim_attribution_benchmark_test.rs` can only validate init, the tier cascade and the `lsof` fallback. |
+| ES file attribution has no asserting test | Low | `tests/fim_attribution_benchmark_test.rs` drives a writer in a child process through a FIM watcher and reports how many of its events were attributed, but it asserts only that the files were written and that FIM captured `Create` events for them: it passes whatever the ES tier attributed, and it needs a signed, entitled binary running as root. This row used to say that Endpoint Security suppresses the events of its client's own process tree. The code does not bear that out: the main client sets no mute (the only muting calls are on the credential-open client), and its handler does receive the hosting process's own file operations, which is why a close is recorded only when the file was modified and why the FIM delivery probe can wait for a file it created itself. |
 | ETW TCP/IP decode may never key an IPv4 session | Medium | `handle_tcp_event` selects the IPv4 or IPv6 payload by event version alone, never by opcode. Modern kernels emit version 2 for IPv4 Connect/Accept/Reconnect and use separate opcodes for the IPv6 variants, so IPv4 tuples may decode through the V6 arm and never key a session. This would explain the benchmark result that ETW never wins the Windows L7 race mechanically rather than as a latency race. Unverified; no Windows host was available when it was found. |
-| Two ETW consumers on one host contend for the kernel session | Low | `init` unconditionally stops any pre-existing NT Kernel Logger session, and both the helper and the posture daemon now build the `etw` feature. On a host running both, the second to start takes the kernel session from the first. |
+| Two ETW consumers on one host contend for the kernel session | Low | The session thread unconditionally stops any pre-existing NT Kernel Logger session, and both the helper and the posture daemon now build the `etw` feature. On a host running both, the second to start takes the kernel session from the first, whose availability flag then turns false. |
 | ~~No garbage collection of the eBPF connection map~~ | Fixed 2026-09-29 | `l7_connections` rows are retired at `TCP_CLOSE` in the kernel (moved to the `l7_closed_connections` LRU); the unattached `__sk_free` program and its misleading userspace-TTL comment are gone. |
 | Linux task-access probe is ATTACH-only | Low | The `ptrace_may_access` kprobe filters to `PTRACE_MODE_ATTACH`. Read-mode access is deliberately not reported because it is far too noisy, and is covered instead by the procfs open-file route. macOS reports both modes, so the platforms are not symmetric here. |
 
@@ -221,18 +235,18 @@ confirmed it.
 
 ---
 
-#### 2. DNS Resolution Batch Processing
+#### 2. DNS Resolution Batch Processing (done 2026-10-14)
 
 **Location:** `resolver.rs`
 
-**Issue:** The resolver drains the entire queue at once:
+**Issue:** The resolver drained the entire queue at once and started every lookup together.
+
+**Status:** Done. A pass takes at most 256 addresses from the queue, oldest first:
 ```rust
-let to_resolve: Vec<IpAddr> = resolver_queue.write().await.drain(..).collect();
+let take = queue.len().min(MAX_REVERSE_LOOKUPS_PER_PASS);
+queue.drain(..take).collect()
 ```
-
-**Impact:** Low. Could cause memory spike if queue is very large.
-
-**Potential fix:** Process in batches of 100-500 IPs.
+and resolves them at most 16 at a time (`MAX_CONCURRENT_REVERSE_LOOKUPS`). A stop request abandons the lookups in flight and leaves the rest of the queue unresolved, marked `"Unknown"`.
 
 ---
 
@@ -240,9 +254,9 @@ let to_resolve: Vec<IpAddr> = resolver_queue.write().await.drain(..).collect();
 
 **Location:** `l7_macos.rs`
 
-**Issue:** `scan_all_process_sockets(None)` enumerates every PID on the system and queries every socket FD for each. On systems with many processes (500+), this involves thousands of `proc_pidfdinfo` syscalls per L7 resolution cycle.
+**Issue:** `scan_all_process_sockets(None)` enumerates every PID on the system and queries every socket FD for each. On systems with many processes (500+), this involves thousands of `proc_pidfdinfo` syscalls per sweep.
 
-**Current mitigation:** Run via `tokio::task::spawn_blocking` to avoid blocking the async runtime.
+**Current mitigation:** One sweep is shared by every caller (`l7_macos::socket_snapshot`). The resolver round takes its sweep via `tokio::task::spawn_blocking` to avoid blocking the async runtime, at most once per 250 ms, and publishes it; the per-session eager lookup reads the published snapshot for up to 1 s and, on a miss, sweeps again inline at most every 100 ms.
 
 **Potential fix:** Cache the PID list and only rescan processes whose socket FD count changed, or use a differential scan based on `proc_listallpids` delta.
 
@@ -252,7 +266,9 @@ let to_resolve: Vec<IpAddr> = resolver_queue.write().await.drain(..).collect();
 
 **Location:** `l7.rs`
 
-**Issue:** `start_sensitive_scan_task` runs at 120s intervals on Windows because `NtQuerySystemInformation` enumerates ALL system handles. This is significantly slower than Linux (30s) and macOS (60s).
+**Issue:** `start_sensitive_scan_task` runs at 120s intervals on Windows because `NtQuerySystemInformation` enumerates ALL system handles. This is significantly slower than Linux and macOS (30s each).
+
+**Current mitigation:** The handle-table snapshot is taken at most once per 2 s and shared by every per-PID lookup in that window (`win_handles` in `open_files.rs`), each PID's result is cached for 15 s, and a cycle scans at most 50 PIDs.
 
 **Potential fix:** Use `NtQueryInformationProcess` per-process instead of the global handle enumeration, or implement incremental scanning.
 
@@ -264,11 +280,11 @@ let to_resolve: Vec<IpAddr> = resolver_queue.write().await.drain(..).collect();
 
 1. **Long-running capture tests** - Verify memory doesn't grow unbounded over 24+ hours
 2. **High packet rate tests** - Stress test with 100k+ packets/second
-3. **Cache eviction tests** - Verify LRU/TTL eviction works correctly under load
+3. **Cache eviction tests** - Verify LRU/TTL eviction works correctly under load. Unit tests cover the session cap (`capture.rs`), the open-files cache and the lock-holder memo (`open_files.rs`) and the process-event ring (`process_events.rs`); the DNS, reverse DNS and port-process cache evictions have none, and nothing runs any of them under load
 4. **eBPF map saturation** - `l7_ebpf` unit test `closed_connections_leave_the_live_map_and_stay_resolvable` checks that closed connections leave the live map; a 65,536-concurrent-connection saturation test is still missing
 5. **DNS-over-HTTPS detection** - Verify sessions to known DoH providers are at least flagged as DNS-related even without domain extraction
 6. **Cross-platform L7 accuracy** - Covered by `tests/l7_benchmark_test.rs` and `.github/workflows/l7_benchmark.yml`, which run six variants across the three platforms with and without the kernel feature. Results are in `L7.md`.
-7. **Short-lived connection coverage** - Measure what percentage of sub-100ms connections are successfully attributed to processes on each platform
+7. **Short-lived connection coverage** - Measure what percentage of sub-100ms connections are successfully attributed to processes on each platform. `tests/l7_benchmark_test.rs` measures it at 0, 10 and 50 ms with three connections per duration, and probes 0 to 500 ms with three attempts each; a sample large enough to give a percentage is still missing
 
 ---
 
@@ -276,6 +292,7 @@ let to_resolve: Vec<IpAddr> = resolver_queue.write().await.drain(..).collect();
 
 | Date | Change |
 |------|--------|
+| 2026-11-23 | Caught up with the source: the L7 cascade lists ETW and the TCP listener step in the order the resolver runs them; the macOS rows describe the shared libproc snapshot; the eBPF path row describes the thread-name placeholder and its `/proc` replacement; the resolver queue and ETW availability gaps are marked fixed; the `l7_map`, fanotify mark cap, unmeasured-marker and Windows scan rows carry their current facts; the Endpoint Security test row no longer says the client's own events are suppressed; new rows for write-held handles on Windows, the fields a kernel-table resolution leaves empty, and an exec in place after the first `sysinfo` listing; session name sources and their ranking added to the DNS overview |
 | 2026-09-15 | Added the Kernel Sensors section with the closed and open registers; corrected the Windows and macOS L7 rows, which described a state that predates the ETW and Endpoint Security work |
 | 2026-03-18 | Rewrote GAPS.md with comprehensive L7 and DNS strategy analysis; added platform-specific gap tables for eBPF, macOS libproc, Windows, mobile; added DNS resolution gaps (DoH/DoT, eBPF map pruning, TTL handling); added cross-platform L7 gaps |
 | 2026-01-22 | Added `MAX_HISTORY_LENGTH` fix for TCP history string |
