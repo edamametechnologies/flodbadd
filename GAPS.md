@@ -58,7 +58,7 @@ Each resolution is tagged with its source: `Ebpf`, `Etw`, `EndpointSecurity`, `M
 | Gap | Severity | Details |
 |-----|----------|---------|
 | No kernel-time socket-to-PID join | Low | Windows relies on `netstat2::get_sockets_info()` for the join. ETW is enabled, supplies a connection table and is tried first, but in the benchmarks it never resolves a session: its events arrive asynchronously, after `GetExtendedTcpTable` already sees the connection (the IPv4 decode row under Kernel Sensors gives another possible cause). Measured resolution is 100% at every hold duration including 0 ms, so this costs nothing in practice; it is listed because the mechanism differs from Linux. |
-| Sensitive file scan is expensive | Medium | `start_sensitive_scan_task` interval is 120s on Windows because `NtQuerySystemInformation` enumerates ALL handles system-wide. The snapshot is now taken at most once per 2 s and shared by every per-PID lookup in that window (it was one snapshot per lookup); the interval is unchanged. |
+| Sensitive file scan interval | Low | `start_sensitive_scan_task` runs every 120 s on Windows (30 s elsewhere), set when every lookup read the system-wide handle table. A lookup now reads only its own process's table (`win_handles::read_process_table`); the system-wide snapshot remains for a process whose table cannot be read that way. The interval is unchanged. |
 | Write-held handles are not enumerated | Low | A handle its owner holds with write, append, delete or ACL-change rights is left out of the open-files enumeration: resolving it would duplicate the handle and keep the file open against its writer. A file a process is writing therefore does not appear in its `open_files`. Lock files are recovered by path through the Restart Manager (one query per process per minute); other written files are the file monitor's to report. |
 | Username resolution via NetUserGetInfo | Low | Uses `NetApiBufferFree`/`NetUserGetInfo` Win32 API for UID-to-username mapping. May fail for domain accounts without network connectivity to the domain controller. |
 | No QUIC/UDP acceleration | Low | Same as Linux without eBPF -- UDP attribution relies on netstat exact match and port cache. |
@@ -267,11 +267,11 @@ and resolves them at most 16 at a time (`MAX_CONCURRENT_REVERSE_LOOKUPS`). A sto
 
 **Location:** `l7.rs`
 
-**Issue:** `start_sensitive_scan_task` runs at 120s intervals on Windows because `NtQuerySystemInformation` enumerates ALL system handles. This is significantly slower than Linux and macOS (30s each).
+**Issue:** `start_sensitive_scan_task` runs at 120s intervals on Windows, against 30 s on Linux and macOS. The interval was set when every lookup read the system-wide handle table (`NtQuerySystemInformation`), whose cost grows with the handles of every process: a process leaking handles by the million made each snapshot cost most of a second.
 
-**Current mitigation:** The handle-table snapshot is taken at most once per 2 s and shared by every per-PID lookup in that window (`win_handles` in `open_files.rs`), each PID's result is cached for 15 s, and a cycle scans at most 50 PIDs.
+**Current state:** A lookup reads its own process's handle table (`NtQueryInformationProcess`, `ProcessHandleInformation`, in `win_handles::read_process_table`) and names only its file handles, so its cost is that of the handles the process holds. The system-wide snapshot remains for a process whose table cannot be read that way, taken at most once per 2 s and shared by the lookups in that window. Each PID's result is cached for 15 s, and a cycle scans at most 50 PIDs.
 
-**Potential fix:** Use `NtQueryInformationProcess` per-process instead of the global handle enumeration, or implement incremental scanning.
+**Potential fix:** Measure the per-process read on busy Windows hosts and shorten the interval to match the other platforms.
 
 ---
 

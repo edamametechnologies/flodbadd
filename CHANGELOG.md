@@ -14,6 +14,10 @@ databases, sensitive paths) are refreshed in most releases.
 - `tools/doc_sync_check.py`, run in CI, fails when a document cites a path, `make` target, Cargo feature or Rust name that no longer exists.
 - The Lima `make` targets run from the checkout's own path.
 
+### Fixed
+
+- Windows: open files are read from each process's own handle table instead of a system-wide snapshot of every process's handles, so a lookup costs what its process holds. On a host where another process held over a million handles, reading the open files of 25 processes took several seconds and now takes a fraction of one. Handle values and process IDs above 65,535 are read in full, so a process with a large handle table is no longer reported with repeated or wrong paths.
+
 ## 2.3 (2.3.0 to 2.3.3, 2026-11-01 to 2026-11-22)
 
 ### Added

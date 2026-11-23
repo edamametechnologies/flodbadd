@@ -1314,7 +1314,8 @@ impl FlodbaddL7 {
     /// Interval is platform-tuned:
     ///   Linux  – 30 s  (procfs readlinks are RAM-backed, near-zero cost)
     ///   macOS  – 30 s  (keeps active-session open_files propagation responsive)
-    ///   Windows – 120 s (NtQuerySystemInformation enumerates ALL handles system-wide)
+    ///   Windows – 120 s (set when each lookup read the system-wide handle
+    ///             table; a lookup now reads its own process's table)
     async fn start_sensitive_scan_task(&mut self) {
         #[cfg(target_os = "linux")]
         const SENSITIVE_SCAN_INTERVAL_SECS: u64 = 30;
