@@ -1502,7 +1502,8 @@ mod win_handles {
     /// `live_handle_count` (its live count, when known) sizes the first read.
     pub(super) fn read_process_table(pid: u32, live_handle_count: Option<u64>) -> TableRead {
         // SAFETY: plain Win32 calls; the handle is closed on every path.
-        let process = unsafe { OpenProcess(PROCESS_DUP_HANDLE | PROCESS_QUERY_INFORMATION, 0, pid) };
+        let process =
+            unsafe { OpenProcess(PROCESS_DUP_HANDLE | PROCESS_QUERY_INFORMATION, 0, pid) };
         if process.is_null() {
             let duplicate_only = unsafe { OpenProcess(PROCESS_DUP_HANDLE, 0, pid) };
             if duplicate_only.is_null() {
@@ -1856,8 +1857,10 @@ mod win_handles {
         }
 
         fn held_sentinel(name: &str) -> (std::path::PathBuf, std::fs::File) {
-            let dir = std::env::temp_dir()
-                .join(format!("flodbadd-process-table-{}-{name}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!(
+                "flodbadd-process-table-{}-{name}",
+                std::process::id()
+            ));
             std::fs::create_dir_all(&dir).unwrap();
             let path = dir.join("sentinel.txt");
             std::fs::write(&path, b"held").unwrap();
@@ -3127,7 +3130,10 @@ mod tests {
         assert_eq!(std::mem::size_of::<ProcessHandleEntry>(), 40);
         assert_eq!(HEADER_BYTES, 16);
         assert_eq!(std::mem::offset_of!(ProcessHandleEntry, granted_access), 24);
-        assert_eq!(std::mem::offset_of!(ProcessHandleEntry, object_type_index), 28);
+        assert_eq!(
+            std::mem::offset_of!(ProcessHandleEntry, object_type_index),
+            28
+        );
     }
 
     #[test]
@@ -3204,7 +3210,10 @@ mod tests {
     fn a_table_read_is_sized_from_the_live_count_then_from_what_the_kernel_asks() {
         let entry = std::mem::size_of::<ProcessHandleEntry>();
         let fits = |words: usize, entries: usize| words * 8 >= HEADER_BYTES + entries * entry;
-        assert!(fits(handle_table::buffer_words(13_730), 13_730 + 13_730 / 8));
+        assert!(fits(
+            handle_table::buffer_words(13_730),
+            13_730 + 13_730 / 8
+        ));
         assert!(fits(handle_table::buffer_words(0), 256));
         // A count no buffer could hold saturates; the read refuses it.
         assert!(handle_table::buffer_words(u64::MAX) >= usize::MAX / 8);
