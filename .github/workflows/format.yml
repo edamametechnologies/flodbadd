@@ -37,6 +37,14 @@ jobs:
         run: |
           python3 tools/cfg_fallback_check.py
 
+      # The Markdown documents are the crate's public documentation. Fails on
+      # a path, make target, Cargo feature or Rust name they cite that no
+      # longer exists in the tree, and on generic markers of internal
+      # material (register ids, CI run ids, links into private repositories).
+      - name: Check documentation references
+        run: |
+          python3 tools/doc_sync_check.py
+
       - name: Install cargo-hack
         run: |
           cargo install -f cargo-hack
