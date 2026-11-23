@@ -31,8 +31,8 @@ jobs:
       # security-relevant binding -- a fail-open that produces no compile error
       # and no runtime log on builds where the cfg is off. See the script header
       # for the flodbadd/whitelists.rs case this was written for. The script is
-      # kept identical to edamame_core/tools/cfg_fallback_check.py; this copy
-      # scans only this repo.
+      # kept identical to the copies in the other EDAMAME repositories; this
+      # copy scans only this repo.
       - name: Check cfg security fallbacks
         run: |
           python3 tools/cfg_fallback_check.py
@@ -40,7 +40,8 @@ jobs:
       # The Markdown documents are the crate's public documentation. Fails on
       # a path, make target, Cargo feature or Rust name they cite that no
       # longer exists in the tree, and on generic markers of internal
-      # material (register ids, CI run ids, links into private repositories).
+      # material (register ids, CI run ids, links into private repositories)
+      # in the documents, the sources, the tests and the workflows.
       - name: Check documentation references
         run: |
           python3 tools/doc_sync_check.py

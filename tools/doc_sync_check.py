@@ -23,11 +23,14 @@ Two checks:
       landed", "History") are skipped: they describe code as it was.
 
   public (default, with stale)
-      The repository is public: no document, CHANGELOG.md and history
-      sections included, carries a marker of internal material -- a
-      false-positive register id, an internal signal id, a CI run id, a link
-      into a private repository, a dogfood or FP-lab reference. Generic
-      patterns only, so this script names no internal host itself.
+      The repository is public: no document (CHANGELOG.md and history
+      sections included), source file, comment, test, workflow or manifest
+      carries a marker of internal material -- a false-positive register id,
+      an internal signal id, a CI run id, a link or path into a private
+      repository, an internal design-document reference, a dogfood or FP-lab
+      reference. Generic patterns only, so this script names no internal host
+      itself. A file that must name a private repository to work (a manifest,
+      a workflow input) is listed in PUBLIC_EXEMPTIONS with the reason.
 
   changed (--changed [RANGE])
       Lists the source areas a change touched whose documents it did not
@@ -264,31 +267,65 @@ def check_stale() -> list[str]:
     return problems
 
 
-# Markers of internal material that a public document must not carry. Each
+# Markers of internal material that no file of this repository may carry. Each
 # pattern is generic on purpose: listing internal hostnames here would publish
 # them.
+PRIVATE_LINK = "a link into a private repository"
+PRIVATE_PATH = "a path into a private repository"
 PUBLIC_MARKERS = [
     (re.compile(r"\bFP-[A-Z]+-\d+\b"), "a false-positive register id"),
     (re.compile(r"\bBS-\d+\b"), "an internal signal id"),
     (re.compile(r"(?i)\bruns?\b[^\n]{0,24}?\b\d{9,}\b|/actions/runs/\d+"), "a CI run id"),
     (re.compile(r"\.\./edamame_(?:core|app)\b|edamametechnologies/edamame_(?:core|app)\b"),
-     "a link into a private repository"),
+     PRIVATE_LINK),
+    (re.compile(r"\bedamame_(?:core|app)/(?:docs|src|tools|\.github)/|\bdocs/ai-security/"),
+     PRIVATE_PATH),
+    (re.compile(r"\bFLODBADD\d+\b"), "an internal design-document reference"),
     (re.compile(r"(?i)\bdogfood|\bFP[ -]lab\b"), "an internal operations reference"),
 ]
 
+# The sources, tests, workflows and manifests the public check reads, besides
+# the documents. The generated data snapshots (`src/*_db.rs`) carry third-party
+# registry text and are skipped.
+PUBLIC_SOURCE_GLOBS = SOURCE_GLOBS + ["deny.toml", "ebpf/*/src/*.h", "tests/**/*.json"]
 
-def check_public() -> list[str]:
+# Files that must name a private repository to work, by (file, marker). Never
+# add an entry for prose: rewrite it.
+PUBLIC_EXEMPTIONS: dict[tuple[str, str], str] = {
+    ("deny.toml", PRIVATE_LINK):
+        "cargo-deny's allow-git list names every EDAMAME git source the graph may fetch",
+    (".github/workflows/audit.yml", PRIVATE_LINK):
+        "the setup step waits until the runner can read a private repository with "
+        "the token cargo-deny then fetches with",
+    ("tools/cfg_fallback_check.py", PRIVATE_PATH):
+        "kept identical across three repositories; its baseline keys files of the "
+        "sibling repositories it scans when they are checked out",
+}
+
+
+def public_files() -> list[Path]:
+    files = set(DOCS) | {ROOT / "CHANGELOG.md"}
+    for pattern in PUBLIC_SOURCE_GLOBS:
+        for path in ROOT.glob(pattern):
+            if (not path.is_file() or "target" in path.parts
+                    or path.name.endswith("_db.rs") or path == Path(__file__).resolve()):
+                continue
+            files.add(path)
+    return sorted(p for p in files if p.exists())
+
+
+def check_public() -> tuple[list[str], int]:
     problems: list[str] = []
-    for doc in DOCS + [ROOT / "CHANGELOG.md"]:
-        if not doc.exists():
-            continue
-        rel = doc.relative_to(ROOT)
-        for number, line in enumerate(doc.read_text().splitlines(), 1):
+    files = public_files()
+    for path in files:
+        rel = path.relative_to(ROOT)
+        text = path.read_text(errors="replace")
+        for number, line in enumerate(text.splitlines(), 1):
             for pattern, what in PUBLIC_MARKERS:
                 match = pattern.search(line)
-                if match:
-                    problems.append(f"{rel}:{number}: {what} (`{match.group(0)}`) in a public document")
-    return problems
+                if match and (str(rel), what) not in PUBLIC_EXEMPTIONS:
+                    problems.append(f"{rel}:{number}: {what} (`{match.group(0)}`)")
+    return problems, len(files)
 
 
 def changed_files(rng: str | None) -> list[str]:
@@ -334,7 +371,7 @@ def main() -> int:
         return 1 if notes and args.strict else 0
 
     problems = check_stale()
-    exposures = check_public()
+    exposures, scanned = check_public()
     for problem in problems + exposures:
         print(problem)
     if problems:
@@ -342,11 +379,13 @@ def main() -> int:
               "or, for a name that is not this crate's code, add it to EXTERNAL_NAMES / "
               "EXTERNAL_PATHS in tools/doc_sync_check.py with the reason.", file=sys.stderr)
     if exposures:
-        print(f"\ndoc-sync: {len(exposures)} internal reference(s) in public documents. Say what "
-              "the code does without the internal source (public-docs-sync.mdc).", file=sys.stderr)
+        print(f"\ndoc-sync: {len(exposures)} internal reference(s) in this public repository. Say "
+              "what the code does without the internal source (public-docs-sync.mdc).",
+              file=sys.stderr)
     if problems or exposures:
         return 1
-    print(f"doc-sync: {len(DOCS)} documents, no stale reference, no internal reference")
+    print(f"doc-sync: {len(DOCS)} documents, no stale reference; "
+          f"{scanned} files, no internal reference")
     return 0
 
 
