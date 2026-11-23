@@ -62,10 +62,11 @@
 // Cost model (2026-09, after profiling the released daemons on all three platforms):
 // - The expensive part of resolution is asking the OS, not matching. A resolver round
 //   refreshes the process table and dumps the socket table; per-pid open-file enumeration
-//   is a /proc fd walk (Linux), a libproc fd walk (macOS) or a share of a system-wide
-//   handle-table snapshot (Windows). Those are shared and cached, never repeated per socket:
-//   `open_files::get_open_file_paths` serves a per-pid cache, Windows takes one handle
-//   snapshot per window, macOS one libproc socket snapshot (`l7_macos::socket_snapshot`).
+//   is a /proc fd walk (Linux), a libproc fd walk (macOS) or a read of the process's own
+//   handle table (Windows; a system-wide snapshot only for a process whose table cannot be
+//   read). Those are cached, never repeated per socket: `open_files::get_open_file_paths`
+//   serves a per-pid cache, and macOS takes one libproc socket snapshot
+//   (`l7_macos::socket_snapshot`).
 // - Rounds are spaced at least `MIN_ROUND_INTERVAL` apart so a burst of ephemeral sessions
 //   cannot chain several full refreshes back to back.
 // - Eager (packet-path) resolution only consults kernel tables and the shared snapshot;

@@ -16,7 +16,7 @@ databases, sensitive paths) are refreshed in most releases.
 
 ### Fixed
 
-- Windows: open files are read from each process's own handle table instead of a system-wide snapshot of every process's handles, so a lookup costs what its process holds. On a host where another process held over a million handles, reading the open files of 25 processes took several seconds and now takes a fraction of one. Handle values and process IDs above 65,535 are read in full, so a process with a large handle table is no longer reported with repeated or wrong paths.
+- Windows: open files are read from each process's own handle table instead of a system-wide snapshot of every process's handles, so a lookup costs what its process holds. On a host where another process held over a million handles, reading the open files of 25 processes took several seconds and now takes a fraction of one. A process that has exited is read as holding nothing without reading the system-wide table. The system-wide table, still read for a process whose own table cannot be, is the extended one, so on both routes handle values and process IDs above 65,535 are read in full and a process with a large handle table is no longer reported with repeated or wrong paths.
 
 ## 2.3 (2.3.0 to 2.3.3, 2026-11-01 to 2026-11-22)
 

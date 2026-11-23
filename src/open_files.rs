@@ -1241,12 +1241,16 @@ fn enumerate_open_file_paths(pid: u32, _fingerprint: Option<u64>) -> Vec<String>
     paths
 }
 
-/// One process's handle table as Windows returns it
-/// (`NtQueryInformationProcess`, `ProcessHandleInformation`), and the choice
-/// of the handles whose path is resolved. Pure: compiled on Windows, where
-/// `win_handles` reads the table, and in the tests of every platform.
+/// The handle tables Windows returns, as this crate reads them: one
+/// process's (`NtQueryInformationProcess`, `ProcessHandleInformation`) and
+/// the system-wide one (`NtQuerySystemInformation`,
+/// `SystemExtendedHandleInformation`), and the choice of the handles whose
+/// path is resolved. Pure: compiled on Windows, where `win_handles` reads the
+/// tables, and in the tests of every platform.
 #[cfg(any(target_os = "windows", test))]
 mod handle_table {
+    use std::collections::HashMap;
+
     /// Access rights of a handle whose file or directory is being written,
     /// replaced or secured: FILE_WRITE_DATA, FILE_APPEND_DATA, DELETE,
     /// WRITE_DAC, WRITE_OWNER.
@@ -1256,7 +1260,7 @@ mod handle_table {
     /// Whether a handle granted `access` is held with a writer's rights. Its
     /// path is never resolved: resolving duplicates the handle, and the
     /// duplicate would keep the file open against its writer (see
-    /// `win_handles::resolvable`).
+    /// [`resolvable`]).
     pub(super) fn grants_writer_access(access: u32) -> bool {
         access & WRITER_ACCESS != 0
     }
@@ -1275,7 +1279,33 @@ mod handle_table {
         pub reserved: u32,
     }
 
-    /// PROCESS_HANDLE_SNAPSHOT_INFORMATION's header before the entries:
+    /// SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX (stable NT ABI): one handle of the
+    /// system-wide table, its owner's pid and its value full width (the
+    /// older `SystemHandleInformation` entries keep 16 bits of each).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(super) struct SystemHandleEntry {
+        pub object: usize,
+        pub unique_process_id: usize,
+        pub handle_value: usize,
+        pub granted_access: u32,
+        pub creator_back_trace_index: u16,
+        pub object_type_index: u16,
+        pub handle_attributes: u32,
+        pub reserved: u32,
+    }
+
+    /// The two entry types: `repr(C)`, integers only, so every bit pattern
+    /// is a valid entry.
+    ///
+    /// # Safety
+    /// Implement only for such types.
+    unsafe trait TableEntry: Copy {}
+    unsafe impl TableEntry for ProcessHandleEntry {}
+    unsafe impl TableEntry for SystemHandleEntry {}
+
+    /// The header both tables start with before their entries
+    /// (PROCESS_HANDLE_SNAPSHOT_INFORMATION, SYSTEM_HANDLE_INFORMATION_EX):
     /// NumberOfHandles and Reserved, a ULONG_PTR each.
     pub(super) const HEADER_BYTES: usize = 2 * std::mem::size_of::<usize>();
     const ENTRY_BYTES: usize = std::mem::size_of::<ProcessHandleEntry>();
@@ -1286,7 +1316,7 @@ mod handle_table {
     /// The entries of a table read into `buf`, in place: `None` when the
     /// header names more entries than the buffer holds. The buffer is made
     /// of `u64` words so that the entries are aligned.
-    pub(super) fn entries(buf: &[u64]) -> Option<&[ProcessHandleEntry]> {
+    fn table_entries<T: TableEntry>(buf: &[u64]) -> Option<&[T]> {
         let bytes = buf.len().checked_mul(WORD_BYTES)?;
         if bytes < HEADER_BYTES {
             return None;
@@ -1294,20 +1324,32 @@ mod handle_table {
         // SAFETY: `buf` holds at least the header, and a `u64` word is
         // aligned for a `usize`.
         let count = unsafe { std::ptr::read(buf.as_ptr() as *const usize) };
-        let needed = count.checked_mul(ENTRY_BYTES)?.checked_add(HEADER_BYTES)?;
+        let needed = count
+            .checked_mul(std::mem::size_of::<T>())?
+            .checked_add(HEADER_BYTES)?;
         if needed > bytes {
             return None;
         }
-        debug_assert_eq!(HEADER_BYTES % std::mem::align_of::<ProcessHandleEntry>(), 0);
+        debug_assert_eq!(HEADER_BYTES % std::mem::align_of::<T>(), 0);
         // SAFETY: the `count` entries lie inside `buf` (checked above), start
         // at an offset aligned for the entry type, and every bit pattern is a
-        // valid entry (integers only).
+        // valid entry (`TableEntry`).
         Some(unsafe {
             std::slice::from_raw_parts(
-                (buf.as_ptr() as *const u8).add(HEADER_BYTES) as *const ProcessHandleEntry,
+                (buf.as_ptr() as *const u8).add(HEADER_BYTES) as *const T,
                 count,
             )
         })
+    }
+
+    /// One process's table read into `buf` (see [`table_entries`]).
+    pub(super) fn entries(buf: &[u64]) -> Option<&[ProcessHandleEntry]> {
+        table_entries(buf)
+    }
+
+    /// The system-wide table read into `buf` (see [`table_entries`]).
+    pub(super) fn system_entries(buf: &[u64]) -> Option<&[SystemHandleEntry]> {
+        table_entries(buf)
     }
 
     /// Words for a first read of a table of about `handles` entries (the
@@ -1348,6 +1390,64 @@ mod handle_table {
             .map(|entry| entry.handle_value)
             .collect()
     }
+
+    /// Whether this handle's path may be resolved without getting in its
+    /// owner's way. Resolving duplicates the handle into this process, and
+    /// the duplicate keeps the file object open until it is closed: a writer
+    /// that patches or replaces the file it has just written is refused with
+    /// "Access is denied" meanwhile. uv failed exactly so while EDAMAME ran
+    /// on windows-latest ("Failed to update Windows PE resources:
+    /// ...\uv-trampoline-NNNN.exe"; in an end-to-end test Hermes' uv
+    /// installs failed 3/3 with EDAMAME, succeeded 3/3 without).
+    /// Read handles, what the sensitive-file detections need, are still
+    /// resolved; writes to sensitive paths are the file monitor's to see.
+    pub(super) fn resolvable(entry: &SystemHandleEntry) -> bool {
+        !grants_writer_access(entry.granted_access)
+    }
+
+    /// The system-wide table bucketed by owning pid.
+    #[derive(Debug, Default, PartialEq, Eq)]
+    pub(super) struct HandleBuckets {
+        /// The handles of each owner that may be resolved ([`resolvable`]).
+        pub by_pid: HashMap<u32, Vec<usize>>,
+        /// Every handle of each owner, resolvable or not: what the owner's
+        /// live handle count is compared with.
+        pub handle_counts: HashMap<u32, u64>,
+    }
+
+    impl HandleBuckets {
+        /// Whether these buckets still hold `pid`'s table as it is now: its
+        /// live handle count, when known, equals the number of its entries
+        /// here, every handle counted. Compared with the resolvable bucket
+        /// instead, every owner holding one handle with a writer's rights
+        /// (nearly every process: an event or a key opened with full access
+        /// is one) read as changed, and each lookup took a new snapshot.
+        pub(super) fn is_current_for(&self, pid: u32, live_handle_count: Option<u64>) -> bool {
+            live_handle_count
+                .is_none_or(|live| self.handle_counts.get(&pid).copied().unwrap_or(0) == live)
+        }
+    }
+
+    /// Bucket the system-wide table by owning pid: the handles that are
+    /// [`resolvable`], and the count of every handle. An entry whose pid does
+    /// not fit 32 bits (none: a Windows pid is a DWORD) is left out.
+    pub(super) fn bucket_by_pid(entries: &[SystemHandleEntry]) -> HandleBuckets {
+        let mut buckets = HandleBuckets::default();
+        for entry in entries {
+            let Ok(pid) = u32::try_from(entry.unique_process_id) else {
+                continue;
+            };
+            *buckets.handle_counts.entry(pid).or_default() += 1;
+            if resolvable(entry) {
+                buckets
+                    .by_pid
+                    .entry(pid)
+                    .or_default()
+                    .push(entry.handle_value);
+            }
+        }
+        buckets
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -1363,27 +1463,28 @@ mod win_handles {
     //! ([`file_object_type_index`]).
     //!
     //! A system-wide snapshot (`NtQuerySystemInformation(
-    //! SystemHandleInformation)`) remains for a process whose table cannot be
-    //! read that way (this process may duplicate its handles but not query
-    //! it, or the query fails). It copies the handle table of EVERY process:
-    //! a symbolized xperf profile of the released 1.9.0 posture daemon on a
-    //! Windows host (2026-09-19) attributed ~75% of the daemon's CPU
-    //! to `ObpCaptureHandleInformation` / `ExpSnapShotHandleTables` /
+    //! SystemExtendedHandleInformation)`, full-width pids and handle values)
+    //! remains for a process whose table cannot be read that way: this
+    //! process may duplicate its handles but not query it, or the query
+    //! fails. A process that has exited is not one of them: its table is
+    //! gone, the snapshot has nothing for it either ([`TableRead::Exited`]).
+    //! The snapshot copies the handle table of EVERY process: a symbolized
+    //! xperf profile of the released 1.9.0 posture daemon on a Windows host
+    //! (2026-09-19) attributed ~75% of the daemon's CPU to
+    //! `ObpCaptureHandleInformation` / `ExpSnapShotHandleTables` /
     //! `ExLockHandleTableEntry` / `KeZeroPages`, and where another process
     //! leaks handles by the million one snapshot costs most of a second. It
     //! is taken at most once per `SNAPSHOT_TTL`, bucketed by owning pid, and
-    //! shared by the lookups in that window. Its entries carry pids and
-    //! handle values truncated to 16 bits; the per-process table does not.
+    //! shared by the lookups in that window.
     //!
     //! Handles their owner holds with write, append, delete or ACL-change
-    //! rights are never duplicated (see [`resolvable`]).
+    //! rights are never duplicated (see `handle_table::resolvable`).
 
-    use super::handle_table::{self, ProcessHandleEntry};
+    use super::handle_table::{self, HandleBuckets, ProcessHandleEntry};
     use arc_swap::ArcSwapOption;
-    use std::collections::HashMap;
     use std::ffi::c_void;
     use std::ptr;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
     use std::sync::{Arc, OnceLock};
     use std::time::{Duration, Instant};
 
@@ -1392,8 +1493,13 @@ mod win_handles {
 
     const STATUS_INFO_LENGTH_MISMATCH: NTSTATUS = 0xC0000004_u32 as i32;
     const STATUS_BUFFER_TOO_SMALL: NTSTATUS = 0xC0000023_u32 as i32;
+    /// The table query of a process that has exited while something still
+    /// holds a handle to it: its handle table is gone.
+    const STATUS_PROCESS_IS_TERMINATING: NTSTATUS = 0xC000010A_u32 as i32;
     const STATUS_SUCCESS: NTSTATUS = 0;
-    const SYSTEM_HANDLE_INFORMATION_CLASS: u32 = 16;
+    /// `SystemExtendedHandleInformation`: every process's handles, with
+    /// full-width pids and handle values.
+    const SYSTEM_EXTENDED_HANDLE_INFORMATION_CLASS: u32 = 64;
     /// `ProcessHandleInformation`: one process's handle table.
     const PROCESS_HANDLE_INFORMATION_CLASS: u32 = 51;
     /// Reads of one process's table: it can grow between a read that did
@@ -1415,19 +1521,6 @@ mod win_handles {
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const INITIAL_BUF_SIZE: u32 = 1 << 20;
     const MAX_BUF_SIZE: u32 = 512 << 20;
-
-    // Stable NT ABI -- layout verified against ntifs.h SYSTEM_HANDLE_TABLE_ENTRY_INFO.
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    pub(super) struct HandleEntry {
-        pub unique_process_id: u16,
-        pub creator_back_trace_index: u16,
-        pub object_type_index: u8,
-        pub handle_attributes: u8,
-        pub handle_value: u16,
-        pub object: usize,
-        pub granted_access: u32,
-    }
 
     #[link(name = "ntdll")]
     extern "system" {
@@ -1496,6 +1589,10 @@ mod win_handles {
         /// It may duplicate them but its table could not be read: the
         /// system-wide snapshot is the route left.
         Unavailable,
+        /// The process has exited while something still holds a handle to
+        /// it (its parent, this process's own process table): its handle
+        /// table is gone, and the snapshot has nothing for it either.
+        Exited,
     }
 
     /// The paths of the file handles `pid` holds, from its own handle table.
@@ -1513,7 +1610,7 @@ mod win_handles {
             return TableRead::Unavailable;
         }
         let read = match query_process_table(process, live_handle_count) {
-            Some(table) => match handle_table::entries(&table) {
+            Ok(table) => match handle_table::entries(&table) {
                 Some(entries) => {
                     let wanted =
                         handle_table::file_handles_to_resolve(entries, file_object_type_index());
@@ -1521,22 +1618,28 @@ mod win_handles {
                 }
                 None => TableRead::Unavailable,
             },
-            None => TableRead::Unavailable,
+            Err(STATUS_PROCESS_IS_TERMINATING) => TableRead::Exited,
+            Err(_) => TableRead::Unavailable,
         };
         unsafe { CloseHandle(process) };
         read
     }
 
     /// `process`'s handle table, as `u64` words (see
-    /// `handle_table::entries`); `None` when the query fails or the table
-    /// keeps outgrowing the buffer.
-    fn query_process_table(process: HANDLE, live_handle_count: Option<u64>) -> Option<Vec<u64>> {
+    /// `handle_table::entries`); the query's status when it fails, and
+    /// `STATUS_INFO_LENGTH_MISMATCH` when the table keeps outgrowing the
+    /// buffer.
+    fn query_process_table(
+        process: HANDLE,
+        live_handle_count: Option<u64>,
+    ) -> Result<Vec<u64>, NTSTATUS> {
         let mut words = handle_table::buffer_words(live_handle_count.unwrap_or(0));
         for _ in 0..PROCESS_TABLE_READS {
-            let bytes = u32::try_from(words.checked_mul(8)?).ok()?;
-            if bytes > MAX_BUF_SIZE {
-                return None;
-            }
+            let bytes = words
+                .checked_mul(8)
+                .and_then(|bytes| u32::try_from(bytes).ok())
+                .filter(|bytes| *bytes <= MAX_BUF_SIZE)
+                .ok_or(STATUS_INFO_LENGTH_MISMATCH)?;
             let mut table = vec![0u64; words];
             let mut needed: u32 = 0;
             // SAFETY: the buffer is `bytes` long and outlives the call.
@@ -1550,14 +1653,14 @@ mod win_handles {
                 )
             };
             match status {
-                STATUS_SUCCESS => return Some(table),
+                STATUS_SUCCESS => return Ok(table),
                 STATUS_INFO_LENGTH_MISMATCH | STATUS_BUFFER_TOO_SMALL => {
                     words = handle_table::grown_buffer_words(words, needed);
                 }
-                _ => return None,
+                failed => return Err(failed),
             }
         }
-        None
+        Err(STATUS_INFO_LENGTH_MISMATCH)
     }
 
     /// The object type index of a File object, learnt once from a file
@@ -1574,7 +1677,7 @@ mod win_handles {
                 .or_else(|| std::fs::File::open("NUL").ok())?;
             let own = file.as_raw_handle() as usize;
             // SAFETY: the pseudo-handle of this process needs no closing.
-            let table = query_process_table(unsafe { GetCurrentProcess() }, None)?;
+            let table = query_process_table(unsafe { GetCurrentProcess() }, None).ok()?;
             let index = handle_table::entries(&table)?
                 .iter()
                 .find(|entry| entry.handle_value == own)
@@ -1587,11 +1690,7 @@ mod win_handles {
     /// One system-wide snapshot, bucketed by owning pid.
     pub(super) struct HandleSnapshot {
         pub taken_at: Instant,
-        /// The handles of each owner that may be resolved ([`resolvable`]).
-        pub by_pid: HashMap<u32, Vec<u16>>,
-        /// Every handle of each owner, resolvable or not: what the owner's
-        /// live handle count is compared with.
-        pub handle_counts: HashMap<u32, u64>,
+        pub handles: HandleBuckets,
     }
 
     static SNAPSHOT: ArcSwapOption<HandleSnapshot> = ArcSwapOption::const_empty();
@@ -1599,92 +1698,48 @@ mod win_handles {
     /// instead of re-growing from 1 MiB through several
     /// STATUS_INFO_LENGTH_MISMATCH round trips.
     static LAST_BUF_SIZE: AtomicU32 = AtomicU32::new(INITIAL_BUF_SIZE);
+    /// System-wide snapshots taken by this process: a lookup that reads its
+    /// own process's table takes none.
+    static SNAPSHOTS_TAKEN: AtomicU64 = AtomicU64::new(0);
 
-    /// Whether this handle's path may be resolved without getting in its
-    /// owner's way. Resolving duplicates the handle into this process, and
-    /// the duplicate keeps the file object open until it is closed: a writer
-    /// that patches or replaces the file it has just written is refused with
-    /// "Access is denied" meanwhile. uv failed exactly so while EDAMAME ran
-    /// on windows-latest ("Failed to update Windows PE resources:
-    /// ...\uv-trampoline-NNNN.exe"; in an end-to-end test Hermes' uv
-    /// installs failed 3/3 with EDAMAME, succeeded 3/3 without).
-    /// Read handles, what the sensitive-file detections need, are still
-    /// resolved; writes to sensitive paths are the file monitor's to see.
-    pub(super) fn resolvable(entry: &HandleEntry) -> bool {
-        !handle_table::grants_writer_access(entry.granted_access)
-    }
-
-    /// Bucket raw handle-table entries by owning pid, leaving out the handles
-    /// that are not [`resolvable`], and count every handle of each owner
-    /// (pure; unit-tested). The count is what a live handle count is
-    /// compared with: compared with the bucket, every owner holding one
-    /// handle with a writer's rights (nearly every process: an event or a
-    /// key opened with full access is one) read as changed, and each lookup
-    /// took a new snapshot.
-    pub(super) fn bucket_by_pid(
-        entries: &[HandleEntry],
-    ) -> (HashMap<u32, Vec<u16>>, HashMap<u32, u64>) {
-        let mut by_pid: HashMap<u32, Vec<u16>> = HashMap::new();
-        let mut counts: HashMap<u32, u64> = HashMap::new();
-        for entry in entries {
-            let pid = entry.unique_process_id as u32;
-            *counts.entry(pid).or_default() += 1;
-            if resolvable(entry) {
-                by_pid.entry(pid).or_default().push(entry.handle_value);
-            }
-        }
-        (by_pid, counts)
+    #[cfg(test)]
+    pub(super) fn snapshots_taken() -> u64 {
+        SNAPSHOTS_TAKEN.load(Ordering::SeqCst)
     }
 
     fn query_handle_table() -> Option<HandleSnapshot> {
-        let mut buf_size: u32 = LAST_BUF_SIZE.load(Ordering::Relaxed).max(INITIAL_BUF_SIZE);
-        let mut buffer: Vec<u8>;
-        let mut ret_len: u32 = 0;
-
-        loop {
-            buffer = vec![0u8; buf_size as usize];
+        let mut bytes: u32 = LAST_BUF_SIZE.load(Ordering::Relaxed).max(INITIAL_BUF_SIZE);
+        let table = loop {
+            let mut table = vec![0u64; (bytes as usize).div_ceil(8)];
+            let mut needed: u32 = 0;
+            // SAFETY: the buffer is at least `bytes` long and outlives the call.
             let status = unsafe {
                 NtQuerySystemInformation(
-                    SYSTEM_HANDLE_INFORMATION_CLASS,
-                    buffer.as_mut_ptr() as *mut c_void,
-                    buf_size,
-                    &mut ret_len,
+                    SYSTEM_EXTENDED_HANDLE_INFORMATION_CLASS,
+                    table.as_mut_ptr() as *mut c_void,
+                    bytes,
+                    &mut needed,
                 )
             };
             if status == STATUS_INFO_LENGTH_MISMATCH {
-                buf_size = ret_len.max(buf_size).saturating_mul(2);
-                if buf_size > MAX_BUF_SIZE {
-                    return None;
-                }
+                let words = handle_table::grown_buffer_words(table.len(), needed);
+                bytes = match words.checked_mul(8).and_then(|b| u32::try_from(b).ok()) {
+                    Some(grown) if grown <= MAX_BUF_SIZE => grown,
+                    _ => return None,
+                };
                 continue;
             }
             if status != STATUS_SUCCESS {
                 return None;
             }
-            break;
-        }
-        LAST_BUF_SIZE.store(buf_size, Ordering::Relaxed);
-
-        let num_handles = unsafe { *(buffer.as_ptr() as *const u32) };
-        let entry_align = std::mem::align_of::<HandleEntry>();
-        let entries_offset = (std::mem::size_of::<u32>() + entry_align - 1) & !(entry_align - 1);
-        let needed = entries_offset + num_handles as usize * std::mem::size_of::<HandleEntry>();
-        if needed > buffer.len() {
-            return None;
-        }
-
-        let entries = unsafe {
-            std::slice::from_raw_parts(
-                buffer.as_ptr().add(entries_offset) as *const HandleEntry,
-                num_handles as usize,
-            )
+            break table;
         };
-
-        let (by_pid, handle_counts) = bucket_by_pid(entries);
+        LAST_BUF_SIZE.store(bytes, Ordering::Relaxed);
+        SNAPSHOTS_TAKEN.fetch_add(1, Ordering::SeqCst);
+        let entries = handle_table::system_entries(&table)?;
         Some(HandleSnapshot {
             taken_at: Instant::now(),
-            by_pid,
-            handle_counts,
+            handles: handle_table::bucket_by_pid(entries),
         })
     }
 
@@ -1716,12 +1771,12 @@ mod win_handles {
 
     /// Resolve the disk-backed file paths behind `handles` owned by `pid`
     /// (the handle values of the system-wide snapshot).
-    pub(super) fn resolve_paths(pid: u32, handles: &[u16]) -> Vec<String> {
+    pub(super) fn resolve_paths(pid: u32, handles: &[usize]) -> Vec<String> {
         let proc_handle = unsafe { OpenProcess(PROCESS_DUP_HANDLE, 0, pid) };
         if proc_handle.is_null() {
             return Vec::new();
         }
-        let paths = resolve_with(proc_handle, handles.iter().map(|value| *value as usize));
+        let paths = resolve_with(proc_handle, handles.iter().copied());
         unsafe { CloseHandle(proc_handle) };
         paths
     }
@@ -1776,85 +1831,6 @@ mod win_handles {
     #[cfg(test)]
     mod tests {
         use super::*;
-
-        fn entry(pid: u16, handle: u16) -> HandleEntry {
-            HandleEntry {
-                unique_process_id: pid,
-                creator_back_trace_index: 0,
-                object_type_index: 0,
-                handle_attributes: 0,
-                handle_value: handle,
-                object: 0,
-                granted_access: 0,
-            }
-        }
-
-        #[test]
-        fn bucket_by_pid_groups_handles_per_owner() {
-            let entries = [
-                entry(4, 0x10),
-                entry(1652, 0x20),
-                entry(4, 0x30),
-                entry(7, 0x40),
-            ];
-            let (by_pid, counts) = bucket_by_pid(&entries);
-            assert_eq!(by_pid.len(), 3);
-            assert_eq!(by_pid[&4], vec![0x10, 0x30]);
-            assert_eq!(by_pid[&1652], vec![0x20]);
-            assert_eq!(by_pid[&7], vec![0x40]);
-            assert_eq!(counts, HashMap::from([(4, 2), (1652, 1), (7, 1)]));
-        }
-
-        #[test]
-        fn bucket_by_pid_empty_table() {
-            let (by_pid, counts) = bucket_by_pid(&[]);
-            assert!(by_pid.is_empty());
-            assert!(counts.is_empty());
-        }
-
-        /// The count a live handle count is compared with is every handle of
-        /// the owner, those held with a writer's rights included: an owner
-        /// whose table did not move compares equal and forces no new
-        /// snapshot.
-        #[test]
-        fn the_handle_count_includes_the_handles_never_resolved() {
-            let with_access = |handle: u16, granted_access: u32| HandleEntry {
-                granted_access,
-                ..entry(42, handle)
-            };
-            const EVENT_ALL_ACCESS: u32 = 0x001F_0003;
-            let entries = [
-                with_access(0x10, 0x0012_0089), // FILE_GENERIC_READ
-                with_access(0x14, EVENT_ALL_ACCESS),
-                with_access(0x18, 0x0012_019f), // read and write
-            ];
-            let (by_pid, counts) = bucket_by_pid(&entries);
-            assert_eq!(by_pid[&42], vec![0x10]);
-            assert_eq!(counts[&42], 3);
-        }
-
-        #[test]
-        fn handles_held_for_writing_or_replacing_are_never_resolved() {
-            let with_access = |handle: u16, granted_access: u32| HandleEntry {
-                granted_access,
-                ..entry(42, handle)
-            };
-            const FILE_READ_DATA: u32 = 0x0001;
-            const SYNCHRONIZE: u32 = 0x0010_0000;
-            const READ_CONTROL: u32 = 0x0002_0000;
-            let entries = [
-                with_access(0x10, FILE_READ_DATA | SYNCHRONIZE | READ_CONTROL),
-                with_access(0x14, 0x0012_019f), // FILE_GENERIC_READ | FILE_GENERIC_WRITE
-                with_access(0x18, 0x0000_0004 | SYNCHRONIZE), // append
-                with_access(0x1c, 0x0001_0000 | FILE_READ_DATA), // delete (rename / replace)
-                with_access(0x20, 0x0004_0000 | READ_CONTROL), // WRITE_DAC (securing a new directory)
-                with_access(0x24, 0x0008_0000),                // WRITE_OWNER
-                with_access(0x28, 0),
-            ];
-            let (by_pid, counts) = bucket_by_pid(&entries);
-            assert_eq!(by_pid[&42], vec![0x10, 0x28]);
-            assert_eq!(counts[&42], entries.len() as u64);
-        }
 
         fn held_sentinel(name: &str) -> (std::path::PathBuf, std::fs::File) {
             let dir = std::env::temp_dir().join(format!(
@@ -1940,7 +1916,7 @@ mod win_handles {
         /// name another handle of the process, or none. Serial with the
         /// test below, whose snapshot route needs 16-bit handle values.
         #[test]
-        #[serial_test::serial(win_handle_values)]
+        #[serial_test::serial(open_files_os_state)]
         fn a_handle_value_above_sixteen_bits_is_named() {
             extern "system" {
                 fn CreateEventW(
@@ -1976,23 +1952,25 @@ mod win_handles {
         }
 
         /// The two routes name the same files: a file held for reading is
-        /// named by this process's table and by the system-wide snapshot.
-        /// The snapshot keeps 16-bit handle values, so the file is held only
-        /// through a handle whose value fits.
+        /// named by this process's table and by the system-wide snapshot,
+        /// whatever this process's pid and the handle's value (the snapshot
+        /// keeps both full width).
         #[test]
-        #[serial_test::serial(win_handle_values)]
+        #[serial_test::serial(open_files_os_state)]
         fn the_process_table_and_the_snapshot_name_the_same_held_file() {
-            let (path, file) = held_sentinel("routes");
-            let held = copy_with_value(&file, |value| value <= 0xFFFF);
-            drop(file);
-            let held = held.expect("a handle value within 16 bits");
+            let (path, held) = held_sentinel("routes");
             let me = std::process::id();
             let TableRead::Paths(from_table) = read_process_table(me, handle_count(me)) else {
                 panic!("this process's table is readable");
             };
             let snapshot = current_snapshot_max_age(Duration::ZERO).expect("handle snapshot");
-            let from_snapshot = resolve_paths(me, &snapshot.by_pid[&me]);
-            unsafe { CloseHandle(held) };
+            let from_snapshot = snapshot
+                .handles
+                .by_pid
+                .get(&me)
+                .map(|handles| resolve_paths(me, handles))
+                .unwrap_or_default();
+            drop(held);
             assert!(names(&from_table, &path), "{from_table:?}");
             assert!(names(&from_snapshot, &path), "{from_snapshot:?}");
             let _ = std::fs::remove_dir_all(path.parent().unwrap());
@@ -2008,14 +1986,367 @@ mod win_handles {
         }
 
         #[test]
+        #[serial_test::serial(open_files_os_state)]
         fn snapshot_is_shared_within_ttl() {
             // Two consecutive lookups must observe the same snapshot instance
             // (the whole point: one NtQuerySystemInformation per TTL window).
             let a = current_snapshot_max_age(SNAPSHOT_TTL).expect("handle snapshot");
             let b = current_snapshot_max_age(SNAPSHOT_TTL).expect("handle snapshot");
             assert!(Arc::ptr_eq(&a, &b));
-            // Our own process is in the table.
-            assert!(a.by_pid.contains_key(&std::process::id()));
+            // Our own process is in the table, under its full pid.
+            assert!(a.handles.by_pid.contains_key(&std::process::id()));
+        }
+
+        /// A process this one can read is named from its own table: the
+        /// public fresh lookup takes no system-wide snapshot for it.
+        #[test]
+        #[serial_test::serial(open_files_os_state)]
+        fn a_readable_process_is_named_without_a_system_wide_snapshot() {
+            let (path, held) = held_sentinel("no-snapshot");
+            let before = snapshots_taken();
+            let paths = super::super::get_open_file_paths_fresh(std::process::id());
+            let after = snapshots_taken();
+            drop(held);
+            assert!(names(&paths, &path), "{paths:?}");
+            assert_eq!(before, after, "a system-wide snapshot was taken");
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
+
+        /// A process that has exited while this one still holds a handle to
+        /// it (the `Child` below) opens, but its handle table is gone: it is
+        /// read as exited, without a system-wide snapshot.
+        #[test]
+        #[serial_test::serial(open_files_os_state)]
+        fn an_exited_process_is_not_sent_to_the_snapshot() {
+            let mut child = std::process::Command::new("cmd")
+                .args(["/c", "exit"])
+                .spawn()
+                .unwrap();
+            child.wait().unwrap();
+            let pid = child.id();
+            assert!(matches!(
+                read_process_table(pid, handle_count(pid)),
+                TableRead::Exited
+            ));
+            let before = snapshots_taken();
+            let paths = super::super::get_open_file_paths_fresh(pid);
+            let after = snapshots_taken();
+            drop(child);
+            assert!(paths.is_empty(), "{paths:?}");
+            assert_eq!(before, after, "a system-wide snapshot was taken");
+        }
+
+        /// The public fresh lookup (the one the helper's batch calls) names a
+        /// file held only through a handle value above 0xFFFF.
+        #[test]
+        #[serial_test::serial(open_files_os_state)]
+        fn the_fresh_lookup_names_a_wide_handle() {
+            extern "system" {
+                fn CreateEventW(a: *mut c_void, m: i32, i: i32, n: *const u16) -> HANDLE;
+            }
+            let events: Vec<HANDLE> = (0..20_000)
+                .map(|_| unsafe { CreateEventW(ptr::null_mut(), 0, 0, ptr::null()) })
+                .filter(|h| !h.is_null())
+                .collect();
+            let (path, held) = held_sentinel("fresh-wide");
+            let wide = copy_with_value(&held, |value| value > 0xFFFF);
+            drop(held);
+            let wide = wide.expect("a handle value above 0xFFFF");
+            let paths = super::super::get_open_file_paths_fresh(std::process::id());
+            unsafe { CloseHandle(wide) };
+            for event in &events {
+                unsafe { CloseHandle(*event) };
+            }
+            assert!(names(&paths, &path), "{paths:?}");
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
+
+        /// A child process this one may duplicate handles from but not query
+        /// (its DACL grants PROCESS_DUP_HANDLE without
+        /// PROCESS_QUERY_INFORMATION, and this process's SeDebugPrivilege is
+        /// off while it is read): the route its lookup takes is the
+        /// system-wide snapshot. Dropping it restores the privilege and
+        /// kills the child.
+        struct DuplicateOnlyChild {
+            child: std::process::Child,
+            debug_privilege_was: Option<bool>,
+        }
+
+        mod privileges {
+            use super::*;
+
+            #[repr(C)]
+            #[derive(Clone, Copy)]
+            struct Luid {
+                low: u32,
+                high: i32,
+            }
+            #[repr(C)]
+            #[derive(Clone, Copy)]
+            struct TokenPrivileges1 {
+                count: u32,
+                luid: Luid,
+                attributes: u32,
+            }
+            #[link(name = "advapi32")]
+            extern "system" {
+                fn OpenProcessToken(process: HANDLE, access: u32, token: *mut HANDLE) -> i32;
+                fn LookupPrivilegeValueW(
+                    system: *const u16,
+                    name: *const u16,
+                    luid: *mut Luid,
+                ) -> i32;
+                fn AdjustTokenPrivileges(
+                    token: HANDLE,
+                    disable_all: i32,
+                    new: *const TokenPrivileges1,
+                    length: u32,
+                    previous: *mut TokenPrivileges1,
+                    returned: *mut u32,
+                ) -> i32;
+            }
+            extern "system" {
+                fn GetLastError() -> u32;
+            }
+            const TOKEN_ADJUST_PRIVILEGES: u32 = 0x20;
+            const TOKEN_QUERY: u32 = 0x8;
+            const SE_PRIVILEGE_ENABLED: u32 = 0x2;
+            const ERROR_NOT_ALL_ASSIGNED: u32 = 1300;
+
+            /// Sets SeDebugPrivilege in this process's token; the previous
+            /// state, or `None` when the token does not hold it.
+            pub(super) fn set_debug_privilege(enabled: bool) -> Option<bool> {
+                let name: Vec<u16> = "SeDebugPrivilege"
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
+                // SAFETY: plain Win32 calls over local buffers; the token is
+                // closed on every path.
+                unsafe {
+                    let mut token: HANDLE = ptr::null_mut();
+                    if OpenProcessToken(
+                        GetCurrentProcess(),
+                        TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                        &mut token,
+                    ) == 0
+                    {
+                        return None;
+                    }
+                    let mut luid = Luid { low: 0, high: 0 };
+                    let mut previous = None;
+                    if LookupPrivilegeValueW(ptr::null(), name.as_ptr(), &mut luid) != 0 {
+                        let new = TokenPrivileges1 {
+                            count: 1,
+                            luid,
+                            attributes: if enabled { SE_PRIVILEGE_ENABLED } else { 0 },
+                        };
+                        let mut old = TokenPrivileges1 {
+                            count: 0,
+                            luid,
+                            attributes: 0,
+                        };
+                        let mut returned = 0u32;
+                        let ok = AdjustTokenPrivileges(
+                            token,
+                            0,
+                            &new,
+                            std::mem::size_of::<TokenPrivileges1>() as u32,
+                            &mut old,
+                            &mut returned,
+                        );
+                        if ok != 0 && GetLastError() != ERROR_NOT_ALL_ASSIGNED {
+                            // An unchanged privilege is not listed in the
+                            // previous state: it already had the new value.
+                            previous = Some(if old.count == 0 {
+                                enabled
+                            } else {
+                                old.attributes & SE_PRIVILEGE_ENABLED != 0
+                            });
+                        }
+                    }
+                    CloseHandle(token);
+                    previous
+                }
+            }
+        }
+
+        impl DuplicateOnlyChild {
+            /// A child holding `file` for reading through one handle, placed
+            /// after `filler` copies of an event in its table (enough of them
+            /// put the file's handle value above 0xFFFF); then its DACL is
+            /// narrowed and this process's SeDebugPrivilege turned off.
+            fn holding(file: &std::fs::File, filler: usize) -> (Self, usize) {
+                use std::os::windows::io::AsRawHandle;
+                #[link(name = "advapi32")]
+                extern "system" {
+                    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                        sddl: *const u16,
+                        revision: u32,
+                        descriptor: *mut *mut c_void,
+                        length: *mut u32,
+                    ) -> i32;
+                    fn GetSecurityDescriptorDacl(
+                        descriptor: *mut c_void,
+                        present: *mut i32,
+                        dacl: *mut *mut c_void,
+                        defaulted: *mut i32,
+                    ) -> i32;
+                    fn SetSecurityInfo(
+                        handle: HANDLE,
+                        object_type: u32,
+                        information: u32,
+                        owner: *mut c_void,
+                        group: *mut c_void,
+                        dacl: *mut c_void,
+                        sacl: *mut c_void,
+                    ) -> u32;
+                }
+                extern "system" {
+                    fn LocalFree(memory: *mut c_void) -> *mut c_void;
+                    fn CreateEventW(a: *mut c_void, m: i32, i: i32, n: *const u16) -> HANDLE;
+                }
+                const SE_KERNEL_OBJECT: u32 = 6;
+                const DACL_SECURITY_INFORMATION: u32 = 4;
+                let child = std::process::Command::new("ping")
+                    .args(["-n", "120", "127.0.0.1"])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .spawn()
+                    .expect("child");
+                let target = child.as_raw_handle() as HANDLE;
+                let current = unsafe { GetCurrentProcess() };
+                let place = |source: HANDLE| -> usize {
+                    let mut remote: HANDLE = ptr::null_mut();
+                    let ok = unsafe {
+                        DuplicateHandle(
+                            current,
+                            source,
+                            target,
+                            &mut remote,
+                            0,
+                            0,
+                            DUPLICATE_SAME_ACCESS,
+                        )
+                    };
+                    assert_ne!(ok, 0, "a handle placed in the child");
+                    remote as usize
+                };
+                if filler > 0 {
+                    let event = unsafe { CreateEventW(ptr::null_mut(), 0, 0, ptr::null()) };
+                    assert!(!event.is_null());
+                    for _ in 0..filler {
+                        place(event);
+                    }
+                    unsafe { CloseHandle(event) };
+                }
+                let value = place(file.as_raw_handle() as HANDLE);
+                // Everyone: PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION,
+                // SYNCHRONIZE, PROCESS_TERMINATE; no PROCESS_QUERY_INFORMATION.
+                let sddl: Vec<u16> = "D:(A;;0x101041;;;WD)"
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
+                // SAFETY: plain Win32 calls; the descriptor is freed below.
+                unsafe {
+                    let mut descriptor: *mut c_void = ptr::null_mut();
+                    assert_ne!(
+                        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                            sddl.as_ptr(),
+                            1,
+                            &mut descriptor,
+                            ptr::null_mut(),
+                        ),
+                        0
+                    );
+                    let (mut present, mut defaulted) = (0, 0);
+                    let mut dacl: *mut c_void = ptr::null_mut();
+                    GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted);
+                    let set = SetSecurityInfo(
+                        target,
+                        SE_KERNEL_OBJECT,
+                        DACL_SECURITY_INFORMATION,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        dacl,
+                        ptr::null_mut(),
+                    );
+                    LocalFree(descriptor);
+                    assert_eq!(set, 0, "the child's DACL narrowed");
+                }
+                let debug_privilege_was = privileges::set_debug_privilege(false);
+                (
+                    Self {
+                        child,
+                        debug_privilege_was,
+                    },
+                    value,
+                )
+            }
+
+            /// The route this process's lookups take for the child: the
+            /// child must be duplicable and not queryable.
+            fn assert_fallback_route(&self) {
+                let pid = self.child.id();
+                let full =
+                    unsafe { OpenProcess(PROCESS_DUP_HANDLE | PROCESS_QUERY_INFORMATION, 0, pid) };
+                let duplicate_only = unsafe { OpenProcess(PROCESS_DUP_HANDLE, 0, pid) };
+                for handle in [full, duplicate_only] {
+                    if !handle.is_null() {
+                        unsafe { CloseHandle(handle) };
+                    }
+                }
+                assert!(full.is_null(), "the child must not be queryable");
+                assert!(!duplicate_only.is_null(), "the child must be duplicable");
+                assert!(matches!(
+                    read_process_table(pid, handle_count(pid)),
+                    TableRead::Unavailable
+                ));
+            }
+        }
+
+        impl Drop for DuplicateOnlyChild {
+            fn drop(&mut self) {
+                if let Some(enabled) = self.debug_privilege_was {
+                    privileges::set_debug_privilege(enabled);
+                }
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
+
+        /// A process this one may duplicate from but not query is still
+        /// named, through the system-wide snapshot.
+        #[test]
+        #[serial_test::serial(open_files_os_state)]
+        fn a_duplicate_only_process_is_named_through_the_snapshot() {
+            let (path, file) = held_sentinel("dup-only");
+            let (child, _) = DuplicateOnlyChild::holding(&file, 0);
+            drop(file);
+            child.assert_fallback_route();
+            let before = snapshots_taken();
+            let paths = super::super::get_open_file_paths_fresh(child.child.id());
+            let after = snapshots_taken();
+            drop(child);
+            assert!(names(&paths, &path), "{paths:?}");
+            assert!(after > before, "the snapshot route was not taken");
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
+
+        /// The same, with the child's handle to the file above 0xFFFF: the
+        /// snapshot reads handle values in full (`SystemExtendedHandleInformation`).
+        /// Its low 16 bits name one of the child's event handles.
+        #[test]
+        #[serial_test::serial(open_files_os_state)]
+        fn a_duplicate_only_process_s_wide_handle_is_named_through_the_snapshot() {
+            let (path, file) = held_sentinel("dup-only-wide");
+            let (child, value) = DuplicateOnlyChild::holding(&file, 17_000);
+            drop(file);
+            assert!(value > 0xFFFF, "handle value {value:#x}");
+            child.assert_fallback_route();
+            let paths = super::super::get_open_file_paths_fresh(child.child.id());
+            drop(child);
+            assert!(names(&paths, &path), "{paths:?}");
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
         }
     }
 }
@@ -2036,7 +2367,7 @@ fn enumerate_open_file_paths_with_max_age(
 ) -> Vec<String> {
     match win_handles::read_process_table(pid, live_handle_count) {
         win_handles::TableRead::Paths(paths) => paths,
-        win_handles::TableRead::NoAccess => Vec::new(),
+        win_handles::TableRead::NoAccess | win_handles::TableRead::Exited => Vec::new(),
         win_handles::TableRead::Unavailable => {
             enumerate_from_shared_snapshot(pid, live_handle_count, max_age)
         }
@@ -2059,15 +2390,12 @@ fn enumerate_from_shared_snapshot(
         Some(s) => s,
         None => return Vec::new(),
     };
-    if let Some(live) = live_handle_count {
-        let in_snapshot = snapshot.handle_counts.get(&pid).copied().unwrap_or(0);
-        if in_snapshot != live {
-            if let Some(fresh) = win_handles::current_snapshot_max_age(Duration::ZERO) {
-                snapshot = fresh;
-            }
+    if !snapshot.handles.is_current_for(pid, live_handle_count) {
+        if let Some(fresh) = win_handles::current_snapshot_max_age(Duration::ZERO) {
+            snapshot = fresh;
         }
     }
-    match snapshot.by_pid.get(&pid) {
+    match snapshot.handles.by_pid.get(&pid) {
         Some(handles) => win_handles::resolve_paths(pid, handles),
         None => Vec::new(),
     }
@@ -2294,6 +2622,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(open_files_os_state)]
     fn fresh_lookup_sees_a_handle_opened_after_the_cached_enumeration() {
         // End-to-end on the real OS: populate the cache for self, open a new
         // file, then ask for a fresh read. Unlike the cached lookup this is
@@ -2392,6 +2721,7 @@ mod tests {
     /// cost the same as the first; now it is served from memory.
     #[test]
     #[ignore]
+    #[serial_test::serial(open_files_os_state)]
     #[cfg(any(feature = "packetcapture", feature = "etw", feature = "fim"))]
     fn timing_probe_open_files_50_pids_twice() {
         let mut sys = sysinfo::System::new();
@@ -2415,8 +2745,8 @@ mod tests {
             eprintln!(
                 "open_files timing probe: one SystemHandleInformation snapshot = {:?} ({} pids, {} handles)",
                 ts.elapsed(),
-                snap.by_pid.len(),
-                snap.by_pid.values().map(|v| v.len()).sum::<usize>()
+                snap.handles.by_pid.len(),
+                snap.handles.handle_counts.values().sum::<u64>()
             );
         }
         let t0 = Instant::now();
@@ -2476,6 +2806,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(open_files_os_state)]
     fn public_wrapper_populates_cache_for_own_pid() {
         // Other tests in this binary open and close files concurrently, so
         // two consecutive own-pid lookups may legitimately differ (the fd
@@ -2604,6 +2935,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(open_files_os_state)]
     fn test_get_open_file_paths_with_known_fd() {
         use std::fs::File;
         use std::io::Write;
@@ -2914,6 +3246,7 @@ mod tests {
     /// the browser and holds a `LOCK` file; a child record of the same image
     /// gets it (not on Windows, where a lock file never shows).
     #[test]
+    #[serial_test::serial(open_files_os_state)]
     fn a_resolution_records_the_same_image_parent_s_locks() {
         install_test_lock_names();
         let dir = std::env::temp_dir().join(format!("flodbadd-parent-lock-{}", std::process::id()));
@@ -3088,7 +3421,7 @@ mod tests {
 
     // --- one process's handle table (Windows; the parsing is pure) ---
 
-    use handle_table::{ProcessHandleEntry, HEADER_BYTES};
+    use handle_table::{ProcessHandleEntry, SystemHandleEntry, HEADER_BYTES};
 
     fn handle_entry(
         handle_value: usize,
@@ -3106,9 +3439,10 @@ mod tests {
         }
     }
 
-    /// A table as `NtQueryInformationProcess(ProcessHandleInformation)`
-    /// writes it: the entry count, a reserved word, the entries.
-    fn table_words(entries: &[ProcessHandleEntry]) -> Vec<u64> {
+    /// A table as `NtQueryInformationProcess(ProcessHandleInformation)` and
+    /// `NtQuerySystemInformation(SystemExtendedHandleInformation)` write it:
+    /// the entry count, a reserved word, the entries.
+    fn table_words<T: Copy>(entries: &[T]) -> Vec<u64> {
         let entry_bytes = std::mem::size_of_val(entries);
         let mut words = vec![0u64; (HEADER_BYTES + entry_bytes).div_ceil(8)];
         // SAFETY: the buffer holds the header and the entries.
@@ -3147,7 +3481,10 @@ mod tests {
             handle_table::entries(&table_words(&entries)),
             Some(&entries[..])
         );
-        assert_eq!(handle_table::entries(&table_words(&[])), Some(&[][..]));
+        assert_eq!(
+            handle_table::entries(&table_words::<ProcessHandleEntry>(&[])),
+            Some(&[][..])
+        );
     }
 
     /// A header naming more entries than the buffer holds is refused, never
@@ -3158,7 +3495,7 @@ mod tests {
         let mut cut = table_words(&entries);
         cut.truncate(cut.len() - 1);
         assert_eq!(handle_table::entries(&cut), None);
-        let mut huge = table_words(&[]);
+        let mut huge = table_words::<ProcessHandleEntry>(&[]);
         // SAFETY: the buffer holds the header.
         unsafe { std::ptr::write(huge.as_mut_ptr() as *mut usize, usize::MAX) };
         assert_eq!(handle_table::entries(&huge), None);
@@ -3222,5 +3559,134 @@ mod tests {
         assert!(grown * 8 >= needed as usize);
         assert!(handle_table::grown_buffer_words(1_000, 8) >= 2_000);
         assert!(handle_table::grown_buffer_words(usize::MAX, u32::MAX) > 0);
+    }
+
+    fn system_entry(pid: usize, handle_value: usize, granted_access: u32) -> SystemHandleEntry {
+        SystemHandleEntry {
+            object: 0xffff_8000_0000_1000,
+            unique_process_id: pid,
+            handle_value,
+            granted_access,
+            creator_back_trace_index: 0,
+            object_type_index: 42,
+            handle_attributes: 0,
+            reserved: 0,
+        }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn a_system_handle_entry_has_the_layout_windows_writes() {
+        assert_eq!(std::mem::size_of::<SystemHandleEntry>(), 40);
+        assert_eq!(
+            std::mem::offset_of!(SystemHandleEntry, unique_process_id),
+            8
+        );
+        assert_eq!(std::mem::offset_of!(SystemHandleEntry, handle_value), 16);
+        assert_eq!(std::mem::offset_of!(SystemHandleEntry, granted_access), 24);
+        assert_eq!(
+            std::mem::offset_of!(SystemHandleEntry, object_type_index),
+            30
+        );
+    }
+
+    #[test]
+    fn the_system_table_is_read_in_place() {
+        let entries = [
+            system_entry(4, 0x10, 0x0012_0089),
+            system_entry(101_952, 0x1_3bd0, 0x0012_0089),
+        ];
+        assert_eq!(
+            handle_table::system_entries(&table_words(&entries)),
+            Some(&entries[..])
+        );
+        let mut cut = table_words(&entries);
+        cut.truncate(cut.len() - 1);
+        assert_eq!(handle_table::system_entries(&cut), None);
+    }
+
+    #[test]
+    fn bucket_by_pid_groups_handles_per_owner() {
+        let entries = [
+            system_entry(4, 0x10, 0),
+            system_entry(1652, 0x20, 0),
+            system_entry(4, 0x30, 0),
+            system_entry(7, 0x40, 0),
+        ];
+        let buckets = handle_table::bucket_by_pid(&entries);
+        assert_eq!(buckets.by_pid.len(), 3);
+        assert_eq!(buckets.by_pid[&4], vec![0x10, 0x30]);
+        assert_eq!(buckets.by_pid[&1652], vec![0x20]);
+        assert_eq!(buckets.by_pid[&7], vec![0x40]);
+        assert_eq!(
+            buckets.handle_counts,
+            HashMap::from([(4, 2), (1652, 1), (7, 1)])
+        );
+    }
+
+    #[test]
+    fn bucket_by_pid_empty_table() {
+        assert_eq!(
+            handle_table::bucket_by_pid(&[]),
+            handle_table::HandleBuckets::default()
+        );
+    }
+
+    #[test]
+    fn handles_held_for_writing_or_replacing_are_never_resolved() {
+        const FILE_READ_DATA: u32 = 0x0001;
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        const READ_CONTROL: u32 = 0x0002_0000;
+        let entries = [
+            system_entry(42, 0x10, FILE_READ_DATA | SYNCHRONIZE | READ_CONTROL),
+            system_entry(42, 0x14, 0x0012_019f), // FILE_GENERIC_READ | FILE_GENERIC_WRITE
+            system_entry(42, 0x18, 0x0000_0004 | SYNCHRONIZE), // append
+            system_entry(42, 0x1c, 0x0001_0000 | FILE_READ_DATA), // delete (rename / replace)
+            system_entry(42, 0x20, 0x0004_0000 | READ_CONTROL), // WRITE_DAC (securing a new directory)
+            system_entry(42, 0x24, 0x0008_0000),                // WRITE_OWNER
+            system_entry(42, 0x28, 0),
+        ];
+        let buckets = handle_table::bucket_by_pid(&entries);
+        assert_eq!(buckets.by_pid[&42], vec![0x10, 0x28]);
+        assert_eq!(buckets.handle_counts[&42], entries.len() as u64);
+    }
+
+    /// Pids and handle values above 16 bits stay whole: the owner 0x1_0004
+    /// is not the owner 4, and a handle at 0x1_3bd0 is not the one at 0x3bd0
+    /// (the system-wide table of `SystemHandleInformation` truncated both).
+    #[test]
+    fn pids_and_handle_values_above_sixteen_bits_stay_whole() {
+        let entries = [
+            system_entry(4, 0x3bd0, 0x0012_0089),
+            system_entry(0x1_0004, 0x1_3bd0, 0x0012_0089),
+            system_entry(0x1_0004, 0x3bd0, 0x0012_019f), // a writer at the alias
+        ];
+        let buckets = handle_table::bucket_by_pid(&entries);
+        assert_eq!(buckets.by_pid[&4], vec![0x3bd0]);
+        assert_eq!(buckets.by_pid[&0x1_0004], vec![0x1_3bd0]);
+        assert_eq!(buckets.handle_counts[&0x1_0004], 2);
+    }
+
+    /// The shared snapshot is current for an owner whose live handle count
+    /// equals the count of its entries, every handle counted: a process
+    /// holding handles with a writer's rights forces no new snapshot.
+    #[test]
+    fn a_snapshot_is_current_while_the_owner_s_count_has_not_moved() {
+        const EVENT_ALL_ACCESS: u32 = 0x001F_0003;
+        let buckets = handle_table::bucket_by_pid(&[
+            system_entry(42, 0x10, 0x0012_0089), // FILE_GENERIC_READ
+            system_entry(42, 0x14, EVENT_ALL_ACCESS),
+            system_entry(42, 0x18, 0x0012_019f), // read and write
+        ]);
+        assert_eq!(buckets.by_pid[&42], vec![0x10]);
+        assert!(buckets.is_current_for(42, Some(3)));
+        assert!(
+            !buckets.is_current_for(42, Some(1)),
+            "the resolvable bucket is not the count"
+        );
+        assert!(!buckets.is_current_for(42, Some(4)));
+        assert!(buckets.is_current_for(42, None));
+        assert!(buckets.is_current_for(7, Some(0)));
+        assert!(!buckets.is_current_for(7, Some(1)));
     }
 }
