@@ -307,7 +307,7 @@ mod tests {
     }
 
     /// A NAT64 address (an iPhone hotspot's 64:ff9b::/96) has the ASN of the
-    /// IPv4 address it embeds; fmba-3 logged 69 failed lookups of such
+    /// IPv4 address it embeds; a macOS host logged 69 failed lookups of such
     /// addresses in 6 minutes on 2026-10-11. An IPv4-mapped address likewise.
     #[tokio::test]
     #[serial]
@@ -327,7 +327,7 @@ mod tests {
         assert_eq!(get_ipv6_asn(&mapped).await.map(|r| r.as_number), Some(174));
     }
 
-    /// Special-purpose addresses the dogfood hosts failed to look up (CGNAT,
+    /// Special-purpose addresses that hosts were seen failing to look up (CGNAT,
     /// the 464XLAT CLAT address, TEST-NET-1, NAT64 forms of them) and their
     /// siblings: no ASN, nothing searched or cached, no failure logged.
     #[tokio::test]

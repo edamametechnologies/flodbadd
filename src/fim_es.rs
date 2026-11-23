@@ -1,5 +1,4 @@
-//! Endpoint Security as the FIM event source on macOS (FLODBADD2 §1b.2,
-//! "ES as the FIM event source").
+//! Endpoint Security as the FIM event source on macOS.
 //!
 //! Until 2026-09-08 the macOS FIM ran on FSEvents (`notify`) and only asked
 //! Endpoint Security *who* wrote a path after the fact. ES already delivers
@@ -104,8 +103,8 @@ pub fn is_active() -> bool {
 /// same process found the stopped watcher's sink, fell back to FSEvents for
 /// the rest of the process's life, and its events carried a writer only when
 /// the kernel path table happened to hold the path (eight starts in one
-/// helper process on the operator Mac, 2026-10-29; the AWS CLI's sqlite
-/// sidecar writes with no writer at all, FP-MAC-52).
+/// helper process on a macOS host, 2026-10-29; the AWS CLI's sqlite
+/// sidecar writes arrived with no writer at all).
 pub fn uninstall() {
     SINK.store(None);
 }

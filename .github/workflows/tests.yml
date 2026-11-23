@@ -415,9 +415,8 @@ jobs:
           # runner compromise evidence, and vulnerability history persists
           # them until explicitly cleared.
           #
-          # Mirrors the FP-CI-13 v2.2 multi-path cleanup in
-          # edamame_core/.github/workflows/tests.yml. Three best-effort
-          # paths (set +e + || true throughout) because each platform has a
+          # The same multi-path cleanup as the other EDAMAME repositories'
+          # test workflows. Three best-effort paths (set +e + || true throughout) because each platform has a
           # different combination of working tools:
           #
           #   A) edamame_cli RPC -- preferred; truncates the FIM event ring,
@@ -428,11 +427,11 @@ jobs:
           #      on runners that ran Setup EDAMAME Posture.
           #      background-clear-vulnerability-history (added in v1.3.12)
           #      reaches the daemon's in-memory action_history.
-          #   C) On-disk JSON manipulation of agentic_config.json -- mirrors
-          #      self_hosted/clear_runner_vuln_history.sh; truncates the
+          #   C) On-disk JSON manipulation of agentic_config.json -- the
+          #      runners' own cleanup script does the same; truncates the
           #      persisted action_history's VulnerabilityDetection entries.
           set +e
-          echo "::group::FP-CI-13 cleanup"
+          echo "::group::Vulnerability history cleanup"
 
           EDAMAME_CLI_OK=false
           CLI_EXE=""
@@ -774,12 +773,12 @@ jobs:
           # runner compromise evidence, and vulnerability history persists
           # them until explicitly cleared.
           #
-          # Mirrors the FP-CI-13 v2.2 multi-path cleanup in
-          # edamame_core/.github/workflows/tests.yml. Critical for
+          # The same multi-path cleanup as the other EDAMAME repositories'
+          # test workflows. Critical for
           # ubuntu:18.04 where edamame_cli's musl loader is unavailable,
           # leaving Path A ineffective; Path B/C cover that case.
           set +e
-          echo "::group::FP-CI-13 cleanup"
+          echo "::group::Vulnerability history cleanup"
 
           EDAMAME_CLI_OK=false
           CLI_EXE=""

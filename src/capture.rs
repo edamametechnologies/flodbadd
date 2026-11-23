@@ -1507,14 +1507,14 @@ impl FlodbaddCapture {
             // kernel coalescing TCP segments via GRO into large "super
             // packets", a busy interface then drives one userspace wakeup +
             // syscall per delivered packet, which shows up as sustained
-            // capture-thread CPU (observed at ~40% of a core on the Linux
-            // dogfood host). Disabling immediate mode and giving the kernel an
+            // capture-thread CPU (observed at ~40% of a core on a Linux
+            // desktop host). Disabling immediate mode and giving the kernel an
             // 8 MiB capture ring lets packets be delivered in batches; the
             // 100ms read timeout below still bounds delivery latency on quiet
             // links, so session/DNS/L7 processing is unaffected.
             //
             // macOS (BPF) and Windows (Npcap) do not exhibit the same
-            // per-packet syscall storm in the dogfood perf data, so they keep
+            // per-packet syscall storm in the measured CPU profiles, so they keep
             // immediate mode for the lowest-latency delivery.
             #[cfg(target_os = "linux")]
             {
@@ -7672,7 +7672,7 @@ mod tests {
 
     /// A skipped restart reports what it skipped, so a caller logs no
     /// success for it ("Capture restarted successfully" after "Restart
-    /// skipped", shiawase and fmba-3 helpers, 2026-10-10..13).
+    /// skipped", Windows and macOS helpers, 2026-10-10..13).
     #[tokio::test]
     #[serial]
     async fn test_skipped_restarts_are_not_reported_as_restarts() {

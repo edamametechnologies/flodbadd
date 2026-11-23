@@ -1,5 +1,5 @@
-// BS-10: remember which process opened a cold credential file, after the
-// descriptor is closed (edamame_core/docs/ai-security/17-case-studies.md, change 1).
+// Remember which process opened a cold credential file, after the
+// descriptor is closed.
 //
 // The open-file poll only sees a credential file while it is held open. An
 // in-process stealer (the @solana/web3.js 1.95.6 shape) reads the key and
@@ -643,17 +643,13 @@ mod linux {
     /// refused, a home that came up later) is marked within this interval.
     /// Every pass adds every mark again: `FAN_MARK_ADD` on a marked inode
     /// changes nothing, and the kernel drops a mark with its inode when the
-    /// directory is deleted. Until 2.3.2 a pass skipped a directory whose
-    /// (device, inode) had not changed, and ext4 hands a freed inode number
-    /// straight back to the next `mkdir` of the same name: a `~/.ssh` deleted
-    /// and created again kept its identity, the sensor believed it marked,
-    /// the kernel held no mark, and the directory stayed unwatched for the
-    /// life of the daemon (the posture gate's `sneakpeek_split` misses on
-    /// ubuntu-x64, runs 41637053642 and 41654883355, 2026-11-03; reproduced
-    /// on 6.8 / ext4, docs/ai-security/05-kernel-sensors.md). The pass also
-    /// ran every 300 s, which was the cell's latency when the inode did
-    /// change (413 s and 425 s on the Linux legs against 93 s elsewhere,
-    /// run 41726966002).
+    /// directory is deleted. A pass never skips a directory whose (device,
+    /// inode) has not changed: ext4 hands a freed inode number straight back
+    /// to the next `mkdir` of the same name, so a `~/.ssh` deleted and
+    /// created again keeps its identity while the kernel holds no mark on it
+    /// (Linux 6.8, ext4). The interval bounds how long such a directory can
+    /// go unmarked when the creation watch missed it (a 300 s pass took up
+    /// to about 7 minutes on Linux CI).
     const REMARK_INTERVAL: Duration = Duration::from_secs(60);
     /// A `mkdir -p` creates a tree in steps; the re-mark a creation triggers
     /// waits this long so the subdirectories exist too.

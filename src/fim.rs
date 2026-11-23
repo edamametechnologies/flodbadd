@@ -154,7 +154,7 @@ fn lookup_cache(path: &str) -> Option<(Option<String>, Option<String>, bool)> {
 /// Whether a process holding `path` open is only a guess at its writer:
 /// holding a directory open (an enumeration, a change watcher, a current
 /// directory) writes nothing, so the holders of a directory event's own
-/// path are no more measured than those of its parents (FP-WIN-35). The
+/// path are no more measured than those of its parents. The
 /// metadata query opens nothing exclusively.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn holder_is_inferred(path: &Path) -> bool {
@@ -479,7 +479,7 @@ impl FimWatcher {
                         translate_notify_event(&event, hash_threshold, explicit_clone.as_ref())
                     {
                         for fim_event in fim_events {
-                            // FP-CI-2: only queue deferred content hashing for
+                            // Only queue deferred content hashing for
                             // sensitive paths. Non-sensitive events (temp-staging
                             // and explicit-watch-root churn) bypass the hash
                             // worker entirely, preventing the Win32 sharing
@@ -692,7 +692,7 @@ impl FimWatcher {
 
         // macOS: the Endpoint Security client was not subscribed within the
         // 3 s above (its Full Disk Access check can take minutes after an
-        // install: 35 min on fmba-3, 2026-10-16). FSEvents carries the roots
+        // install: 35 min on a macOS host, 2026-10-16). FSEvents carries the roots
         // meanwhile, with no writer on its events; once the client is up it
         // becomes the event source, as if it had been there at start.
         #[cfg(target_os = "macos")]
@@ -1091,15 +1091,14 @@ fn translate_notify_event_with_attribution(
             continue;
         }
 
-        // FP-CI-2: gate content hashing on `sensitive`. Non-sensitive
-        // events (temp-staging files, files under operator-specified
-        // explicit watch roots) get `hash = None` because the downstream
-        // detector only consumes the hash for change-tracking of
-        // *sensitive* findings -- it never alerts on non-sensitive hash
-        // values. Hashing them anyway opens a file handle that races
-        // with build-tool exclusive opens (Win32 sharing asymmetry),
-        // causing FP-CI-2 MSB8066 "process cannot access the file"
-        // failures on Windows runners, and is wasted I/O everywhere else.
+        // Gate content hashing on `sensitive`. Non-sensitive events
+        // (temp-staging files, files under operator-specified explicit
+        // watch roots) get `hash = None`: a consumer tracks content
+        // changes for sensitive files only. Hashing them anyway opens a
+        // file handle that races with build-tool exclusive opens (Win32
+        // sharing asymmetry), causing MSBuild MSB8066 "process cannot
+        // access the file" failures on Windows CI runners, and is wasted
+        // I/O everywhere else.
         // For the same reason the Windows size comes from the directory
         // entry, not from `is_file` / `metadata`, which open the file.
         #[cfg(target_os = "windows")]
@@ -1556,7 +1555,7 @@ fn read_file_for_fim_hash(path: &Path) -> std::io::Result<Vec<u8>> {
 /// Whether the kernel source that names a file's writer is expected but not
 /// running yet, so an event without a writer is unmeasured rather than
 /// unattributed. macOS only: the Endpoint Security client can take minutes to
-/// subscribe after an install (its Full Disk Access check, fmba-3
+/// subscribe after an install (its Full Disk Access check, a macOS host,
 /// 2026-10-16), and FSEvents events in that span carry no writer. Linux
 /// (fanotify) and Windows (ETW) start their sources synchronously at FIM
 /// start, so an event there with no writer stays graded as before.
@@ -1664,7 +1663,7 @@ fn kernel_lookup_eligible(
 /// delete or a rename is answered by the ETW namespace table and never by
 /// the writers: the writer table would name whoever wrote the file, a
 /// different process whenever one tool lays a tree down and another removes
-/// it (`git worktree add` / `git worktree remove`, FP lab run 37390270562),
+/// it (`git worktree add` / `git worktree remove`),
 /// and a write looked up after its file was removed would name the remover.
 /// Elsewhere the platform's table answers both, as before: Endpoint Security
 /// records unlinks and both names of a rename with their actor; fanotify
@@ -1802,9 +1801,9 @@ fn best_effort_process_attribution(
     // Tier 1b (Linux, 2.3.2): the creator of the directory the file was just
     // made in, when the file landed before the mark its directory's creation
     // triggered (NSS writing `key4.db` and its journal into the `pki/nssdb/`
-    // it made a millisecond earlier: FP-LIN-6, the CI lab's ubuntu-26.04
-    // leg). An inferred writer, reported as such; the detector keeps it only
-    // where it explains the write as the store owner's own.
+    // it made a millisecond earlier, seen on Ubuntu 26.04 CI). An inferred
+    // writer, reported as such, so a consumer can tell it from a measured
+    // one.
     #[cfg(all(target_os = "linux", feature = "ebpf"))]
     if let Some((pid, name, proc_path)) =
         crate::fim_fanotify::get_inferred_creator_attribution(&path_str)
@@ -1923,8 +1922,8 @@ fn best_effort_process_attribution(
     // best-effort: we accept some false positives (e.g. attributing a
     // FIM event to a process that just happened to be browsing the
     // directory) in exchange for closing the systemic 0% attribution
-    // gap that produces the persistent self-access-suppression
-    // failures captured in FP-WIN-16.
+    // gap of sensitive-file events on Windows. The result is marked
+    // inferred (below), so a consumer can tell it from a measured writer.
     if is_sensitive {
         let mut current = path.parent();
         let mut hops = 0u32;
@@ -1939,8 +1938,7 @@ fn best_effort_process_attribution(
                 if result.0.is_some() || result.1.is_some() {
                     // Parent-directory probe: a plausible writer, not a
                     // measured one -- the pid is deliberately not attached,
-                    // and the event says so (FP-WIN-35: the detector keeps
-                    // it only where it explains the event as self-access).
+                    // and the event says so.
                     cache_attribution(&path_str, &result.0, &result.1, true);
                     return (result.0, result.1, None, true);
                 }
@@ -1980,10 +1978,10 @@ const LSOF_SUSPEND_SECS: u64 = 600;
 
 /// Tier 3: who holds `path` open, by `lsof`, bounded.
 ///
-/// `lsof` stats every mount: a dead network mount (fmba-3, 2026-10-16: a
-/// stale SMB Time Machine volume) leaves it in uninterruptible wait for good.
-/// Waited on with `output()`, each one parked the attribution caller forever
-/// (five after one lab window, plus the lab's own port check). Now the child
+/// `lsof` stats every mount: a dead network mount (a macOS host, 2026-10-16:
+/// a stale SMB Time Machine volume) leaves it in uninterruptible wait for
+/// good. Waited on with `output()`, each one parked the attribution caller
+/// forever (five in one test session, plus a port check). Now the child
 /// gets a deadline; past it the caller gives up (no writer, which the event
 /// reports as such) and `lsof` is suspended for ten minutes, so a host with a
 /// dead mount leaks at most one stuck child per period.
@@ -2097,7 +2095,7 @@ fn lookup_process_details(
 /// rename over it is refused: with EDAMAME protection on, uv's launcher
 /// resource update ("Failed to update Windows PE resources ... Access is
 /// denied") and a Node build ("EBUSY: resource busy or locked") failed that
-/// way on windows-latest. A Process Monitor trace (probe run 36305991060)
+/// way on windows-latest. A Process Monitor trace
 /// showed every exclusive open by edamame_posture.exe coming from
 /// rstrtmgr.dll.
 #[cfg(target_os = "windows")]
@@ -2525,7 +2523,7 @@ pub fn default_sensitive_watch_paths_for_home(home: &Path) -> Vec<PathBuf> {
 /// these means walking (and `inotify_add_watch`-ing) the whole filesystem
 /// tree beneath it: on Linux that walk goes through `/proc` and `/sys`,
 /// never finishes, and its bookkeeping grows the daemon by hundreds of
-/// kilobytes per second (seen 2026-09-03 on the Azure runners: the
+/// kilobytes per second (seen 2026-09-03 on Linux CI runners: the
 /// runner-protection daemon reached 17-24 GB RSS in 6-8 h and OOM-killed the
 /// GitHub runner service).
 fn is_forbidden_root_path(path: &Path) -> bool {
@@ -3038,10 +3036,10 @@ mod tests {
         let events = results.unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].event_type, FimEventType::Create);
-        // FP-CI-2: a non-sensitive file kept only because it lives under
-        // an explicit watch root (operator-supplied audit dir) MUST NOT
-        // be hashed. The downstream detector only consumes hashes for
-        // sensitive findings; hashing non-sensitive churn races with
+        // A non-sensitive file kept only because it lives under an
+        // explicit watch root (operator-supplied audit dir) MUST NOT be
+        // hashed. A consumer tracks content changes for sensitive files
+        // only; hashing non-sensitive churn races with
         // build-tool exclusive opens on Windows and is wasted I/O on
         // other platforms. We still record the event (size + path +
         // attribution) so the operator can audit it via the FIM event
@@ -3052,7 +3050,7 @@ mod tests {
         );
         assert!(
             events[0].hash.is_none(),
-            "Non-sensitive explicit-watch-root events must skip content hashing (FP-CI-2)",
+            "Non-sensitive explicit-watch-root events must skip content hashing",
         );
         assert!(
             events[0].size.is_some(),
@@ -3095,7 +3093,8 @@ mod tests {
 
     #[test]
     fn test_translate_notify_event_non_sensitive_temp_skips_hash() {
-        // FP-CI-2 regression guard. Reproduces the canonical Windows build
+        // Regression guard for the Windows sharing conflict (MSB8066).
+        // Reproduces the canonical Windows build
         // shape: a build tool (Dart pub, MSBuild, cargo, ...) writes a
         // transient file under the OS temp dir, the notify watcher emits a
         // Create event for it, the path is matched only by
@@ -3169,7 +3168,7 @@ mod tests {
         );
         assert!(
             event.hash.is_none(),
-            "Non-sensitive temp-staging events must skip content hashing (FP-CI-2)",
+            "Non-sensitive temp-staging events must skip content hashing",
         );
         assert!(
             event.size.is_some(),
@@ -3574,8 +3573,8 @@ mod tests {
     /// A default root's events get the early drop any path outside an
     /// operator root gets; an operator root keeps everything. Every watched
     /// path used to count as explicit, so a default root such as
-    /// AppData\Local kept every write under it (shiawase's helper: about
-    /// 33,000 FIM events an hour, 2026-10-13).
+    /// AppData\Local kept every write under it (a Windows 10 host's helper:
+    /// about 33,000 FIM events an hour, 2026-10-13).
     #[test]
     fn test_default_roots_get_the_early_drop_operator_roots_keep_everything() {
         let dir = plain_scratch_dir("default-roots");
@@ -3628,31 +3627,31 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// The same decision on the event shapes the default roots kept on the
-    /// dogfood hosts, with the operator spellings built the way
-    /// `start_with_roots` builds them.
+    /// The same decision on the event shapes the default roots kept on real
+    /// macOS, Windows and Linux hosts, with the operator spellings built the
+    /// way `start_with_roots` builds them.
     #[test]
     fn test_default_root_churn_is_dropped_unless_its_root_is_an_operators() {
         for (path, root) in [
             (
-                r"C:\Users\frank\AppData\Local\Microsoft\Edge\User Data\Default\Preferences",
-                r"C:\Users\frank\AppData\Local",
+                r"C:\Users\alice\AppData\Local\Microsoft\Edge\User Data\Default\Preferences",
+                r"C:\Users\alice\AppData\Local",
             ),
             (
-                r"C:\Users\frank\AppData\Roaming\Code\User\globalStorage\state.vscdb",
-                r"C:\Users\frank\AppData\Roaming",
+                r"C:\Users\alice\AppData\Roaming\Code\User\globalStorage\state.vscdb",
+                r"C:\Users\alice\AppData\Roaming",
             ),
             (
-                "/home/frank/.config/Code/User/globalStorage/state.vscdb",
-                "/home/frank/.config",
+                "/home/alice/.config/Code/User/globalStorage/state.vscdb",
+                "/home/alice/.config",
             ),
             (
-                "/home/frank/.local/share/gnome-shell/application_state",
-                "/home/frank/.local/share",
+                "/home/alice/.local/share/gnome-shell/application_state",
+                "/home/alice/.local/share",
             ),
             (
-                "/Users/frank/.cursor/extensions/extensions.json",
-                "/Users/frank/.cursor",
+                "/Users/alice/.cursor/extensions/extensions.json",
+                "/Users/alice/.cursor",
             ),
         ] {
             let event = Event {
@@ -4292,7 +4291,7 @@ mod tests {
     }
 
     /// A holder found by a directory probe stays inferred through the cache
-    /// and onto the event it fills (FP-WIN-35), and a measured writer
+    /// and onto the event it fills, and a measured writer
     /// already on an event keeps its provenance.
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     #[test]

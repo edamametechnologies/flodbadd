@@ -754,7 +754,7 @@ mod tests {
         assert!(matches(&xbox, &[], "", "my-xbox.lan"));
         assert!(!matches(&xbox, &[], "", "boxxbox"));
         let mac = leaf_hostname(&["mac mini"]);
-        assert!(matches(&mac, &[], "", "Mac-mini-de-Frank.local"));
+        assert!(matches(&mac, &[], "", "Mac-mini-de-Alice.local"));
         assert!(!matches(&mac, &[], "", "mini-mac.local"));
     }
 

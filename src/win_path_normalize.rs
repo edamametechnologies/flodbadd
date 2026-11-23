@@ -5,19 +5,19 @@
 //
 //   * `notify` (Win32 `ReadDirectoryChangesW`) emits paths rooted at
 //     the watch root we registered, e.g.
-//     `C:\Users\frank\AppData/Local\Microsoft\Edge\User Data\...`
+//     `C:\Users\alice\AppData/Local\Microsoft\Edge\User Data\...`
 //     (the mixed slashes come from the watch root sometimes being
 //     assembled from environment variables that already contain `/`).
 //
 //   * Kernel ETW `FileIo/Create` events report the path the way the
 //     kernel saw it inside `IRP_MJ_CREATE`, typically as an NT object
 //     manager path, e.g.
-//     `\Device\HarddiskVolume3\Users\frank\AppData\Local\...`. Less
+//     `\Device\HarddiskVolume3\Users\alice\AppData\Local\...`. Less
 //     commonly `\??\C:\...` (NT-DOS device prefix) or
 //     `\\?\C:\...` (long-path Win32 prefix).
 //
 //   * The open-handle probe (`FileProcessIdsUsingFileInformation`) takes
-//     the plain Win32 form, e.g. `C:\Users\frank\AppData\Local\...`.
+//     the plain Win32 form, e.g. `C:\Users\alice\AppData\Local\...`.
 //
 // Cross-source attribution -- e.g. "did this `notify` event match an
 // ETW writer record?" -- requires both forms to canonicalize to the
@@ -86,7 +86,7 @@ pub fn normalize_win_path(path: &str) -> String {
 /// handle, even one sharing everything, makes the producer's replace or its
 /// directory's rename fail. With EDAMAME protection on, uv installs on
 /// windows-latest failed that way ("Failed to update Windows PE resources
-/// ... Access is denied", probe runs 36273248402 and 36295564142). An 8.3
+/// ... Access is denied"). An 8.3
 /// alias of the file's own name stays as it is.
 #[cfg(target_os = "windows")]
 pub fn fold_short_names(path: &str) -> String {
@@ -291,7 +291,7 @@ pub fn canonicalize_separators_and_case(path: &str) -> String {
     //     drive-relative current directory, NOT the root).
     //   * Bare NT root after device translation: e.g. `\` alone.
     //
-    // For everything else (`c:\users\frank\`, `\\server\share\dir\`,
+    // For everything else (`c:\users\alice\`, `\\server\share\dir\`,
     // `\device\harddiskvolume3\users\`) the trailing slash is just
     // formatting noise and we drop it.
     if out.ends_with('\\') && !is_bare_root(&out) {
@@ -421,24 +421,24 @@ mod tests {
     #[test]
     fn canonical_lowercases_and_normalizes_slashes() {
         assert_eq!(
-            canonicalize_separators_and_case(r"C:\Users\Frank\AppData/Local\X.txt"),
-            r"c:\users\frank\appdata\local\x.txt"
+            canonicalize_separators_and_case(r"C:\Users\Alice\AppData/Local\X.txt"),
+            r"c:\users\alice\appdata\local\x.txt"
         );
     }
 
     #[test]
     fn canonical_collapses_repeated_separators() {
         assert_eq!(
-            canonicalize_separators_and_case(r"C:\\Users\\Frank\\Foo"),
-            r"c:\users\frank\foo"
+            canonicalize_separators_and_case(r"C:\\Users\\Alice\\Foo"),
+            r"c:\users\alice\foo"
         );
     }
 
     #[test]
     fn canonical_trims_trailing_slash() {
         assert_eq!(
-            canonicalize_separators_and_case(r"C:\Users\Frank\"),
-            r"c:\users\frank"
+            canonicalize_separators_and_case(r"C:\Users\Alice\"),
+            r"c:\users\alice"
         );
     }
 
@@ -481,8 +481,8 @@ mod tests {
         // both sides of an attribution comparison still see the same
         // form even if drive translation is unavailable.
         assert_eq!(
-            nt_device_to_drive(r"\Device\HarddiskVolume3\Users\frank\X"),
-            r"\Device\HarddiskVolume3\Users\frank\X"
+            nt_device_to_drive(r"\Device\HarddiskVolume3\Users\alice\X"),
+            r"\Device\HarddiskVolume3\Users\alice\X"
         );
     }
 
@@ -509,47 +509,47 @@ mod tests {
         // A `~` in the file's own name is never resolved: that would open
         // the file (Office's `~$doc.docx` owner file, an 8.3 file alias).
         assert_eq!(
-            short_name_directory(r"C:\Users\frank\Docs\~$report.docx"),
+            short_name_directory(r"C:\Users\alice\Docs\~$report.docx"),
             None
         );
-        assert_eq!(short_name_directory(r"C:\Users\frank\REPORT~1.DOC"), None);
-        assert_eq!(short_name_directory(r"C:\Users\frank\x.txt"), None);
+        assert_eq!(short_name_directory(r"C:\Users\alice\REPORT~1.DOC"), None);
+        assert_eq!(short_name_directory(r"C:\Users\alice\x.txt"), None);
         assert_eq!(short_name_directory("RUNNER~1"), None);
     }
 
     #[test]
     fn normalize_full_pipeline_handles_long_path_and_mixed_slashes() {
-        // Simulates the `notify`-emitted shape we observed on shiawase.
+        // Simulates the `notify`-emitted shape observed on a Windows 10 host.
         let notify =
-            r"C:\Users\frank\AppData/Local\Microsoft\Edge\User Data\Default\Network\Cookies";
+            r"C:\Users\alice\AppData/Local\Microsoft\Edge\User Data\Default\Network\Cookies";
         let canonical = normalize_win_path(notify);
         assert_eq!(
             canonical,
-            r"c:\users\frank\appdata\local\microsoft\edge\user data\default\network\cookies"
+            r"c:\users\alice\appdata\local\microsoft\edge\user data\default\network\cookies"
         );
     }
 
     #[test]
     fn normalize_handles_long_path_prefix_to_same_canonical() {
         let long =
-            r"\\?\C:\Users\frank\AppData\Local\Microsoft\Edge\User Data\Default\Network\Cookies";
+            r"\\?\C:\Users\alice\AppData\Local\Microsoft\Edge\User Data\Default\Network\Cookies";
         let plain =
-            r"C:\Users\frank\AppData\Local\Microsoft\Edge\User Data\Default\Network\Cookies";
+            r"C:\Users\alice\AppData\Local\Microsoft\Edge\User Data\Default\Network\Cookies";
         assert_eq!(normalize_win_path(long), normalize_win_path(plain));
     }
 
     #[test]
     fn normalize_handles_nt_dos_prefix_to_same_canonical() {
         let nt_dos =
-            r"\??\C:\Users\frank\AppData\Local\Microsoft\Edge\User Data\Default\Network\Cookies";
+            r"\??\C:\Users\alice\AppData\Local\Microsoft\Edge\User Data\Default\Network\Cookies";
         let plain =
-            r"C:\Users\frank\AppData\Local\Microsoft\Edge\User Data\Default\Network\Cookies";
+            r"C:\Users\alice\AppData\Local\Microsoft\Edge\User Data\Default\Network\Cookies";
         assert_eq!(normalize_win_path(nt_dos), normalize_win_path(plain));
     }
 
     #[test]
     fn normalize_is_idempotent() {
-        let p = r"C:\Users\frank\AppData/Local\Microsoft\Edge\User Data\Default\Network\Cookies";
+        let p = r"C:\Users\alice\AppData/Local\Microsoft\Edge\User Data\Default\Network\Cookies";
         let once = normalize_win_path(p);
         let twice = normalize_win_path(&once);
         assert_eq!(once, twice);
@@ -567,19 +567,19 @@ mod tests {
     fn normalize_collapses_long_path_and_mixed_slashes_to_same_key() {
         // Five different ways the *same* file path can show up depending
         // on which API surfaced it. Without normalization these would
-        // hash to five different DashMap keys -- which is exactly the
-        // FP-WIN-16 root cause: ETW writes its key, `notify` looks up a
-        // different key, miss, no PID, self-access suppression dies.
+        // hash to five different DashMap keys: ETW writes its key,
+        // `notify` looks up a different key, misses, and the event loses
+        // its writer.
         let plain =
-            r"C:\Users\frank\AppData\Local\Microsoft\Edge\User Data\Default\Network\Cookies";
+            r"C:\Users\alice\AppData\Local\Microsoft\Edge\User Data\Default\Network\Cookies";
         let mixed_slashes =
-            r"C:\Users\frank\AppData/Local\Microsoft\Edge\User Data\Default\Network\Cookies";
+            r"C:\Users\alice\AppData/Local\Microsoft\Edge\User Data\Default\Network\Cookies";
         let mixed_case =
-            r"C:\users\Frank\AppData\Local\Microsoft\Edge\User Data\Default\Network\COOKIES";
+            r"C:\users\Alice\AppData\Local\Microsoft\Edge\User Data\Default\Network\COOKIES";
         let long_prefix =
-            r"\\?\C:\Users\frank\AppData\Local\Microsoft\Edge\User Data\Default\Network\Cookies";
+            r"\\?\C:\Users\alice\AppData\Local\Microsoft\Edge\User Data\Default\Network\Cookies";
         let nt_dos_prefix =
-            r"\??\C:\Users\frank\AppData\Local\Microsoft\Edge\User Data\Default\Network\Cookies";
+            r"\??\C:\Users\alice\AppData\Local\Microsoft\Edge\User Data\Default\Network\Cookies";
 
         let key = normalize_win_path(plain);
         assert_eq!(normalize_win_path(mixed_slashes), key);
@@ -595,8 +595,8 @@ mod tests {
     /// same key.
     #[test]
     fn normalize_makes_nt_device_paths_self_consistent() {
-        let nt_a = r"\Device\HarddiskVolume3\Users\frank\AppData\Local\Microsoft\Edge\User Data\Default\Network\Cookies";
-        let nt_b = r"\Device\HarddiskVolume3\Users\Frank\AppData\Local\Microsoft\Edge\User Data\Default\Network\COOKIES";
+        let nt_a = r"\Device\HarddiskVolume3\Users\alice\AppData\Local\Microsoft\Edge\User Data\Default\Network\Cookies";
+        let nt_b = r"\Device\HarddiskVolume3\Users\Alice\AppData\Local\Microsoft\Edge\User Data\Default\Network\COOKIES";
         assert_eq!(normalize_win_path(nt_a), normalize_win_path(nt_b));
     }
 
@@ -606,8 +606,8 @@ mod tests {
     #[test]
     fn normalize_keeps_distinct_paths_distinct() {
         let chrome =
-            r"C:\Users\frank\AppData\Local\Google\Chrome\User Data\Default\Network\Cookies";
-        let edge = r"C:\Users\frank\AppData\Local\Microsoft\Edge\User Data\Default\Network\Cookies";
+            r"C:\Users\alice\AppData\Local\Google\Chrome\User Data\Default\Network\Cookies";
+        let edge = r"C:\Users\alice\AppData\Local\Microsoft\Edge\User Data\Default\Network\Cookies";
         assert_ne!(normalize_win_path(chrome), normalize_win_path(edge));
     }
 }

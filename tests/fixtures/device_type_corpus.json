@@ -297,16 +297,16 @@
         7000
       ],
       "mdns_services": [
-        "Frank's MacBook Pro._companion-link._tcp.local",
-        "Frank's MacBook Pro._ssh._tcp.local",
-        "Frank's MacBook Pro._sftp-ssh._tcp.local",
-        "Frank's MacBook Pro._smb._tcp.local",
-        "Frank's MacBook Pro._rfb._tcp.local",
-        "Frank's MacBook Pro._device-info._tcp.local",
-        "Frank's MacBook Pro._airplay._tcp.local",
-        "F0189812ABCD@Frank's MacBook Pro._raop._tcp.local"
+        "Alice's MacBook Pro._companion-link._tcp.local",
+        "Alice's MacBook Pro._ssh._tcp.local",
+        "Alice's MacBook Pro._sftp-ssh._tcp.local",
+        "Alice's MacBook Pro._smb._tcp.local",
+        "Alice's MacBook Pro._rfb._tcp.local",
+        "Alice's MacBook Pro._device-info._tcp.local",
+        "Alice's MacBook Pro._airplay._tcp.local",
+        "F0189812ABCD@Alice's MacBook Pro._raop._tcp.local"
       ],
-      "hostname": "Franks-MacBook-Pro",
+      "hostname": "Alices-MacBook-Pro",
       "banners": [],
       "expected_type": "Apple PC"
     },
@@ -407,7 +407,7 @@
       "vendor": "Microsoft Corporation",
       "open_ports": [],
       "mdns_services": [],
-      "hostname": "Frank-Surface",
+      "hostname": "Alice-Surface",
       "banners": [],
       "expected_type": "PC"
     },

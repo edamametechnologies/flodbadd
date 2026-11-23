@@ -39,9 +39,9 @@ pub struct FimEvent {
     pub process_path: Option<String>,
     /// Writer pid when the attribution source knew the instance (kernel-time
     /// ES / fanotify / ETW FileIo tables, live lsof). `None` = unmeasured
-    /// (cache hits, parent-directory open-handle probes). Lets the
-    /// detector join the writer to its kernel exec record by pid instead of
-    /// by image path (the 2026-09-09 detection-gap plan, edamame_core/docs/ai-security/24-evolution.md Inc 6.4 / N-03).
+    /// (cache hits, parent-directory open-handle probes). Lets a consumer
+    /// join the writer to its kernel exec record by pid instead of by image
+    /// path.
     /// `#[serde(default)]`: the helper ships events to an app that may be one
     /// release behind during an upgrade (same precedent as `last_modified`);
     /// a missing pid reads as unmeasured, never as a fabricated value.
@@ -50,9 +50,7 @@ pub struct FimEvent {
     /// The writer was inferred, not measured: a process holding a directory
     /// open (the event's own path when it is a directory, or a parent the
     /// Windows tier-3b probe walked up to) may only have been enumerating
-    /// it. The attack-pattern detector keeps such a writer only where it
-    /// explains the event as the application's own access (FP-WIN-16) and
-    /// otherwise grades the event as unattributed (FP-WIN-35).
+    /// it. The flag lets a consumer tell such a writer from a measured one.
     /// `#[serde(default)]`: same upgrade precedent as `process_pid`; an
     /// event from a helper one release behind reads as measured, which is
     /// what every event claimed before.
@@ -60,9 +58,10 @@ pub struct FimEvent {
     pub writer_inferred: bool,
     /// No writer was attributed because the kernel source that names writers
     /// was not running yet (macOS: the Endpoint Security client still in
-    /// its Full Disk Access check after an install, fmba-3 2026-10-16). Not
-    /// "nobody wrote it": the measurement was missing. The detector reads it
-    /// as degraded evidence, never as an absent writer.
+    /// its Full Disk Access check after an install, a macOS host,
+    /// 2026-10-16). Not "nobody wrote it": the measurement was missing, and a
+    /// consumer should read it as degraded evidence, never as an absent
+    /// writer.
     /// `#[serde(default)]`: same upgrade precedent as `process_pid`; an
     /// older helper's events read as measured, as they were graded before.
     #[serde(default)]

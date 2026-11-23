@@ -1,5 +1,5 @@
-// Cross-platform process-lifecycle monitoring stream (FLODBADD2 §1b.2,
-// MONITORING ROLE ONLY per the §1b.1 R1-R4 invariants).
+// Cross-platform process-lifecycle monitoring stream (MONITORING ROLE
+// ONLY: it observes, it never blocks or authorizes).
 //
 // Kernel-event backends push here from their existing sensor threads:
 //   - macOS: Endpoint Security FORK/EXEC/EXIT + GET_TASK (l7_es.rs)
@@ -12,11 +12,11 @@
 // Nothing in this module blocks, authorizes, or calls out (no I/O, no
 // RPC, no LLM) -- it is a bounded in-memory ring plus atomic counters.
 //
-// Invariant I5 (edamame_core/docs/ai-security/06-agent-visibility-and-telemetry.md): argv routinely carries
-// secrets, so raw argv NEVER enters the ring -- only a SHA-256 digest
-// and the argument count. The per-process tables that some backends
-// keep for attribution (e.g. `EsProcessInfo.args`) are separate,
-// in-memory-only structures and are not part of this stream.
+// argv routinely carries secrets, so raw argv NEVER enters the ring --
+// only a SHA-256 digest and the argument count. The per-process tables
+// that some backends keep for attribution (e.g. `EsProcessInfo.args`)
+// are separate, in-memory-only structures and are not part of this
+// stream.
 
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
@@ -27,12 +27,12 @@ use undeadlock::{CustomMutex, CustomMutexExt};
 /// Bounded ring size: a window for the consumer's cadence, not a store.
 /// The core drains it every 10 s on both paths (its own ring standalone,
 /// the helper's over `process_events_since` on the app path) and at each
-/// detector tick. With 8,192 entries and the operator Mac's ~300 events/s
+/// detector tick. With 8,192 entries and ~300 events/s on a macOS host
 /// (task-port reads, since coalesced at the sensor) the ring turned over in
 /// ~27 s against a 60 s drain, so the exec records of short-lived processes
 /// were evicted unread: 43.6 million evictions in 40 h and no kernel fact
-/// on the writes of `sed`, `cat` or a Python heredoc (FP-MAC-47,
-/// 2026-11-04). At the coalesced rate 16,384 entries hold several minutes.
+/// on the writes of `sed`, `cat` or a Python heredoc (2026-11-04). At the
+/// coalesced rate 16,384 entries hold several minutes.
 pub const PROCESS_EVENT_RING_MAX: usize = 16_384;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,9 +40,10 @@ pub enum ProcessEventKind {
     Exec,
     Fork,
     Exit,
-    /// BS-9 observe: another process requested this target's task port
-    /// (macOS `GET_TASK`) or equivalent memory-access primitive. The
-    /// requestor is the event's `pid`; the victim is `target_pid`.
+    /// Cross-process memory access, observed: another process requested
+    /// this target's task port (macOS `GET_TASK`) or an equivalent
+    /// memory-access primitive. The requestor is the event's `pid`; the
+    /// victim is `target_pid`.
     TaskAccess,
     /// Kernel-time egress intent (Linux cgroup-BPF `connect` / `sendmsg`
     /// observe hooks): the process opened a flow toward `net_dst`.
@@ -82,8 +83,8 @@ pub struct ProcessEvent {
     pub process_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_process_path: Option<String>,
-    /// I5: SHA-256 over the NUL-joined argv; `None` when the platform
-    /// did not deliver argv for this event.
+    /// SHA-256 over the NUL-joined argv (raw argv is never kept); `None`
+    /// when the platform did not deliver argv for this event.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub argv_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -102,7 +103,7 @@ pub struct ProcessEvent {
     /// a kernel fact -- `is_platform_binary` stays `None` on such events so
     /// no benign credit can derive from a path. Consumers may use it only
     /// as a ring pre-filter hint and only when no measured publisher
-    /// verdict exists (the 2026-09-09 detection-gap plan, edamame_core/docs/ai-security/24-evolution.md Inc 6.1 / N-01).
+    /// verdict exists.
     pub platform_path_marked: bool,
     /// `TaskAccess` only: the victim process.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -339,7 +340,7 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// I5 digest: SHA-256 over the NUL-joined argv, lowercase hex. `None`
+/// Argv digest: SHA-256 over the NUL-joined argv, lowercase hex. `None`
 /// for an empty argv so "no argv delivered" and "argv was empty" both
 /// read as unmeasured rather than as a stable-but-meaningless hash.
 pub fn argv_digest(args: &[String]) -> Option<String> {

@@ -234,11 +234,11 @@ mod linux {
             .map(|p| p.to_string_lossy().to_string())
     }
 
-    /// FLODBADD2 §1b.2: consumer thread for the `proc_events` ringbuf.
-    /// Monitoring role only (fail-open: absence of the map or a spawn
-    /// failure degrades to "no stream"). Exec argv is read from /proc at
-    /// delivery time and immediately digested (I5) -- raw argv is never
-    /// stored.
+    /// Consumer thread for the `proc_events` ringbuf (the process-event
+    /// stream). Monitoring role only (fail-open: absence of the map or a
+    /// spawn failure degrades to "no stream"). Exec argv is read from /proc
+    /// at delivery time and immediately digested (argv carries secrets) --
+    /// raw argv is never stored.
     fn spawn_proc_event_thread(mut ring: aya::maps::RingBuf<aya::maps::MapData>) {
         if let Err(e) = std::thread::Builder::new()
             .name("proc-events-ebpf".into())
@@ -718,8 +718,8 @@ mod linux {
                 }
             }
 
-            // FLODBADD2 §1b.2: hand the live fork/exit record layout to the
-            // programs before they attach. Fail-open: unreadable tracefs
+            // Process-event stream: hand the live fork/exit record layout to
+            // the programs before they attach. Fail-open: unreadable tracefs
             // leaves `valid = 0` and the two programs stay silent.
             match proc_tp_cfg_from_tracefs() {
                 Some(cfg) => match bpf.map_mut("proc_tp_cfg") {
@@ -759,7 +759,7 @@ mod linux {
             }
 
             // Ring-buffer consumer for the process-event stream.
-            // BS-9 cross-process memory / task access watch (monitoring role,
+            // Cross-process memory / task access watch (monitoring role,
             // fail-open): a kprobe on `ptrace_may_access`, which every ptrace
             // attach, process_vm_readv and /proc/<pid>/mem open goes
             // through (ATTACH mode). Symbol availability varies by kernel
@@ -781,7 +781,7 @@ mod linux {
                 },
                 None => debug!("task_access_cfg map missing from object (non-critical)"),
             }
-            // FLODBADD2 §4b.3: the kprobe on `ptrace_may_access` is the
+            // Task access: the kprobe on `ptrace_may_access` is the
             // primary source and the BPF-LSM `ptrace_access_check` hook the
             // fallback (symbol missing / kprobe refused), never both. The
             // order matters: LSM hooks run in the boot-line order and stop
@@ -838,7 +838,7 @@ mod linux {
                 }
             }
 
-            // FLODBADD2 §4b.1: cgroup-BPF observe on the cgroup v2 root --
+            // cgroup-BPF egress observe on the cgroup v2 root --
             // kernel-time egress intent per process (connect / unconnected
             // UDP send). Attached as a BPF link (kernel 5.7+), which coexists with
             // other links and with systemd's own cgroup programs; the link
@@ -1083,8 +1083,8 @@ mod linux {
         /// used to keep every connection ever made and stop accepting new
         /// ones at 65,536), yet still resolvable from the closed-connection
         /// LRU for a lookup that comes after the close. Needs root and a
-        /// kernel that attaches the kprobes (the Linux CI job, the
-        /// core-ebpf-test VM); skips elsewhere.
+        /// kernel that attaches the kprobes (the Linux CI job, a Linux VM);
+        /// skips elsewhere.
         #[test]
         fn closed_connections_leave_the_live_map_and_stay_resolvable() {
             let Some(inner) = global().inner.as_ref() else {

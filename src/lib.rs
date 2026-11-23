@@ -13,7 +13,7 @@ pub mod broadcast;
 ))]
 pub mod capture;
 pub mod cloud_model_fallback;
-/// BS-10 recent cold credential-file opens (kernel open notifications).
+/// Recent cold credential-file opens (kernel open notifications).
 pub mod credential_opens;
 pub mod device_info;
 #[cfg(all(

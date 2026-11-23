@@ -523,7 +523,7 @@ async fn fetch_mdns_info_task() {
 /// A host lookup that got no answer (the response channel closed: the device
 /// is asleep or gone, a phone on battery) is the normal outcome for part of
 /// every scan, not a fault: debug, like the service-instance query's. As a
-/// warning it was 435 lines in four days on fmba-3's helper (2026-10-09..13).
+/// warning it was 435 lines in four days on a macOS helper (2026-10-09..13).
 fn log_host_response_error(hostname: &str, error: &dyn std::fmt::Debug) {
     debug!(
         "Error receiving mDNS query response for hostname {}: {:?}",

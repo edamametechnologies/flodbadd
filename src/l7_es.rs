@@ -103,9 +103,8 @@ mod es_epoch {
 /// pre-exec image: the same pid as `exec.target()`, never its parent. The
 /// exec arm recorded it as the parent until 2.0.5, so every macOS exec named
 /// its own pid as ppid (and its own previous image, or the forker's image
-/// copy, as the parent image), the core lineage walk stopped at the first
-/// step, and agent-subtree binding never happened on macOS (`kernel_exec`
-/// ancestry empty in every macOS export of FP lab run 37312097578).
+/// copy, as the parent image), so a consumer's lineage walk stopped at the
+/// first step and macOS processes carried no `kernel_exec` ancestry.
 ///
 /// Pure so it can be tested without Endpoint Security: the handler reads the
 /// kernel facts from the message and hands a table lookup in.
@@ -489,7 +488,7 @@ mod macos {
         (!value.is_empty()).then(|| value.to_string())
     }
 
-    /// BS-9 observe (FLODBADD2 §1b.2): `responsible` asked for `target`'s
+    /// Task-port access, observed: `responsible` asked for `target`'s
     /// task port. Shared by the control-port (`GET_TASK`) and read-port
     /// (`GET_TASK_READ`) notifications: both hand out cross-process memory
     /// access, and `task_read_for_pid` is the primitive a modern reader
@@ -660,10 +659,9 @@ mod macos {
         pub start_time: u64,
         pub code_signing_flags: u32,
         pub is_platform_binary: bool,
-        /// Kernel-vouched signing identity from the exec message
-        /// (FLODBADD2 §1b.2: makes publisher attestation unforgeable
-        /// and free on macOS). Empty when ES did not deliver one
-        /// (fork-created entries before their exec).
+        /// Kernel-vouched signing identity from the exec message (makes
+        /// publisher attestation unforgeable and free on macOS). Empty when
+        /// ES did not deliver one (fork-created entries before their exec).
         pub signing_id: String,
         pub team_id: String,
         pub parent_process_name: String,
@@ -730,9 +728,9 @@ mod macos {
         /// The last error creating or subscribing the main client, cleared
         /// once it subscribes. `None` with `available == false` means the
         /// client is still being created: `es_new_client` can block for
-        /// minutes in its Full Disk Access preflight (fmba-3, 2026-10-16:
-        /// 35 min behind Gatekeeper's assessment of a freshly installed
-        /// binary), so "not yet" is not "failed".
+        /// minutes in its Full Disk Access preflight (a macOS host,
+        /// 2026-10-16: 35 min behind Gatekeeper's assessment of a freshly
+        /// installed binary), so "not yet" is not "failed".
         last_error: Arc<arc_swap::ArcSwapOption<String>>,
         file_event_counters: Arc<FileEventCounters>,
     }
@@ -865,9 +863,9 @@ mod macos {
         /// row in the process table and a `Running` event in the ring. Without
         /// it a process that predates the client had no kernel record: its
         /// sessions carried no `kernel_exec` (Zoom's helper, attributed to
-        /// `xpcproxy`, FP-MAC-8) and its children's ancestry stopped at it
-        /// (the agent ancestry of a tool the harness started before the
-        /// helper did, FP-MAC-47 / FP-MAC-53; 2026-11-04). A row the handler
+        /// `xpcproxy`) and its children's ancestry stopped at it (the agent
+        /// ancestry of a tool the harness started before the helper did;
+        /// 2026-11-04). A row the handler
         /// already wrote (a fork or exec seen first) is left alone. The rows
         /// written here carry no signing facts (the exit arm reads them from
         /// the message), and their image epoch is the rundown itself, so no
@@ -1043,8 +1041,8 @@ mod macos {
             }
         }
 
-        /// Hand a file event under a FIM root to the watcher (FLODBADD2
-        /// §1b.2 "ES as the FIM event source"). Name / path come from the
+        /// Hand a file event under a FIM root to the watcher (Endpoint
+        /// Security as the FIM event source). Name / path come from the
         /// process table when the pid is known, else from the message.
         #[cfg(feature = "fim")]
         fn fim_source_push(
@@ -1232,8 +1230,7 @@ mod macos {
                             // thread takes the shard read lock, then waits on its
                             // write lock). Inside the ES handler that freezes the
                             // serial dispatch queue and silently kills the whole
-                            // event stream after the first colliding exec -- the
-                            // FLODBADD2 §1b.2 bring-up freeze.
+                            // event stream after the first colliding exec.
                             let facts = ExecKernelFacts {
                                 pid: target_pid,
                                 original_ppid: u32::try_from(responsible.original_ppid())
@@ -1289,8 +1286,8 @@ mod macos {
                                 known_since: epoch.known_since,
                                 image_since: epoch.image_since,
                             };
-                            // FLODBADD2 §1b.2 monitoring stream: exec with
-                            // argv digested (I5) and the kernel-vouched
+                            // Process-event stream: exec with argv digested
+                            // (argv carries secrets) and the kernel-vouched
                             // signing identity from the message itself.
                             let event_path = info.process_path.clone();
                             let event_name = info.process_name.clone();
@@ -1812,8 +1809,9 @@ mod macos {
                 es_event_type_t::ES_EVENT_TYPE_NOTIFY_FORK,
                 es_event_type_t::ES_EVENT_TYPE_NOTIFY_EXEC,
                 es_event_type_t::ES_EVENT_TYPE_NOTIFY_EXIT,
-                // FLODBADD2 §1b.2 (BS-9 observe): task-port access is the
-                // macOS primitive for reading another process's memory.
+                // Cross-process memory access monitoring: task-port access
+                // is the macOS primitive for reading another process's
+                // memory.
                 es_event_type_t::ES_EVENT_TYPE_NOTIFY_GET_TASK,
                 es_event_type_t::ES_EVENT_TYPE_NOTIFY_GET_TASK_READ,
                 es_event_type_t::ES_EVENT_TYPE_NOTIFY_CREATE,
@@ -1917,13 +1915,14 @@ mod macos {
             }
         }
 
-        /// BS-10: a second client for `NOTIFY_OPEN` on the cold credential
-        /// set only (`crate::credential_opens`). Separate from the main
-        /// client because target-path muting is inverted here: only opens
-        /// under the muted prefixes are delivered, and inverting the main
-        /// client's muting would starve its CREATE/WRITE/CLOSE stream. With
-        /// no path muted the inverted client would deliver nothing, never
-        /// every open on the machine, so a failed mute fails closed.
+        /// Cold credential-file opens: a second client for `NOTIFY_OPEN` on
+        /// the cold credential set only (`crate::credential_opens`).
+        /// Separate from the main client because target-path muting is
+        /// inverted here: only opens under the muted prefixes are delivered,
+        /// and inverting the main client's muting would starve its
+        /// CREATE/WRITE/CLOSE stream. With no path muted the inverted client
+        /// would deliver nothing, never every open on the machine, so a
+        /// failed mute fails closed.
         fn run_credential_open_client() {
             use endpoint_sec::sys::{
                 es_event_type_t, es_mute_inversion_type_t, es_mute_path_type_t,
@@ -2127,7 +2126,7 @@ mod macos {
             // of a sweep of every ES-known pid's socket fds per call. That
             // sweep ran on the packet task for each new session and again
             // for every parked entry on each populate pass; it was the
-            // dominant helper cost on macOS (fmba-3, 2026-09-19).
+            // dominant helper cost on macOS (measured 2026-09-19).
             let pid = l7_macos::quick_lookup_session_pid(session)?;
             self.l7_for_pid(pid)
         }

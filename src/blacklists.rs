@@ -1216,10 +1216,10 @@ mod tests {
             !remaining_ip_cidrs.contains(&"fc00::/7".to_string()),
             "Local IPv6 range fc00::/7 should be filtered."
         );
-        // FP-A regression: CGNAT is the address space ZeroTier / Tailscale / NetBird
+        // Regression guard: CGNAT is the address space ZeroTier / Tailscale / NetBird
         // overlays hand out. firehol_level1 carries 100.64.0.0/10 as a bogon, which made
-        // every overlay-peer session on a dogfood host read as `blacklist:firehol_level1`
-        // (74 of fmba-3's 161 blacklisted sessions). It must be filtered like RFC1918.
+        // every overlay-peer session on a host read as `blacklist:firehol_level1`
+        // (74 of one macOS host's 161 blacklisted sessions). It must be filtered like RFC1918.
         assert!(
             !remaining_ip_cidrs.contains(&"100.64.0.0/10".to_string()),
             "CGNAT range 100.64.0.0/10 should be filtered."

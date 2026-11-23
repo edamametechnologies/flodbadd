@@ -25,7 +25,7 @@
 //! `FileIo/DeletePath` (79) with the object and the file's name. A rename is
 //! `FileIo/Rename` (71) with the object (the old name) and `FileIo/RenamePath`
 //! (80) whose `FileName` is the NEW name. Measured on Windows Server 2022
-//! (Azure runner, 2026-10-06): `git worktree remove --force` and PowerShell
+//! (2026-10-06): `git worktree remove --force` and PowerShell
 //! `Remove-Item -Recurse` emit one 70 + 79 pair per file and directory, with
 //! `InfoClass` 64 (`FileDispositionInformationEx`); `Rename-Item` emits 71 +
 //! 80 with `InfoClass` 10 (`FileRenameInformation`). Until then the decoder
@@ -323,10 +323,10 @@ fn utf16_cstring(bytes: &[u8]) -> String {
 /// before the rename that recorded it again (real-time ETW does not order
 /// events across processors), outlived its object, and the next process to
 /// get the address for a file of its own had every write through it
-/// credited to the old path: shiawase, 2026-11-21, a VPN service and the
-/// antivirus engine as the writers of a browser's `Local State` and
-/// `Preferences` for hours (FP-WIN-52). Eviction by age only runs when the
-/// table is full.
+/// credited to the old path: on a Windows 10 host (2026-11-21), a VPN
+/// service and the antivirus engine were named as the writers of a
+/// browser's `Local State` and `Preferences` for hours. Eviction by age only
+/// runs when the table is full.
 pub struct FileObjectPaths {
     objects: std::collections::HashMap<u64, (String, std::time::Instant)>,
     max_entries: usize,
@@ -406,7 +406,7 @@ impl FileObjectPaths {
 mod tests {
     use super::*;
 
-    /// FP-WIN-52: an address whose close was not seen is reused by another
+    /// An address whose close was not seen is reused by another
     /// process for a file outside the watch roots; a write through it is
     /// no longer credited to the old path.
     #[test]
@@ -512,7 +512,7 @@ mod tests {
     }
 
     /// The FileIo/Delete and FileIo/DeletePath that `git worktree remove
-    /// --force` emitted for a worktree's `.git` file on the Azure runner
+    /// --force` emitted for a worktree's `.git` file on Windows Server 2022
     /// (2026-10-06), byte for byte: the delete names the file through the
     /// file object, the path operation names it outright.
     #[test]

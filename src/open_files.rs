@@ -303,21 +303,21 @@ pub fn merge_sensitive_open_files(mut current: Vec<String>, previous: &[String])
 }
 
 /// The lock files a session's process and its parent of the same image hold,
-/// appended to `l7.open_files` (FP-MAC-29): what the detector's OWNS-by-lock
-/// relation reads. Chromium's network service, the session's process, holds
-/// the profile's `Cookies`; the browser process of the same image holds the
-/// profile's LevelDB `LOCK` files. The capture calls it each time it attaches
-/// a resolution to its session: the first time it sees the process there it
-/// reads them, afterwards it carries forward what `previous` (the session's
-/// record) holds for the same process, so a browser that exited before the
-/// detector's tick keeps the fact. The resolver reads the parent's locks
-/// already, while the process runs ([`add_same_image_parent_lock_files`]):
-/// the update pass that attaches a resolution can come after a short-lived
-/// browser exited, and a read at that point finds no parent. A record that
-/// holds no lock file yet asks the same-image parent again at each attach
-/// ([`READS_PARENT_LOCKS`]). Only lock files are added: a parent's
-/// other open files would attribute material to a child that never opened
-/// it.
+/// appended to `l7.open_files`, so a consumer can relate a session's process
+/// to the stores its application owns. Chromium's network service, the
+/// session's process, holds the profile's `Cookies`; the browser process of
+/// the same image holds the profile's LevelDB `LOCK` files. The capture calls
+/// it each time it attaches a resolution to its session: the first time it
+/// sees the process there it reads them, afterwards it carries forward what
+/// `previous` (the session's record) holds for the same process, so a browser
+/// that exited before the detector's tick keeps the fact. The resolver reads
+/// the parent's locks already, while the process runs
+/// ([`add_same_image_parent_lock_files`]): the update pass that attaches a
+/// resolution can come after a short-lived browser exited, and a read at that
+/// point finds no parent. A record that holds no lock file yet asks the
+/// same-image parent again at each attach ([`READS_PARENT_LOCKS`]). Only lock
+/// files are added: a parent's other open files would attribute material to a
+/// child that never opened it.
 pub fn retain_ownership_lock_files(l7: &mut SessionL7, previous: Option<&SessionL7>) {
     if OWNERSHIP_LOCK_NAMES.load().is_empty() {
         return;
@@ -676,12 +676,11 @@ fn same_image_parent(l7: &SessionL7) -> Option<u32> {
 /// processes per session it starts) over the lock files listed around the
 /// process's open files (`lock_file_candidates`, directory listings), and
 /// the capture asked for it on every session it attached a resolution to:
-/// a scanner's own sessions, ~16,000 a minute from one pid on the perf
-/// gate's Windows `all` scenario, cost 40 % of a core on average against
-/// 7 % before the lock reads (posture tests.yml 42679176729, windows-x64,
-/// 2026-11-09). The locks a process holds change with the stores it opens,
-/// not with its connections: one read per process per minute, re-read when
-/// the material it is asked about changes.
+/// a scanner's own sessions, ~16,000 a minute from one pid in a Windows CI
+/// performance scenario, cost 40 % of a core on average against 7 % before
+/// the lock reads (2026-11-09). The locks a process holds change with the
+/// stores it opens, not with its connections: one read per process per
+/// minute, re-read when the material it is asked about changes.
 #[cfg(target_os = "windows")]
 const LOCKS_HELD_CACHE_TTL: Duration = Duration::from_secs(60);
 
@@ -828,8 +827,8 @@ fn session_open_file_paths_with(
 /// readlink walk on Linux, a libproc fd walk on macOS and, on Windows, a
 /// share of a system-wide handle-table snapshot -- repeated for the same
 /// pid by every socket that pid owns in the same resolver round. Live
-/// profiles on the Linux and Windows dogfood hosts (2026-09-19) put that
-/// repetition at the top of the daemon's CPU.
+/// profiles on Linux and Windows hosts (2026-09-19) put that repetition at
+/// the top of the daemon's CPU.
 pub const OPEN_FILES_CACHE_TTL: Duration = Duration::from_secs(15);
 
 /// Upper bound on cached pids; beyond it expired entries are dropped and,
@@ -1252,8 +1251,8 @@ mod win_handles {
     //! Before this module each `get_open_file_paths(pid)` call performed that
     //! snapshot on its own, so a resolver round with N resolved sockets or a
     //! sensitive-scan cycle with 50 pids cost N / 50 full snapshots. A
-    //! symbolized xperf profile of the released 1.9.0 posture daemon on the
-    //! Windows dogfood host (2026-09-19) attributed ~75% of the daemon's CPU
+    //! symbolized xperf profile of the released 1.9.0 posture daemon on a
+    //! Windows host (2026-09-19) attributed ~75% of the daemon's CPU
     //! to `ObpCaptureHandleInformation` / `ExpSnapShotHandleTables` /
     //! `ExLockHandleTableEntry` / `KeZeroPages` -- i.e. to this one call.
     //!
@@ -1381,8 +1380,8 @@ mod win_handles {
     /// that patches or replaces the file it has just written is refused with
     /// "Access is denied" meanwhile. uv failed exactly so while EDAMAME ran
     /// on windows-latest ("Failed to update Windows PE resources:
-    /// ...\uv-trampoline-NNNN.exe", fleet E2E and probe run 36273248402:
-    /// Hermes' uv installs failed 3/3 with EDAMAME, succeeded 3/3 without).
+    /// ...\uv-trampoline-NNNN.exe"; in an end-to-end test Hermes' uv
+    /// installs failed 3/3 with EDAMAME, succeeded 3/3 without).
     /// Read handles, what the sensitive-file detections need, are still
     /// resolved; writes to sensitive paths are the file monitor's to see.
     pub(super) fn resolvable(entry: &HandleEntry) -> bool {
@@ -2295,7 +2294,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // --- ownership lock files (FP-MAC-29) ---
+    // --- ownership lock files ---
 
     /// `set_ownership_lock_file_names` installs a process-wide snapshot:
     /// every test that needs it installs this same list.

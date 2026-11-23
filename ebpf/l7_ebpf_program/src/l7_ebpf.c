@@ -121,9 +121,9 @@ struct {
 } socket_to_process SEC(".maps");
 
 /*
- * FLODBADD2 §1b.2 process-event monitoring stream (monitoring role
- * only). A ringbuf of exec/fork/exit events plus a child->parent map so
- * exec/exit events carry ppid without userspace /proc races. Requires
+ * Process-event monitoring stream (monitoring role only). A ringbuf of
+ * exec/fork/exit events plus a child->parent map so exec/exit events
+ * carry ppid without userspace /proc races. Requires
  * kernel 5.8+ for BPF_MAP_TYPE_RINGBUF; on older kernels the loader's
  * tracepoint attach fails and the stream degrades to absent (fail-open).
  */
@@ -179,8 +179,8 @@ struct tp_sched_process_exec {
  * 24 bytes) while 5.x/6.8 keep inline char[16] (record is 48 bytes).
  * Direct ctx loads at the wrong offset are rejected at ATTACH time
  * (perf_event_set_bpf_prog: max_ctx_offset > record size -> EACCES),
- * which is exactly the "bpf_link_create failed" seen on the 6.17
- * dogfood host. So the loader reads the live `format` files and hands
+ * which is exactly the "bpf_link_create failed" seen on a 6.17
+ * kernel. So the loader reads the live `format` files and hands
  * the offsets in through `proc_tp_cfg`; the programs then read every
  * field with bpf_probe_read_kernel (no direct ctx access, so nothing
  * for max_ctx_offset to trip on) and stay silent (fail-open) until the
@@ -599,14 +599,15 @@ int trace_sched_exit(void *ctx)
 }
 
 /*
- * BS-9 monitoring hook (fail-open, notify-only): every cross-process memory
- * or task access goes through ptrace_may_access(task, mode) -- ptrace
- * attach, process_vm_readv/writev, and every open of /proc/<pid>/mem,
- * maps, environ, auxv, stack (PTRACE_MODE_READ / _ATTACH, with the
- * _FSCREDS / _REALCREDS flavours). A kprobe on that function sees the
- * attempt even when the kernel then denies it, which is the interesting
- * half for an observer. Only the requester and target tgids plus the mode
- * bits leave the kernel; the Rust side resolves the image paths.
+ * Cross-process memory / task access monitoring hook (fail-open,
+ * notify-only): every cross-process memory or task access goes through
+ * ptrace_may_access(task, mode) -- ptrace attach, process_vm_readv/writev,
+ * and every open of /proc/<pid>/mem, maps, environ, auxv, stack
+ * (PTRACE_MODE_READ / _ATTACH, with the _FSCREDS / _REALCREDS flavours).
+ * A kprobe on that function sees the attempt even when the kernel then
+ * denies it, which is the interesting half for an observer. Only the
+ * requester and target tgids plus the mode bits leave the kernel; the
+ * Rust side resolves the image paths.
  */
 /* The trimmed vmlinux.h carries no task_struct; declare only the fields we
  * read as a CO-RE flavour (the `___local` suffix is stripped by libbpf /
@@ -682,7 +683,7 @@ int trace_ptrace_may_access(struct pt_regs *ctx)
 }
 
 /*
- * FLODBADD2 §4b.3 BPF-LSM observe hook: the same check, at the security
+ * BPF-LSM observe hook: the same check, at the security
  * layer. `ptrace_access_check(child, mode)` is the LSM hook every
  * ptrace_may_access() call goes through; a stable attach point (no symbol
  * dependence) and the place a future enforce mode would return -EPERM
@@ -703,11 +704,11 @@ int lsm_ptrace_access_check(unsigned long long *ctx)
 }
 
 /*
- * FLODBADD2 §4b.1 cgroup-BPF observe: kernel-time egress intent per
- * process. `cgroup/connect{4,6}` fires at connect(2) (TCP and connected
- * UDP), `cgroup/sendmsg{4,6}` at every unconnected UDP send (DNS queries
- * included) -- the "who asked for which name" half of BS-5, and the attach
- * point a future cgroup deny (§4b.2) would return 0 from. Observe only:
+ * cgroup-BPF egress observe: kernel-time egress intent per process.
+ * `cgroup/connect{4,6}` fires at connect(2) (TCP and connected UDP),
+ * `cgroup/sendmsg{4,6}` at every unconnected UDP send (DNS queries
+ * included) -- which process asked for which DNS name, and the attach
+ * point a future cgroup deny would return 0 from. Observe only:
  * every program returns 1 (allow). The programs run for the whole cgroup
  * tree they are attached to (the root). The loader attaches them as plain
  * BPF links in Single mode: the link API rejects the allow-multi flag, and

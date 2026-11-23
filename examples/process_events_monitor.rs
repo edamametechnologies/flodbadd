@@ -1,4 +1,4 @@
-//! Live harness for the FLODBADD2 §1b.2 process-event monitoring stream.
+//! Live harness for the process-event monitoring stream.
 //!
 //! Runs the platform sensor (ES on macOS -- requires an entitled, signed
 //! host binary; ETW on Windows -- requires Administrator; eBPF on Linux --
@@ -7,7 +7,7 @@
 //! also spawns N short-lived children mid-run so exec/fork/exit rates and
 //! per-event cost can be measured against a known workload.
 //!
-//! Monitoring role only: this binary never blocks anything (§1b.1 R1-R2).
+//! Monitoring role only: this binary never blocks anything.
 //!
 //! Build with the `examples` feature as well so sensor start / attach
 //! diagnostics (which are `tracing` events) reach the terminal; `PE_LOG=debug`

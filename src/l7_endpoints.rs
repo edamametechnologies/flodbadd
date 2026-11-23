@@ -15,10 +15,10 @@
 // same ephemeral port to concurrent connections towards different
 // destinations, so "same local port" does not mean "same socket".
 //
-// Live evidence (test-mint, Linux, 2026-10): WALinuxAgent's HTTP to the Azure
+// Live evidence (an Azure Linux VM, 2026-10): WALinuxAgent's HTTP to the Azure
 // WireServer 168.63.129.16:80 and avahi-daemon's DNS to 168.63.129.16:53 were
-// attributed to /usr/bin/edamame_posture and raised a `cloud_metadata_egress`
-// finding naming EDAMAME's own daemon. Once those short-lived sockets had
+// attributed to /usr/bin/edamame_posture, so EDAMAME's own daemon appeared to
+// reach the cloud metadata service. Once those short-lived sockets had
 // closed, every fallback left could only match on port numbers: the port
 // cache answered by either session port, and also stored a LAN session under
 // its remote port (a probe of a LAN host's :80 then answered for any later
@@ -280,7 +280,7 @@ mod tests {
         }
     }
 
-    // test-mint 2026-10: WALinuxAgent -> WireServer.
+    // Azure Linux VM, 2026-10: WALinuxAgent -> WireServer.
     fn wireserver_http() -> Session {
         session(Protocol::TCP, ("10.0.0.4", 41000), ("168.63.129.16", 80))
     }

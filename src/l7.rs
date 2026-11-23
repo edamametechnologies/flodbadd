@@ -260,8 +260,7 @@ fn kernel_image_newer_than(pid: u32, since: Instant) -> bool {
 /// trampoline, a shell's `exec`) keeps its first image there for life: a
 /// resolution read from the table is as old as that listing, not as the round
 /// that read it (Zoom's helper attributed to `/usr/libexec/xpcproxy` for
-/// hours on the operator Mac, 2026-10-05 and 2026-11-03, FP-MAC-8 /
-/// FP-MAC-30). Stamped with the listing, the resolution is re-read from the
+/// hours on a macOS host, 2026-10-05 and 2026-11-03). Stamped with the listing, the resolution is re-read from the
 /// kernel table when an exec is recorded after it
 /// (`kernel_image_newer_than`): in the round itself, and on each later hit
 /// (`get_resolved_l7`, `try_resolve_from_cache`). Pids no longer listed are
@@ -1543,8 +1542,8 @@ impl FlodbaddL7 {
     /// connections towards different destinations, and the port number of a
     /// remote service is the local port of every local listener for it, so
     /// a port-only hit attributed sessions to whichever process last used
-    /// the number (test-mint, 2026-10: WALinuxAgent's and avahi-daemon's
-    /// short-lived sessions to 168.63.129.16:80 and :53 named
+    /// the number (an Azure Linux VM, 2026-10: WALinuxAgent's and
+    /// avahi-daemon's short-lived sessions to 168.63.129.16:80 and :53 named
     /// edamame_posture).
     async fn try_resolve_from_cache(
         connection: &Session,
@@ -2678,11 +2677,10 @@ impl FlodbaddL7 {
         // `process_path` with the connecting THREAD's `comm` as a placeholder
         // (`session_l7_from_info` writes `/proc/<pid>` when that is empty),
         // and `process_name` with the same thread name. Anything but an
-        // absolute image path is that placeholder. FP lab 2026-10-06
-        // (test-mint): every Linux session read `curl|curl`, and Codex's read
+        // absolute image path is that placeholder. On a Linux host
+        // (2026-10-06) every session read `curl|curl`, and Codex's read
         // `tokio-rt-worker` -- a runtime worker thread's name -- as name and
-        // path, so the agent was unrecognizable and a temp binary would not
-        // look like one. The image from `/proc/<pid>/exe` replaces both; when
+        // path, so neither the program nor its location could be told. The image from `/proc/<pid>/exe` replaces both; when
         // it cannot be read (the process is gone), the path is left empty
         // rather than holding a thread name.
         if is_ebpf_path_placeholder(&l7.process_path, pid) {
@@ -3396,7 +3394,7 @@ mod tests {
     }
 
     // ---------------------------------------------------------------
-    // Endpoint consistency of the fallbacks (test-mint, 2026-10:
+    // Endpoint consistency of the fallbacks (an Azure Linux VM, 2026-10:
     // WALinuxAgent -> 168.63.129.16:80 and avahi-daemon -> :53 were
     // attributed to edamame_posture once their sockets had closed).
     // Every row below belongs to this test process, so a wrong match
@@ -3596,7 +3594,7 @@ mod tests {
 
     /// The listener fallback is the designed path for an inbound session
     /// whose accepted socket is gone: it is logged at debug, never as a
-    /// warning (fmba-3 helper, 2026-10-09..13: 96 such WARN lines).
+    /// warning (a macOS helper, 2026-10-09..13: 96 such WARN lines).
     #[tokio::test]
     async fn listener_fallback_match_is_not_a_warning() {
         let rdp = session(Protocol::TCP, ("203.0.113.9", 51000), ("10.0.0.4", 3389));

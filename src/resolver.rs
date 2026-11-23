@@ -29,7 +29,7 @@ const RESOLVER_QUEUE_MAX_SIZE: usize = 10_000;
 /// one after an I/O failure) for up to its timeout, retries included, and the
 /// queue drained after a network change can be hundreds of addresses long.
 /// Run all at once, they compete with everything else in the process for its
-/// descriptors: fmba-3's helper hit EMFILE ("Too many open files") on
+/// descriptors: a macOS helper hit EMFILE ("Too many open files") on
 /// 2026-10-12 while a batch of 154 lookups was in flight.
 const MAX_CONCURRENT_REVERSE_LOOKUPS: usize = 16;
 

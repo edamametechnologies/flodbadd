@@ -55,7 +55,7 @@ pub struct LabelHomeRootsJSON {
 }
 
 /// The cold credential set of the kernel open-notification clients
-/// (`crate::credential_opens`, BS-10): the catalog labels whose files are
+/// (`crate::credential_opens`): the catalog labels whose files are
 /// opened rarely enough to take one notification each, the sub-paths inside
 /// them that are hot (left to the open-file poll), how long a closed open
 /// stays attached to its process, where the labels' prefixes live under a
@@ -821,10 +821,9 @@ mod tests {
             // (Cookies, /login data, /web data, /key4.db, /logins.json).
             // Windows-only today; the macOS/Linux profile roots are absent from
             // the catalog, so browser credential stores are classified as
-            // sensitive on Windows only. Tracked as a residual BS-12 gap rather
-            // than widened here, since adding the profile roots makes every
-            // browser's own cookie/login-data access sensitive-flagged and needs
-            // a dogfood FP pass first.
+            // sensitive on Windows only. Not widened here: adding the profile
+            // roots makes every browser's own cookie/login-data access
+            // sensitive-flagged, which needs a false-positive review first.
             "/AppData/Local/Google/Chrome/User Data/",
             "/AppData/Roaming/Mozilla/Firefox/Profiles/",
             // Ubiquitous in ordinary developer and CI workflows (git over

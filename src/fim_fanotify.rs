@@ -1,6 +1,6 @@
-//! Kernel-time FIM writer attribution on Linux (FLODBADD2 §1b.2 "FIM writer
-//! PID" row), the counterpart of the Endpoint Security file-attribution
-//! table on macOS and the ETW FileIo table on Windows.
+//! Kernel-time FIM writer attribution on Linux, the counterpart of the
+//! Endpoint Security file-attribution table on macOS and the ETW FileIo
+//! table on Windows.
 //!
 //! `notify` (inotify) reports *what* changed but never *who*; until now the
 //! Linux FIM resolved the writer after the fact by running `lsof` against
@@ -27,8 +27,8 @@
 //! itself marks a new directory the moment the kernel reports it, with the
 //! subdirectories that already exist in it, and records WHO created it. The
 //! first files written into a new directory can still land before any mark
-//! does (NSS creating `pki/nssdb/` and its `key4.db` within one millisecond:
-//! FP-LIN-6, the CI lab's ubuntu-26.04 leg), and those are attributed to the
+//! does (NSS creating `pki/nssdb/` and its `key4.db` within one millisecond,
+//! seen on Ubuntu 26.04 CI), and those are attributed to the
 //! directory's creator as an INFERRED writer
 //! (`get_inferred_creator_attribution`, [`CREATOR_TTL`]); a file's own
 //! `FAN_CREATE` names its creator exactly. The table itself lives for the
@@ -187,9 +187,8 @@ static TABLE: OnceCell<Arc<FanotifyTable>> = OnceCell::new();
 /// left every later root without kernel writer attribution -- the posture
 /// gate's `package_install_lifecycle` scenario wrote under
 /// `~/.cursor/rules`, a root the startup pass had never marked, and
-/// resolved a null writer on both ubuntu legs (2026-09-19, runs
-/// 35466191145 to 35480406093). Logs and returns on any failure
-/// (fail-open).
+/// resolved a null writer on both Ubuntu CI legs (2026-09-19). Logs and
+/// returns on any failure (fail-open).
 pub fn init(roots: &[PathBuf]) {
     // One table per process. `get_or_try_init` serialises concurrent first
     // calls (two watchers starting at once): the second waits for the
@@ -2204,7 +2203,7 @@ mod tests {
 
     /// End-to-end on a real kernel; needs CAP_SYS_ADMIN, so it is ignored by
     /// default and run explicitly as root (`cargo test --features fim,ebpf
-    /// -- --ignored fanotify`), e.g. on the core-ebpf-test VM.
+    /// -- --ignored fanotify`), e.g. in a Linux VM.
     #[test]
     #[ignore]
     fn fanotify_attributes_a_write_to_the_writer_at_kernel_time() {

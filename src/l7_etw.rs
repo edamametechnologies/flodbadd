@@ -93,9 +93,9 @@ const DEBUGGER_GRADE_RIGHTS: u32 = PROCESS_VM_WRITE | PROCESS_VM_OPERATION | PRO
 ///
 /// DUP_HANDLE is not graded: the kernel's own System process (pid 4, no image
 /// path) duplicates handles out of services all the time, so an ATTACH grade
-/// made an idle Windows host a HIGH `process_memory_scrape` generator
-/// (posture gate run 36113244867, windows-x64 idle baseline, 2026-09-25).
-/// Handle theft out of lsass stays an open gap (DETECTIONGAPS G-49).
+/// would flood the stream with cross-process access records on an idle
+/// Windows host (Windows CI, 2026-09-25). Handle theft out of lsass stays
+/// an open gap.
 ///
 /// Pure and platform-neutral so the mapping is unit-tested on every host, not
 /// only on a Windows build with the `etw` feature.
@@ -188,8 +188,8 @@ mod win {
     // Open file objects seen at FileIo/Create by a foreign process, keyed by
     // the kernel `FileObject` pointer, so a later FileIo/Write on that
     // object can be attributed to the writer's path. Bounded; entries die
-    // at Cleanup/Close, when an open reuses their address (2.3.3,
-    // FP-WIN-52), or, once the table is full, after `FILE_OBJECT_TTL_SECS`
+    // at Cleanup/Close, when an open reuses their address (2.3.3), or, once
+    // the table is full, after `FILE_OBJECT_TTL_SECS`
     // (`etw_fileio_payload::FileObjectPaths`).
     //
     // 2.3.2: only objects under a FIM watch root are remembered, and a full
@@ -197,9 +197,8 @@ mod win {
     // then every FileIo/Create on the machine took a slot and a full table
     // dropped the newest object, the one about to be written: on a busy host
     // the write or rename that followed found no path, and about one Chrome
-    // store write in a hundred reached the detector with no writer (shiawase,
-    // 2026-11-03: 2,168 of 2,186 attributed), each one a CRITICAL
-    // unknown-writer finding on a credential store.
+    // store write in a hundred reached the consumer with no writer (a
+    // Windows 10 host, 2026-11-03: 2,168 of 2,186 attributed).
     const FILE_OBJECT_MAX_ENTRIES: usize = 65_536;
     const FILE_OBJECT_TTL_SECS: u64 = 120;
 
@@ -214,9 +213,9 @@ mod win {
     /// Lost-event reports the kernel session delivered.
     static LOST_EVENT_REPORTS: AtomicU64 = AtomicU64::new(0);
 
-    // BS-9 task access (FLODBADD2 §1b.2 Windows row): the kernel's
-    // Microsoft-Windows-Kernel-Audit-API-Calls manifest provider reports
-    // every PsOpenProcess with the target pid and the desired-access mask.
+    // Task access (cross-process memory access monitoring) on Windows: the
+    // kernel's Microsoft-Windows-Kernel-Audit-API-Calls manifest provider
+    // reports every PsOpenProcess with the target pid and the desired-access mask.
     // A manifest provider cannot ride the NT Kernel Logger, so it gets its
     // own private real-time session. No driver, admin session only.
     const KERNEL_AUDIT_API_CALLS_GUID: GUID =
@@ -784,7 +783,7 @@ mod win {
                 // EVENT_TRACE_FLAG_FILE_IO (TypeGroup1: Read/Write completion / OpEnd)
                 // was previously also enabled, which made the NT Kernel Logger emit
                 // an event for every file read/write completion across the entire
-                // system. On dogfood Windows hosts this produced ~6-7 MB/s of
+                // system. On Windows 10 hosts this produced ~6-7 MB/s of
                 // kernel->user event traffic that was 100% discarded in user space,
                 // pegging the helper at ~120% of one core with kernel-time dominant.
                 // Drop the flag -- correctness is unchanged because we never read
@@ -793,7 +792,7 @@ mod win {
                 // EVENT_TRACE_FLAG_IMAGE_LOAD: one event per image mapped
                 // (`handle_image_load` keeps program images only), plus a
                 // rundown of every loaded module when the session starts,
-                // dropped at the opcode check. Measured on the Azure runner:
+                // dropped at the opcode check. Measured on Windows Server 2022 CI:
                 // no buffer lost, the extra buffers mostly that start-up
                 // rundown.
                 props.EnableFlags = EVENT_TRACE_FLAG_NETWORK_TCPIP
@@ -1039,8 +1038,8 @@ mod win {
         /// the process table's, unless the process holding the pid there
         /// started after the event: the pid was then still its
         /// predecessor's, and the successor must not lend its identity
-        /// (FP-WIN-29 class; the session delivers per-CPU buffers out of
-        /// order, so a successor's Process/Start can be processed before its
+        /// (the session delivers per-CPU buffers out of order, so a
+        /// successor's Process/Start can be processed before its
         /// predecessor's last file operation). Then, as for a pid the table
         /// does not know, only the pid is recorded.
         fn record_file_attribution(
@@ -1314,8 +1313,8 @@ mod win {
     /// The requester's parent, named only when the process holding the
     /// parent pid already existed when the requester was created: a pid
     /// freed by an exited parent and taken by a later process names no
-    /// parent (FP-WIN-29 class; a `WMIC.exe` read was attributed to
-    /// `cargo.exe` on one gate run and to `edamame_posture.exe` on another).
+    /// parent (otherwise a `WMIC.exe` read was attributed to `cargo.exe` on
+    /// one CI run and to another process on the next).
     /// The kernel's current occupant first, the table's entry when the
     /// parent has exited; an unknown creation time names nobody.
     fn verified_parent_path(
@@ -1343,7 +1342,7 @@ mod win {
             })
     }
 
-    /// Ring-level pre-filter and push of one graded open (FLODBADD2 §1b.5).
+    /// Ring-level pre-filter and push of one graded open.
     ///
     /// csrss, lsass, svchost and Defender's MsMpEng open every process with
     /// VM_READ, and Windows has no in-message signing fact like ES. A
@@ -2135,17 +2134,16 @@ mod win {
     /// `Process/DCStart`: the rundown of a process that was already running
     /// when the session started. Its `Process/Start` is not in the stream, so
     /// without this record the ancestry of everything it starts afterwards
-    /// stops one step short of it: the posture security gate's interpreter,
-    /// started a few hundred milliseconds before the daemon's capture opened
-    /// this session, never appeared above its own child (lineage gate,
-    /// windows-x64, CI run 37342427407).
+    /// stops one step short of it: a CI job's interpreter, started a few
+    /// hundred milliseconds before the capture opened this session, never
+    /// appeared above its own child (Windows CI).
     ///
     /// A running process's parent pid is its creator's, recorded at creation
     /// and never updated: the creator may have exited long ago and its pid
     /// gone to a later process. It names the parent only when the process
     /// holding it now is no younger than this one (both creation times from
     /// the kernel); otherwise, or when either time cannot be read, the parent
-    /// is unknown, never guessed (FP-WIN-29 class).
+    /// is unknown, never guessed.
     unsafe fn handle_process_rundown(event: &EVENT_RECORD) {
         let Some(p) = decode_process_payload(event) else {
             return;
@@ -2301,9 +2299,8 @@ mod win {
                         // child was created: a launcher that exits right after
                         // CreateProcess frees its pid before this callback
                         // runs (the session delivers up to a second late), and
-                        // the next process to take it is no parent (FP-WIN-29
-                        // class). A later occupant is refused and the cache
-                        // answers instead.
+                        // the next process to take it is no parent. A later
+                        // occupant is refused and the cache answers instead.
                         let parent_process_path = match child_created {
                             Some(child_created) => query_image_path_created_by(ppid, child_created),
                             None => query_image_path(ppid),
@@ -2425,7 +2422,7 @@ mod win {
         // Only the objects a FIM lookup can ever ask about are kept: the
         // attribution tables are confined to the watch roots
         // (`record_file_actor`). An open elsewhere still ends what its
-        // address named before (`FileObjectPaths::opened`, FP-WIN-52).
+        // address named before (`FileObjectPaths::opened`).
         let attributable = crate::fim_attribution::is_attributable(&path);
         THREAD_FILE_OBJECTS.with(|objects| {
             objects
@@ -2465,9 +2462,7 @@ mod win {
     /// Until 2026-10-06 they were dropped here, so the file monitor reported
     /// every Windows delete without a process: `git worktree remove` of a
     /// worktree in `%TEMP%` read as an unknown actor deleting its test and CI
-    /// files during an agent session, which the divergence engine's
-    /// evaluator-integrity policy raised as CRITICAL (FP lab run
-    /// 37390270562, windows-x64), while the same scenario carried the
+    /// files (Windows CI, 2026-10-06), while the same scenario carried the
     /// remover on macOS (Endpoint Security UNLINK).
     unsafe fn handle_fileio_event(event: &EVENT_RECORD, opcode: u8) {
         use crate::etw_fileio_payload::{
@@ -2524,8 +2519,9 @@ mod win {
                         0
                     };
                 store_record(open_ops, &path, pid, at);
-                // BS-10: reads count too (an in-process key theft never
-                // writes), so this does not depend on `writes`.
+                // Cold credential-file opens: reads count too (an in-process
+                // key theft never writes), so this does not depend on
+                // `writes`.
                 // Every cold credential path is under a user profile; the
                 // substring test (`credential_opens.windows_profile_marker`)
                 // keeps label classification off the bulk of FileIo/Create
@@ -2686,7 +2682,7 @@ mod win {
     }
 
     /// Best-effort CommandLine extraction from a `Process/Start`
-    /// payload (FLODBADD2 §1b.2, monitoring role). The V3+ classic
+    /// payload (process-event stream, monitoring role). The V3+ classic
     /// layout places a UTF-16LE null-terminated CommandLine after the
     /// ANSI ImageFileName; older layouts do not carry one, and the SID
     /// padding makes the wide string's alignment unreliable -- so both

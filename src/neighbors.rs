@@ -298,8 +298,8 @@ mod platform_impl {
 
     /// A neighbor-table dump (`ndp`/`arp`) completes in milliseconds normally;
     /// bound it so a wedged subprocess can never freeze neighbor discovery (and
-    /// therefore the whole lanscan) indefinitely. This was the root of the
-    /// observed dogfood "scan stuck at 0%" hang.
+    /// therefore the whole lanscan) indefinitely. This was the root of an
+    /// observed "scan stuck at 0%" hang.
     const NEIGHBOR_CMD_TIMEOUT_SECS: u64 = 10;
 
     /// Run a command with args, returning stdout as String.

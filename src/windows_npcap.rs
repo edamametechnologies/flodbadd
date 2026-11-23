@@ -387,8 +387,8 @@ impl Drop for StageDirGuard {
 
 /// 32 random hex digits in the `8-4-4-4-12` layout, uppercase. std only:
 /// this file is also compiled into flodbadd's build script, which has no
-/// `uuid` crate (foundation run 35489497849 failed its Windows build on
-/// that), and a staging directory name needs uniqueness, not cryptographic
+/// `uuid` crate (a dependent crate's Windows build failed on that), and a
+/// staging directory name needs uniqueness, not cryptographic
 /// quality. Each `RandomState` is seeded from the OS per process; the
 /// clock, the pid and the word index are mixed in.
 #[cfg(target_os = "windows")]
@@ -504,11 +504,10 @@ fn auto_install_npcap_silent_inner(
     // `%TEMP%\{GUID}\`, and point the installer's TEMP / TMP at it, so the
     // NSIS scratch (`ns<letter><hex>.tmp` and its plugin directory), the
     // extracted `Insecure-SHA1.cer` and the installer file itself all land in
-    // the writer's own GUID directory -- the self-extraction shape the attack
-    // pattern detector recognises structurally -- instead of the shared user
-    // temp root, where each of them graded as file-system tampering on the
-    // posture idle baseline (runs 35466191145 to 35485477994). The directory
-    // is removed after the install. The path is canonicalised so the launched
+    // the writer's own GUID directory instead of the shared user temp root,
+    // so a file-integrity monitor sees one self-extracting install under a
+    // directory it created rather than scattered writes to the shared temp
+    // root. The directory is removed after the install. The path is canonicalised so the launched
     // image path carries the profile's long name, as the FIM events do, not
     // the 8.3 form a hosted runner's %TEMP% expands to.
     let stage_dir = installer_stage_dir()?;
