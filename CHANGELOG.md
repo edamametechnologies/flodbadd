@@ -14,8 +14,13 @@ databases, sensitive paths) are refreshed in most releases.
 - `tools/doc_sync_check.py`, run in CI, fails when a document cites a path, `make` target, Cargo feature or Rust name that no longer exists.
 - The Lima `make` targets run from the checkout's own path.
 
+### Added
+
+- `open_files::read_open_files_fresh` returns an `OpenFilesRead`: the paths read and how many handles went unnamed (`unanswered`). On Windows a handle's name query is waited for at most `NAME_QUERY_TIMEOUT`; at most `MAX_WAITING_NAME_QUERIES` queries wait at once (`name_queries_waiting`, `name_queries_abandoned_total`). `get_open_file_paths_fresh` is unchanged.
+
 ### Fixed
 
+- Windows: reading the open files of a process that waits on a lock of a file it holds no longer waits until the lock is released: that handle is reported unanswered after a second and the rest is read.
 - Windows: open files are read from each process's own handle table instead of a system-wide snapshot of every process's handles, so a lookup costs what its process holds. On a host where another process held over a million handles, reading the open files of 25 processes took several seconds and now takes a fraction of one. A process that has exited is read as holding nothing without reading the system-wide table. The system-wide table, still read for a process whose own table cannot be, is the extended one, so on both routes handle values and process IDs above 65,535 are read in full and a process with a large handle table is no longer reported with repeated or wrong paths.
 
 ## 2.3 (2.3.0 to 2.3.3, 2026-11-01 to 2026-11-22)

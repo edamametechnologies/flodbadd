@@ -10,6 +10,57 @@ use undeadlock::CustomDashMap;
 
 pub const MAX_OPEN_FILES: usize = 100;
 
+/// One reading of a process's open files, from the OS now
+/// ([`read_open_files_fresh`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OpenFilesRead {
+    /// The disk-backed paths read.
+    pub paths: Vec<String>,
+    /// Handles whose name was not read: their query did not answer within
+    /// [`NAME_QUERY_TIMEOUT`], or another query still waits on them
+    /// (Windows, where naming a file object waits behind a synchronous I/O
+    /// pending on it). Their files are missing from `paths`, which is then
+    /// partial, not complete. Always 0 on Linux and macOS, where naming an
+    /// open file does not wait on the file's I/O.
+    pub unanswered: usize,
+}
+
+/// How long the name query of one open handle may take on Windows. Naming
+/// a file object waits for as long as a synchronous I/O is pending on it
+/// (its owner blocked in `LockFileEx` on it, for one): past this, the
+/// handle is reported unanswered ([`OpenFilesRead::unanswered`]) and its
+/// query is left to finish on its own thread.
+pub const NAME_QUERY_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Name queries left waiting at once, at most (Windows): one thread each.
+/// While this many wait, no handle is named and every disk handle reads as
+/// unanswered, until one of them returns.
+pub const MAX_WAITING_NAME_QUERIES: usize = 4;
+
+/// Name queries this process has given up on, and those still waiting.
+pub fn name_queries_abandoned_total() -> u64 {
+    #[cfg(target_os = "windows")]
+    {
+        win_handles::naming::abandoned_total()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        0
+    }
+}
+
+/// Name queries given up on that still wait (each holds a thread).
+pub fn name_queries_waiting() -> usize {
+    #[cfg(target_os = "windows")]
+    {
+        win_handles::naming::waiting()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        0
+    }
+}
+
 /// Compiled-in fallback patterns used before the cloud model snapshot is populated.
 const FALLBACK_COMMON: &[&str] = &[
     "/.ssh/",
@@ -1037,24 +1088,38 @@ pub fn begin_fresh_open_files_scan() {
 /// [`win_handles::FRESH_SCAN_SNAPSHOT_MAX_AGE`] is accepted, so the
 /// processes of a pass that called [`begin_fresh_open_files_scan`] share one.
 pub fn get_open_file_paths_fresh(pid: u32) -> Vec<String> {
+    read_open_files_fresh(pid).paths
+}
+
+/// [`get_open_file_paths_fresh`], and how many handles went unnamed
+/// ([`OpenFilesRead::unanswered`]). A complete reading refreshes the per-pid
+/// cache; a partial one clears it, so the next cached lookup reads again.
+pub fn read_open_files_fresh(pid: u32) -> OpenFilesRead {
     let fingerprint = live_fd_fingerprint(pid);
     #[cfg(target_os = "windows")]
-    let paths = enumerate_open_file_paths_with_max_age(
+    let read = enumerate_open_files_with_max_age(
         pid,
         fingerprint,
         win_handles::FRESH_SCAN_SNAPSHOT_MAX_AGE,
     );
     #[cfg(not(target_os = "windows"))]
-    let paths = enumerate_open_file_paths(pid, fingerprint);
-    OPEN_FILES_CACHE.insert(
-        pid,
-        CachedOpenFiles {
-            paths: Arc::new(paths.clone()),
-            refreshed_at: Instant::now(),
-            fingerprint,
-        },
-    );
-    paths
+    let read = OpenFilesRead {
+        paths: enumerate_open_file_paths(pid, fingerprint),
+        unanswered: 0,
+    };
+    if read.unanswered == 0 {
+        OPEN_FILES_CACHE.insert(
+            pid,
+            CachedOpenFiles {
+                paths: Arc::new(read.paths.clone()),
+                refreshed_at: Instant::now(),
+                fingerprint,
+            },
+        );
+    } else {
+        OPEN_FILES_CACHE.remove(&pid);
+    }
+    read
 }
 
 /// Sensitive subset of [`get_open_file_paths_fresh`].
@@ -1479,8 +1544,13 @@ mod win_handles {
     //!
     //! Handles their owner holds with write, append, delete or ACL-change
     //! rights are never duplicated (see `handle_table::resolvable`).
+    //!
+    //! A file handle's name is asked on a naming thread and waited for at
+    //! most `NAME_QUERY_TIMEOUT` ([`naming`]): the query waits behind any
+    //! synchronous I/O pending on the file object, without bound.
 
     use super::handle_table::{self, HandleBuckets, ProcessHandleEntry};
+    use super::OpenFilesRead;
     use arc_swap::ArcSwapOption;
     use std::ffi::c_void;
     use std::ptr;
@@ -1581,7 +1651,7 @@ mod win_handles {
     /// What reading one process's own handle table gave.
     pub(super) enum TableRead {
         /// The table was read: the paths of its file handles.
-        Paths(Vec<String>),
+        Read(OpenFilesRead),
         /// This process may not duplicate the process's handles (a
         /// protected process, a pid that names no process): nothing can be
         /// named, by any route.
@@ -1614,7 +1684,7 @@ mod win_handles {
                 Some(entries) => {
                     let wanted =
                         handle_table::file_handles_to_resolve(entries, file_object_type_index());
-                    TableRead::Paths(resolve_with(process, wanted))
+                    TableRead::Read(resolve_with(pid, process, wanted))
                 }
                 None => TableRead::Unavailable,
             },
@@ -1771,21 +1841,25 @@ mod win_handles {
 
     /// Resolve the disk-backed file paths behind `handles` owned by `pid`
     /// (the handle values of the system-wide snapshot).
-    pub(super) fn resolve_paths(pid: u32, handles: &[usize]) -> Vec<String> {
+    pub(super) fn resolve_paths(pid: u32, handles: &[usize]) -> OpenFilesRead {
         let proc_handle = unsafe { OpenProcess(PROCESS_DUP_HANDLE, 0, pid) };
         if proc_handle.is_null() {
-            return Vec::new();
+            return OpenFilesRead::default();
         }
-        let paths = resolve_with(proc_handle, handles.iter().copied());
+        let read = resolve_with(pid, proc_handle, handles.iter().copied());
         unsafe { CloseHandle(proc_handle) };
-        paths
+        read
     }
 
-    /// The disk-backed file paths behind `handles`, held by the process
+    /// The disk-backed file paths behind `handles`, held by `owner`, which
     /// `proc_handle` was opened on (with `PROCESS_DUP_HANDLE`).
-    fn resolve_with(proc_handle: HANDLE, handles: impl IntoIterator<Item = usize>) -> Vec<String> {
+    fn resolve_with(
+        owner: u32,
+        proc_handle: HANDLE,
+        handles: impl IntoIterator<Item = usize>,
+    ) -> OpenFilesRead {
         let current = unsafe { GetCurrentProcess() };
-        let mut paths = Vec::new();
+        let mut read = OpenFilesRead::default();
 
         for handle_value in handles {
             let mut dup: HANDLE = ptr::null_mut();
@@ -1804,28 +1878,220 @@ mod win_handles {
                 continue;
             }
 
-            // Only query disk-backed files; pipes/devices/mailslots can deadlock
-            // GetFinalPathNameByHandleW on synchronous I/O handles.
+            // Only disk-backed files are named: GetFileType answers without
+            // waiting on the file object, the name query does not (`naming`).
             if unsafe { GetFileType(dup) } != FILE_TYPE_DISK {
                 unsafe { CloseHandle(dup) };
                 continue;
             }
 
-            let mut name_buf = [0u16; 1024];
-            let len = unsafe { GetFinalPathNameByHandleW(dup, name_buf.as_mut_ptr(), 1024, 0) };
-            unsafe { CloseHandle(dup) };
-
-            if len == 0 || len as usize >= name_buf.len() {
-                continue;
-            }
-
-            let raw = String::from_utf16_lossy(&name_buf[..len as usize]);
-            let s = raw.strip_prefix("\\\\?\\").unwrap_or(&raw);
-            if !s.starts_with('\\') {
-                paths.push(s.to_string());
+            match naming::name_of(owner, handle_value, dup) {
+                naming::Name::Answered(Some(path)) => read.paths.push(path),
+                naming::Name::Answered(None) => {}
+                naming::Name::Unanswered => read.unanswered += 1,
             }
         }
-        paths
+        read
+    }
+
+    /// The path `duplicate` names, without the `\\?\` prefix; `None` for a
+    /// name that is not a drive path (a device, a network redirector's own
+    /// form) or that could not be read.
+    fn final_path(duplicate: HANDLE) -> Option<String> {
+        let mut name_buf = [0u16; 1024];
+        let len = unsafe { GetFinalPathNameByHandleW(duplicate, name_buf.as_mut_ptr(), 1024, 0) };
+        if len == 0 || len as usize >= name_buf.len() {
+            return None;
+        }
+        let raw = String::from_utf16_lossy(&name_buf[..len as usize]);
+        let s = raw.strip_prefix("\\\\?\\").unwrap_or(&raw);
+        (!s.starts_with('\\')).then(|| s.to_string())
+    }
+
+    pub(super) mod naming {
+        //! The name query of one file handle, bounded.
+        //!
+        //! `GetFinalPathNameByHandleW` (as `NtQueryObject` and every other
+        //! name query) waits for the file object's lock when the object is
+        //! synchronous, and the lock is held for as long as a synchronous
+        //! I/O is pending on it: the owner blocked in `LockFileEx` on a
+        //! range another handle holds, for one. No query names such an
+        //! object without waiting, so the query runs on a naming thread and
+        //! its caller waits at most `NAME_QUERY_TIMEOUT`.
+        //!
+        //! A query not answered in time is given up on: its thread is left
+        //! to finish on its own (it returns when the I/O completes, or when
+        //! the owner exits and the I/O is cancelled), the caller's next
+        //! query gets a new thread, and the handle (owner pid, handle value)
+        //! is remembered while the thread waits, so that no other query
+        //! waits on it too. At most `MAX_WAITING_NAME_QUERIES` threads wait
+        //! at once; while that many do, nothing is named. Each calling
+        //! thread keeps one naming thread, which exits with it.
+
+        use super::{CloseHandle, HANDLE};
+        use crate::open_files::{MAX_WAITING_NAME_QUERIES, NAME_QUERY_TIMEOUT};
+        use once_cell::sync::Lazy;
+        use std::cell::RefCell;
+        use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        use std::sync::Arc;
+        use undeadlock::CustomDashMap;
+
+        const IN_FLIGHT: u8 = 0;
+        const ANSWERED: u8 = 1;
+        const ABANDONED: u8 = 2;
+
+        /// Naming threads still waiting in a query given up on.
+        static WAITING: AtomicUsize = AtomicUsize::new(0);
+        /// Queries given up on, over the process's life.
+        static ABANDONED_TOTAL: AtomicU64 = AtomicU64::new(0);
+        /// The handles (owner pid, handle value) a given-up query still
+        /// waits on.
+        static WAITED_ON: Lazy<CustomDashMap<(u32, usize), ()>> =
+            Lazy::new(|| CustomDashMap::new("open_files_name_queries_waiting"));
+
+        pub(crate) fn waiting() -> usize {
+            WAITING.load(Ordering::SeqCst)
+        }
+
+        pub(crate) fn abandoned_total() -> u64 {
+            ABANDONED_TOTAL.load(Ordering::SeqCst)
+        }
+
+        /// What one name query gave.
+        pub(in crate::open_files) enum Name {
+            /// The query answered: the path, or `None` for no drive path.
+            Answered(Option<String>),
+            /// It did not answer in time, or was not asked (a query waits
+            /// on the handle already, or too many queries wait).
+            Unanswered,
+        }
+
+        struct Request {
+            duplicate: usize,
+            key: (u32, usize),
+            state: Arc<AtomicU8>,
+        }
+
+        struct Namer {
+            requests: mpsc::Sender<Request>,
+            answers: mpsc::Receiver<Option<String>>,
+        }
+
+        thread_local! {
+            static NAMER: RefCell<Option<Namer>> = const { RefCell::new(None) };
+        }
+
+        fn spawn_namer() -> Option<Namer> {
+            let (requests, incoming) = mpsc::channel::<Request>();
+            let (answer, answers) = mpsc::channel::<Option<String>>();
+            std::thread::Builder::new()
+                .name("open-files-naming".to_string())
+                .spawn(move || {
+                    for request in incoming {
+                        let name = super::final_path(request.duplicate as HANDLE);
+                        // SAFETY: the duplicate is this thread's to close.
+                        unsafe { CloseHandle(request.duplicate as HANDLE) };
+                        let answered = request
+                            .state
+                            .compare_exchange(
+                                IN_FLIGHT,
+                                ANSWERED,
+                                Ordering::SeqCst,
+                                Ordering::SeqCst,
+                            )
+                            .is_ok();
+                        if !answered {
+                            // Its caller gave up on it: this thread is
+                            // replaced already.
+                            WAITED_ON.remove(&request.key);
+                            WAITING.fetch_sub(1, Ordering::SeqCst);
+                            return;
+                        }
+                        if answer.send(name).is_err() {
+                            return;
+                        }
+                    }
+                })
+                .ok()?;
+            Some(Namer { requests, answers })
+        }
+
+        /// The name of `duplicate`, a duplicate of `owner`'s handle
+        /// `handle_value`; the duplicate is closed in every case.
+        pub(in crate::open_files) fn name_of(
+            owner: u32,
+            handle_value: usize,
+            duplicate: HANDLE,
+        ) -> Name {
+            let key = (owner, handle_value);
+            if WAITED_ON.contains_key(&key)
+                || WAITING.load(Ordering::SeqCst) >= MAX_WAITING_NAME_QUERIES
+            {
+                // SAFETY: the duplicate is ours and is not used again.
+                unsafe { CloseHandle(duplicate) };
+                return Name::Unanswered;
+            }
+            NAMER.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                if slot.is_none() {
+                    *slot = spawn_namer();
+                }
+                let Some(namer) = slot.as_ref() else {
+                    unsafe { CloseHandle(duplicate) };
+                    return Name::Unanswered;
+                };
+                let state = Arc::new(AtomicU8::new(IN_FLIGHT));
+                let request = Request {
+                    duplicate: duplicate as usize,
+                    key,
+                    state: state.clone(),
+                };
+                if let Err(mpsc::SendError(request)) = namer.requests.send(request) {
+                    // The naming thread is gone: the next query starts one.
+                    *slot = None;
+                    unsafe { CloseHandle(request.duplicate as HANDLE) };
+                    return Name::Unanswered;
+                }
+                match namer.answers.recv_timeout(NAME_QUERY_TIMEOUT) {
+                    Ok(name) => Name::Answered(name),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        // Counted and remembered before the thread can see
+                        // it given up on, so that its own release follows.
+                        WAITING.fetch_add(1, Ordering::SeqCst);
+                        WAITED_ON.insert(key, ());
+                        let given_up = state
+                            .compare_exchange(
+                                IN_FLIGHT,
+                                ABANDONED,
+                                Ordering::SeqCst,
+                                Ordering::SeqCst,
+                            )
+                            .is_ok();
+                        if given_up {
+                            ABANDONED_TOTAL.fetch_add(1, Ordering::SeqCst);
+                            *slot = None;
+                            Name::Unanswered
+                        } else {
+                            // It answered in the meantime.
+                            WAITED_ON.remove(&key);
+                            WAITING.fetch_sub(1, Ordering::SeqCst);
+                            match namer.answers.recv() {
+                                Ok(name) => Name::Answered(name),
+                                Err(_) => {
+                                    *slot = None;
+                                    Name::Unanswered
+                                }
+                            }
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        *slot = None;
+                        Name::Unanswered
+                    }
+                }
+            })
+        }
     }
 
     #[cfg(test)]
@@ -1902,7 +2168,9 @@ mod win_handles {
                 .open(&write_path)
                 .unwrap();
             let me = std::process::id();
-            let TableRead::Paths(paths) = read_process_table(me, handle_count(me)) else {
+            let TableRead::Read(OpenFilesRead { paths, .. }) =
+                read_process_table(me, handle_count(me))
+            else {
                 panic!("this process's table is readable");
             };
             assert!(names(&paths, &read_path), "{paths:?}");
@@ -1944,11 +2212,12 @@ mod win_handles {
             for event in &events {
                 unsafe { CloseHandle(*event) };
             }
-            let TableRead::Paths(paths) = read else {
+            let TableRead::Read(OpenFilesRead { paths, .. }) = read else {
                 panic!("this process's table is readable");
             };
-            assert!(names(&paths, &path), "{paths:?}");
+            let named = names(&paths, &path);
             let _ = std::fs::remove_dir_all(path.parent().unwrap());
+            assert!(named, "{paths:?}");
         }
 
         /// The two routes name the same files: a file held for reading is
@@ -1960,7 +2229,10 @@ mod win_handles {
         fn the_process_table_and_the_snapshot_name_the_same_held_file() {
             let (path, held) = held_sentinel("routes");
             let me = std::process::id();
-            let TableRead::Paths(from_table) = read_process_table(me, handle_count(me)) else {
+            let TableRead::Read(OpenFilesRead {
+                paths: from_table, ..
+            }) = read_process_table(me, handle_count(me))
+            else {
                 panic!("this process's table is readable");
             };
             let snapshot = current_snapshot_max_age(Duration::ZERO).expect("handle snapshot");
@@ -1968,7 +2240,7 @@ mod win_handles {
                 .handles
                 .by_pid
                 .get(&me)
-                .map(|handles| resolve_paths(me, handles))
+                .map(|handles| resolve_paths(me, handles).paths)
                 .unwrap_or_default();
             drop(held);
             assert!(names(&from_table, &path), "{from_table:?}");
@@ -2007,9 +2279,10 @@ mod win_handles {
             let paths = super::super::get_open_file_paths_fresh(std::process::id());
             let after = snapshots_taken();
             drop(held);
-            assert!(names(&paths, &path), "{paths:?}");
-            assert_eq!(before, after, "a system-wide snapshot was taken");
+            let named = names(&paths, &path);
             let _ = std::fs::remove_dir_all(path.parent().unwrap());
+            assert!(named, "{paths:?}");
+            assert_eq!(before, after, "a system-wide snapshot was taken");
         }
 
         /// A process that has exited while this one still holds a handle to
@@ -2057,8 +2330,219 @@ mod win_handles {
             for event in &events {
                 unsafe { CloseHandle(*event) };
             }
-            assert!(names(&paths, &path), "{paths:?}");
+            let named = names(&paths, &path);
             let _ = std::fs::remove_dir_all(path.parent().unwrap());
+            assert!(named, "{paths:?}");
+        }
+
+        /// Review W1-1, finding 1, as the review wrote it: a lookup of this
+        /// process while one of its handles waits in a synchronous
+        /// `LockFileEx` returns.
+        #[test]
+        #[serial_test::serial(open_files_os_state)]
+        fn a_pending_synchronous_lock_does_not_block_the_lookup() {
+            use std::os::windows::io::AsRawHandle;
+            extern "system" {
+                fn LockFileEx(
+                    h: HANDLE,
+                    f: u32,
+                    r: u32,
+                    lo: u32,
+                    hi: u32,
+                    ov: *mut [usize; 4],
+                ) -> i32;
+            }
+            let (path, h1) = held_sentinel("pending-lock");
+            let h2 = std::fs::File::open(&path).unwrap(); // synchronous, read
+            let mut ov = [0usize; 4];
+            assert_ne!(
+                unsafe { LockFileEx(h1.as_raw_handle() as HANDLE, 2, 0, !0, !0, &mut ov) },
+                0
+            );
+            let raw = h2.as_raw_handle() as usize;
+            std::thread::spawn(move || {
+                let mut ov = [0usize; 4];
+                unsafe { LockFileEx(raw as HANDLE, 2, 0, !0, !0, &mut ov) }; // blocks
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                tx.send(super::super::get_open_file_paths_fresh(std::process::id()))
+            });
+            assert!(
+                rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+                "the lookup blocked"
+            );
+            drop((h1, h2));
+            // The given-up query returns once the lock is released: the next
+            // test starts with no query waiting.
+            let returned = (0..100).any(|_| {
+                std::thread::sleep(Duration::from_millis(50));
+                crate::open_files::name_queries_waiting() == 0
+            });
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+            assert!(returned, "the given-up query did not return");
+        }
+
+        /// Child mode of the test below: with `FLODBADD_LOCK_WAIT_CHILD` set
+        /// to a file, hold it locked through one handle, wait in a
+        /// synchronous `LockFileEx` on it through another, keep
+        /// `FLODBADD_LOCK_WAIT_OTHER` open for reading, print a ready token,
+        /// and return when stdin closes. Without the variable it does
+        /// nothing.
+        #[test]
+        #[ignore]
+        fn lock_wait_child() {
+            use std::io::{BufRead, Write};
+            use std::os::windows::io::AsRawHandle;
+            extern "system" {
+                fn LockFileEx(
+                    handle: HANDLE,
+                    flags: u32,
+                    reserved: u32,
+                    low: u32,
+                    high: u32,
+                    overlapped: *mut [usize; 4],
+                ) -> i32;
+            }
+            const LOCKFILE_EXCLUSIVE_LOCK: u32 = 2;
+            let Ok(path) = std::env::var("FLODBADD_LOCK_WAIT_CHILD") else {
+                return;
+            };
+            let other = std::env::var("FLODBADD_LOCK_WAIT_OTHER").unwrap();
+            let holder = std::fs::File::open(&path).unwrap();
+            let waiter = std::fs::File::open(&path).unwrap(); // synchronous, read
+            let other = std::fs::File::open(other).unwrap();
+            let mut overlapped = [0usize; 4];
+            let holder_handle = holder.as_raw_handle() as HANDLE;
+            assert_ne!(
+                unsafe {
+                    LockFileEx(
+                        holder_handle,
+                        LOCKFILE_EXCLUSIVE_LOCK,
+                        0,
+                        !0,
+                        !0,
+                        &mut overlapped,
+                    )
+                },
+                0
+            );
+            let raw = waiter.as_raw_handle() as usize;
+            std::thread::spawn(move || {
+                let mut overlapped = [0usize; 4];
+                unsafe {
+                    LockFileEx(
+                        raw as HANDLE,
+                        LOCKFILE_EXCLUSIVE_LOCK,
+                        0,
+                        !0,
+                        !0,
+                        &mut overlapped,
+                    )
+                };
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            // libtest prints "test <name> ... " before the test runs: the
+            // token ends that line rather than starting one.
+            println!("flodbadd-lock-wait-ready");
+            let _ = std::io::stdout().flush();
+            let mut line = String::new();
+            let _ = std::io::stdin().lock().read_line(&mut line);
+            drop((holder, waiter, other));
+        }
+
+        /// A process waiting in a synchronous `LockFileEx` on a file it holds
+        /// (the range is locked through its other handle): its lookup gives
+        /// up on the waiting handle after `NAME_QUERY_TIMEOUT`, counts it
+        /// unanswered and names the rest; the next lookup does not wait on
+        /// it again while the first query waits; once the process exits (its
+        /// I/O cancelled) the given-up query returns and its thread leaves.
+        #[test]
+        #[serial_test::serial(open_files_os_state)]
+        fn a_handle_waiting_on_a_lock_is_reported_unanswered_once_timed_out() {
+            use crate::open_files::{
+                name_queries_abandoned_total, name_queries_waiting, NAME_QUERY_TIMEOUT,
+            };
+            use std::io::BufRead;
+            let (path, held) = held_sentinel("lock-wait");
+            let (other_path, other) = held_sentinel("lock-wait-other");
+            drop((held, other));
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "open_files::win_handles::tests::lock_wait_child",
+                    "--ignored",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env("FLODBADD_LOCK_WAIT_CHILD", &path)
+                .env("FLODBADD_LOCK_WAIT_OTHER", &other_path)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .expect("child");
+            let stdout = child.stdout.take().unwrap();
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let ready = std::io::BufReader::new(stdout)
+                    .lines()
+                    .map_while(Result::ok)
+                    .any(|line| line.contains("flodbadd-lock-wait-ready"));
+                let _ = ready_tx.send(ready);
+            });
+            let ready = ready_rx
+                .recv_timeout(Duration::from_secs(30))
+                .unwrap_or(false);
+            let pid = child.id();
+            let waiting_before = name_queries_waiting();
+            let abandoned_before = name_queries_abandoned_total();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let started = Instant::now();
+                let first = super::super::read_open_files_fresh(pid);
+                let first_took = started.elapsed();
+                let waiting_between = name_queries_waiting();
+                let started = Instant::now();
+                let second = super::super::read_open_files_fresh(pid);
+                let _ = tx.send((
+                    first,
+                    first_took,
+                    waiting_between,
+                    second,
+                    started.elapsed(),
+                ));
+            });
+            let answer = rx.recv_timeout(Duration::from_secs(10));
+            let other_named = answer
+                .as_ref()
+                .is_ok_and(|(first, ..)| names(&first.paths, &other_path));
+            // The child exits when its stdin closes; its pending LockFileEx is
+            // cancelled with it, and the given-up name query returns.
+            drop(child.stdin.take());
+            let _ = child.wait();
+            let released = (0..100).any(|_| {
+                std::thread::sleep(Duration::from_millis(50));
+                name_queries_waiting() <= waiting_before
+            });
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+            let _ = std::fs::remove_dir_all(other_path.parent().unwrap());
+
+            assert!(ready, "the child did not start waiting");
+            let (first, first_took, waiting_between, second, second_took) =
+                answer.expect("the lookup blocked");
+            assert!(first.unanswered >= 1, "{first:?}");
+            assert!(first_took >= NAME_QUERY_TIMEOUT, "{first_took:?}");
+            assert!(first_took < NAME_QUERY_TIMEOUT * 3, "{first_took:?}");
+            assert!(other_named, "the rest is named: {first:?}");
+            assert_eq!(waiting_between, waiting_before + 1);
+            assert_eq!(name_queries_abandoned_total(), abandoned_before + 1);
+            assert!(second.unanswered >= 1, "{second:?}");
+            assert!(
+                second_took < NAME_QUERY_TIMEOUT / 2,
+                "the waited-on handle was asked again: {second_took:?}"
+            );
+            assert!(released, "the given-up query returned and its thread left");
         }
 
         /// A child process this one may duplicate handles from but not query
@@ -2327,9 +2811,10 @@ mod win_handles {
             let paths = super::super::get_open_file_paths_fresh(child.child.id());
             let after = snapshots_taken();
             drop(child);
-            assert!(names(&paths, &path), "{paths:?}");
-            assert!(after > before, "the snapshot route was not taken");
+            let named = names(&paths, &path);
             let _ = std::fs::remove_dir_all(path.parent().unwrap());
+            assert!(named, "{paths:?}");
+            assert!(after > before, "the snapshot route was not taken");
         }
 
         /// The same, with the child's handle to the file above 0xFFFF: the
@@ -2345,29 +2830,32 @@ mod win_handles {
             child.assert_fallback_route();
             let paths = super::super::get_open_file_paths_fresh(child.child.id());
             drop(child);
-            assert!(names(&paths, &path), "{paths:?}");
+            let named = names(&paths, &path);
             let _ = std::fs::remove_dir_all(path.parent().unwrap());
+            assert!(named, "{paths:?}");
         }
     }
 }
 
 #[cfg(target_os = "windows")]
 fn enumerate_open_file_paths(pid: u32, live_handle_count: Option<u64>) -> Vec<String> {
-    enumerate_open_file_paths_with_max_age(pid, live_handle_count, win_handles::SNAPSHOT_TTL)
+    enumerate_open_files_with_max_age(pid, live_handle_count, win_handles::SNAPSHOT_TTL).paths
 }
 
 /// `pid`'s open files, read from its own handle table now; from the shared
 /// system-wide snapshot (no older than `max_age`) only when that table
 /// cannot be read.
 #[cfg(target_os = "windows")]
-fn enumerate_open_file_paths_with_max_age(
+fn enumerate_open_files_with_max_age(
     pid: u32,
     live_handle_count: Option<u64>,
     max_age: Duration,
-) -> Vec<String> {
+) -> OpenFilesRead {
     match win_handles::read_process_table(pid, live_handle_count) {
-        win_handles::TableRead::Paths(paths) => paths,
-        win_handles::TableRead::NoAccess | win_handles::TableRead::Exited => Vec::new(),
+        win_handles::TableRead::Read(read) => read,
+        win_handles::TableRead::NoAccess | win_handles::TableRead::Exited => {
+            OpenFilesRead::default()
+        }
         win_handles::TableRead::Unavailable => {
             enumerate_from_shared_snapshot(pid, live_handle_count, max_age)
         }
@@ -2379,7 +2867,7 @@ fn enumerate_from_shared_snapshot(
     pid: u32,
     live_handle_count: Option<u64>,
     max_age: Duration,
-) -> Vec<String> {
+) -> OpenFilesRead {
     // The shared snapshot may predate a handle this process just opened.
     // The live handle count says exactly whether it does: if the pid's
     // handle count in the snapshot differs, re-snapshot. A fresh snapshot
@@ -2388,7 +2876,7 @@ fn enumerate_from_shared_snapshot(
     // not move never forces one.
     let mut snapshot = match win_handles::current_snapshot_max_age(max_age) {
         Some(s) => s,
-        None => return Vec::new(),
+        None => return OpenFilesRead::default(),
     };
     if !snapshot.handles.is_current_for(pid, live_handle_count) {
         if let Some(fresh) = win_handles::current_snapshot_max_age(Duration::ZERO) {
@@ -2397,7 +2885,7 @@ fn enumerate_from_shared_snapshot(
     }
     match snapshot.handles.by_pid.get(&pid) {
         Some(handles) => win_handles::resolve_paths(pid, handles),
-        None => Vec::new(),
+        None => OpenFilesRead::default(),
     }
 }
 
@@ -2898,6 +3386,7 @@ mod tests {
     // --- get_open_file_paths tests ---
 
     #[test]
+    #[serial_test::serial(open_files_os_state)]
     fn test_get_open_file_paths_self() {
         let pid = std::process::id();
         let paths = get_open_file_paths(pid);
@@ -2984,6 +3473,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(open_files_os_state)]
     fn test_get_open_file_paths_no_device_paths() {
         let pid = std::process::id();
         let paths = get_open_file_paths(pid);
