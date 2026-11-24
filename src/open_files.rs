@@ -11,18 +11,35 @@ use undeadlock::CustomDashMap;
 pub const MAX_OPEN_FILES: usize = 100;
 
 /// One reading of a process's open files, from the OS now
-/// ([`read_open_files_fresh`]).
+/// ([`read_open_files_fresh`]) or from the per-pid cache ([`get_open_files`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OpenFilesRead {
     /// The disk-backed paths read.
     pub paths: Vec<String>,
-    /// Handles whose name was not read: their query did not answer within
-    /// [`NAME_QUERY_TIMEOUT`], or another query still waits on them
-    /// (Windows, where naming a file object waits behind a synchronous I/O
-    /// pending on it). Their files are missing from `paths`, which is then
+    /// Handles whose name was not read (Windows, where naming a file object
+    /// waits behind a synchronous I/O pending on it): their query did not
+    /// answer within [`NAME_QUERY_TIMEOUT`], the process already had a query
+    /// waiting ([`MAX_WAITING_NAME_QUERIES_PER_PROCESS`]), its read had spent
+    /// [`NAME_QUERY_PROCESS_BUDGET`], or the host-wide ceiling was reached
+    /// (`capped`). Their files are missing from `paths`, which is then
     /// partial, not complete. Always 0 on Linux and macOS, where naming an
     /// open file does not wait on the file's I/O.
     pub unanswered: usize,
+    /// Of `unanswered`, the handles not asked because
+    /// [`MAX_NAME_QUERY_THREADS`] name queries were already in flight or
+    /// waiting on the host: no process could be named meanwhile.
+    pub capped: usize,
+}
+
+impl From<Vec<String>> for OpenFilesRead {
+    /// A complete reading of `paths`.
+    fn from(paths: Vec<String>) -> Self {
+        Self {
+            paths,
+            unanswered: 0,
+            capped: 0,
+        }
+    }
 }
 
 /// How long the name query of one open handle may take on Windows. Naming
@@ -32,12 +49,28 @@ pub struct OpenFilesRead {
 /// query is left to finish on its own thread.
 pub const NAME_QUERY_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Name queries left waiting at once, at most (Windows): one thread each.
-/// While this many wait, no handle is named and every disk handle reads as
-/// unanswered, until one of them returns.
-pub const MAX_WAITING_NAME_QUERIES: usize = 4;
+/// How long the name queries of one process's read may take in all
+/// (Windows). Past it, its remaining disk handles are reported unanswered: a
+/// process whose file answers each query just inside [`NAME_QUERY_TIMEOUT`]
+/// (it releases and takes a lock again) costs one budget per read, not one
+/// timeout per handle.
+pub const NAME_QUERY_PROCESS_BUDGET: Duration = Duration::from_millis(1500);
 
-/// Name queries this process has given up on, and those still waiting.
+/// Name queries of one process that may wait at once (Windows). While one
+/// of its queries waits, its other disk handles read as unanswered without
+/// being asked: a process whose file blocks naming hides only its own files,
+/// never another process's.
+pub const MAX_WAITING_NAME_QUERIES_PER_PROCESS: usize = 1;
+
+/// Name queries in flight or waiting at once on the host, at most (Windows):
+/// one thread each. The slot is taken before a query is sent and given back
+/// when it answers, or when its given-up thread returns. While all are taken
+/// no handle of any process is named ([`OpenFilesRead::capped`]): the last
+/// resort against many processes each blocking a query, reported in the
+/// count [`name_queries_capped_total`].
+pub const MAX_NAME_QUERY_THREADS: usize = 16;
+
+/// Name queries this process has given up on, since it started.
 pub fn name_queries_abandoned_total() -> u64 {
     #[cfg(target_os = "windows")]
     {
@@ -54,6 +87,19 @@ pub fn name_queries_waiting() -> usize {
     #[cfg(target_os = "windows")]
     {
         win_handles::naming::waiting()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        0
+    }
+}
+
+/// Handles left unnamed because the host-wide ceiling
+/// ([`MAX_NAME_QUERY_THREADS`]) was reached, since this process started.
+pub fn name_queries_capped_total() -> u64 {
+    #[cfg(target_os = "windows")]
+    {
+        win_handles::naming::capped_total()
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -887,7 +933,12 @@ pub const OPEN_FILES_CACHE_TTL: Duration = Duration::from_secs(15);
 const OPEN_FILES_CACHE_MAX_ENTRIES: usize = 4096;
 
 struct CachedOpenFiles {
-    paths: Arc<Vec<String>>,
+    /// The reading, partial ones included: their `unanswered` count stays
+    /// with them, so a cached lookup ([`get_open_files`]) still says the
+    /// list is partial, and a process whose names do not answer is not read
+    /// again (one [`NAME_QUERY_PROCESS_BUDGET`] each time) on every lookup
+    /// within the TTL.
+    read: Arc<OpenFilesRead>,
     refreshed_at: Instant,
     /// `live_fd_fingerprint(pid)` at enumeration time. A lookup re-probes it
     /// and treats a change as a miss, so a handle the process opened after
@@ -982,22 +1033,22 @@ static OPEN_FILES_CACHE: Lazy<CustomDashMap<u32, CachedOpenFiles>> =
 
 /// Cache-or-compute with an injectable clock and enumerator so the policy
 /// is unit-testable without touching the OS.
-fn cached_open_files_with(
+fn cached_open_files_read_with(
     cache: &CustomDashMap<u32, CachedOpenFiles>,
     pid: u32,
     now: Instant,
     ttl: Duration,
     fingerprint: Option<u64>,
-    enumerate: impl FnOnce(Option<u64>) -> Vec<String>,
-) -> Vec<String> {
+    enumerate: impl FnOnce(Option<u64>) -> OpenFilesRead,
+) -> OpenFilesRead {
     if let Some(hit) = cache.get(&pid) {
         let fresh_enough = now.saturating_duration_since(hit.refreshed_at) < ttl;
         if fresh_enough && hit.fingerprint == fingerprint {
-            return hit.paths.as_ref().clone();
+            return hit.read.as_ref().clone();
         }
     }
 
-    let paths = enumerate(fingerprint);
+    let read = enumerate(fingerprint);
 
     if cache.len() >= OPEN_FILES_CACHE_MAX_ENTRIES {
         cache.retain(|_, v| now.saturating_duration_since(v.refreshed_at) < ttl);
@@ -1018,12 +1069,12 @@ fn cached_open_files_with(
     cache.insert(
         pid,
         CachedOpenFiles {
-            paths: Arc::new(paths.clone()),
+            read: Arc::new(read.clone()),
             refreshed_at: now,
             fingerprint,
         },
     );
-    paths
+    read
 }
 
 /// Open disk-backed file paths of `pid`, served from a per-pid cache for
@@ -1032,16 +1083,40 @@ fn cached_open_files_with(
 /// A pid recycled within the TTL can briefly be served the previous
 /// owner's list; the L7 layer keys its own process cache by
 /// `(pid, start_time)` and the sensitive scan already tolerated 30 s of
-/// staleness, so that window is acceptable.
+/// staleness, so that window is acceptable. A partial reading is served as
+/// it was read ([`get_open_files`] says it is partial).
 pub fn get_open_file_paths(pid: u32) -> Vec<String> {
-    cached_open_files_with(
+    get_open_files(pid).paths
+}
+
+/// [`get_open_file_paths`], with the count of the handles that reading
+/// left unnamed ([`OpenFilesRead::unanswered`]): the marker of a partial
+/// reading, cached with it.
+pub fn get_open_files(pid: u32) -> OpenFilesRead {
+    cached_open_files_read_with(
         &OPEN_FILES_CACHE,
         pid,
         Instant::now(),
         OPEN_FILES_CACHE_TTL,
         live_fd_fingerprint(pid),
-        |fingerprint| enumerate_open_file_paths(pid, fingerprint),
+        |fingerprint| enumerate_open_files(pid, fingerprint),
     )
+}
+
+/// The cache policy over complete readings of paths (the cache tests).
+#[cfg(test)]
+fn cached_open_files_with(
+    cache: &CustomDashMap<u32, CachedOpenFiles>,
+    pid: u32,
+    now: Instant,
+    ttl: Duration,
+    fingerprint: Option<u64>,
+    enumerate: impl FnOnce(Option<u64>) -> Vec<String>,
+) -> Vec<String> {
+    cached_open_files_read_with(cache, pid, now, ttl, fingerprint, |fingerprint| {
+        OpenFilesRead::from(enumerate(fingerprint))
+    })
+    .paths
 }
 
 /// Drop the cached entry for `pid` (a process exit, for instance) so the
@@ -1092,8 +1167,8 @@ pub fn get_open_file_paths_fresh(pid: u32) -> Vec<String> {
 }
 
 /// [`get_open_file_paths_fresh`], and how many handles went unnamed
-/// ([`OpenFilesRead::unanswered`]). A complete reading refreshes the per-pid
-/// cache; a partial one clears it, so the next cached lookup reads again.
+/// ([`OpenFilesRead::unanswered`]). The reading refreshes the per-pid cache,
+/// a partial one with its count of unnamed handles.
 pub fn read_open_files_fresh(pid: u32) -> OpenFilesRead {
     let fingerprint = live_fd_fingerprint(pid);
     #[cfg(target_os = "windows")]
@@ -1103,23 +1178,29 @@ pub fn read_open_files_fresh(pid: u32) -> OpenFilesRead {
         win_handles::FRESH_SCAN_SNAPSHOT_MAX_AGE,
     );
     #[cfg(not(target_os = "windows"))]
-    let read = OpenFilesRead {
-        paths: enumerate_open_file_paths(pid, fingerprint),
-        unanswered: 0,
-    };
-    if read.unanswered == 0 {
-        OPEN_FILES_CACHE.insert(
-            pid,
-            CachedOpenFiles {
-                paths: Arc::new(read.paths.clone()),
-                refreshed_at: Instant::now(),
-                fingerprint,
-            },
-        );
-    } else {
-        OPEN_FILES_CACHE.remove(&pid);
-    }
+    let read = OpenFilesRead::from(enumerate_open_file_paths(pid, fingerprint));
+    OPEN_FILES_CACHE.insert(
+        pid,
+        CachedOpenFiles {
+            read: Arc::new(read.clone()),
+            refreshed_at: Instant::now(),
+            fingerprint,
+        },
+    );
     read
+}
+
+/// The open files of `pid` read from the OS, as [`get_open_files`] caches
+/// them: the reading of every platform in one shape.
+fn enumerate_open_files(pid: u32, fingerprint: Option<u64>) -> OpenFilesRead {
+    #[cfg(target_os = "windows")]
+    {
+        enumerate_open_files_with_max_age(pid, fingerprint, win_handles::SNAPSHOT_TTL)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        OpenFilesRead::from(enumerate_open_file_paths(pid, fingerprint))
+    }
 }
 
 /// Sensitive subset of [`get_open_file_paths_fresh`].
@@ -1860,6 +1941,10 @@ mod win_handles {
     ) -> OpenFilesRead {
         let current = unsafe { GetCurrentProcess() };
         let mut read = OpenFilesRead::default();
+        // One budget for the name queries of this read: a process whose file
+        // answers each query just inside the timeout costs this, not one
+        // timeout per handle.
+        let deadline = Instant::now() + crate::open_files::NAME_QUERY_PROCESS_BUDGET;
 
         for handle_value in handles {
             let mut dup: HANDLE = ptr::null_mut();
@@ -1885,10 +1970,22 @@ mod win_handles {
                 continue;
             }
 
-            match naming::name_of(owner, handle_value, dup) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining < naming::MIN_NAME_QUERY_WAIT {
+                // The read's budget is spent: counted, not asked.
+                unsafe { CloseHandle(dup) };
+                read.unanswered += 1;
+                continue;
+            }
+            let wait = remaining.min(crate::open_files::NAME_QUERY_TIMEOUT);
+            match naming::name_of(owner, dup, wait) {
                 naming::Name::Answered(Some(path)) => read.paths.push(path),
                 naming::Name::Answered(None) => {}
                 naming::Name::Unanswered => read.unanswered += 1,
+                naming::Name::Capped => {
+                    read.unanswered += 1;
+                    read.capped += 1;
+                }
             }
         }
         read
@@ -1917,38 +2014,72 @@ mod win_handles {
         //! I/O is pending on it: the owner blocked in `LockFileEx` on a
         //! range another handle holds, for one. No query names such an
         //! object without waiting, so the query runs on a naming thread and
-        //! its caller waits at most `NAME_QUERY_TIMEOUT`.
+        //! its caller waits at most the time it passes (`NAME_QUERY_TIMEOUT`,
+        //! less when the read's `NAME_QUERY_PROCESS_BUDGET` is nearly spent).
         //!
-        //! A query not answered in time is given up on: its thread is left
-        //! to finish on its own (it returns when the I/O completes, or when
-        //! the owner exits and the I/O is cancelled), the caller's next
-        //! query gets a new thread, and the handle (owner pid, handle value)
-        //! is remembered while the thread waits, so that no other query
-        //! waits on it too. At most `MAX_WAITING_NAME_QUERIES` threads wait
-        //! at once; while that many do, nothing is named. Each calling
-        //! thread keeps one naming thread, which exits with it.
+        //! - A query not answered in time is given up on: its thread is left
+        //!   to finish on its own (it returns when the I/O completes, or when
+        //!   the owner exits and the I/O is cancelled), and the caller's next
+        //!   query gets a new thread.
+        //! - While a given-up query of an owner waits, that owner's other
+        //!   disk handles are not asked (`MAX_WAITING_NAME_QUERIES_PER_PROCESS`):
+        //!   a process whose file blocks naming hides only its own files.
+        //!   Two callers reading the same owner at once can each leave one,
+        //!   so an owner holds at most as many waiting threads as there are
+        //!   callers.
+        //! - Every query takes one of `MAX_NAME_QUERY_THREADS` slots before
+        //!   it is sent, in one atomic step, and gives it back when it
+        //!   answers or, given up, when its thread returns. With no slot free
+        //!   a handle is not asked (`Name::Capped`), whatever its owner.
+        //!
+        //! Each calling thread keeps one naming thread, which exits with it.
 
         use super::{CloseHandle, HANDLE};
-        use crate::open_files::{MAX_WAITING_NAME_QUERIES, NAME_QUERY_TIMEOUT};
+        use crate::open_files::{MAX_NAME_QUERY_THREADS, MAX_WAITING_NAME_QUERIES_PER_PROCESS};
         use once_cell::sync::Lazy;
         use std::cell::RefCell;
         use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
         use std::sync::mpsc;
         use std::sync::Arc;
+        use std::time::Duration;
         use undeadlock::CustomDashMap;
+
+        /// A query is not sent with less time than this to wait for it.
+        pub(in crate::open_files) const MIN_NAME_QUERY_WAIT: Duration = Duration::from_millis(50);
 
         const IN_FLIGHT: u8 = 0;
         const ANSWERED: u8 = 1;
         const ABANDONED: u8 = 2;
 
-        /// Naming threads still waiting in a query given up on.
+        /// Slots taken: queries in flight, and given-up queries still waiting.
+        static SLOTS: AtomicUsize = AtomicUsize::new(0);
+        /// Given-up queries still waiting.
         static WAITING: AtomicUsize = AtomicUsize::new(0);
         /// Queries given up on, over the process's life.
         static ABANDONED_TOTAL: AtomicU64 = AtomicU64::new(0);
-        /// The handles (owner pid, handle value) a given-up query still
-        /// waits on.
-        static WAITED_ON: Lazy<CustomDashMap<(u32, usize), ()>> =
+        /// Handles not asked for want of a slot, over the process's life.
+        static CAPPED_TOTAL: AtomicU64 = AtomicU64::new(0);
+        static NEXT_QUERY: AtomicU64 = AtomicU64::new(0);
+        /// The given-up queries still waiting (query id, owner pid). At most
+        /// `MAX_NAME_QUERY_THREADS` entries.
+        static WAITED_ON: Lazy<CustomDashMap<u64, u32>> =
             Lazy::new(|| CustomDashMap::new("open_files_name_queries_waiting"));
+
+        /// The slot ceiling in force; tests lower it to reach it with a few
+        /// processes.
+        #[cfg(test)]
+        pub(in crate::open_files) static CEILING_FOR_TESTS: AtomicUsize = AtomicUsize::new(0);
+
+        fn ceiling() -> usize {
+            #[cfg(test)]
+            {
+                let lowered = CEILING_FOR_TESTS.load(Ordering::SeqCst);
+                if lowered > 0 {
+                    return lowered;
+                }
+            }
+            MAX_NAME_QUERY_THREADS
+        }
 
         pub(crate) fn waiting() -> usize {
             WAITING.load(Ordering::SeqCst)
@@ -1958,18 +2089,51 @@ mod win_handles {
             ABANDONED_TOTAL.load(Ordering::SeqCst)
         }
 
+        pub(crate) fn capped_total() -> u64 {
+            CAPPED_TOTAL.load(Ordering::SeqCst)
+        }
+
+        /// Take a slot if one is free: the check and the count are one step.
+        pub(super) fn take_slot() -> bool {
+            SLOTS
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |taken| {
+                    (taken < ceiling()).then_some(taken + 1)
+                })
+                .is_ok()
+        }
+
+        pub(super) fn give_slot() {
+            SLOTS.fetch_sub(1, Ordering::SeqCst);
+        }
+
+        /// Slots taken now.
+        #[cfg(test)]
+        pub(super) fn slots_taken() -> usize {
+            SLOTS.load(Ordering::SeqCst)
+        }
+
+        /// The given-up queries of `owner` still waiting.
+        fn waiting_for(owner: u32) -> usize {
+            WAITED_ON
+                .iter()
+                .filter(|entry| *entry.value() == owner)
+                .count()
+        }
+
         /// What one name query gave.
         pub(in crate::open_files) enum Name {
             /// The query answered: the path, or `None` for no drive path.
             Answered(Option<String>),
-            /// It did not answer in time, or was not asked (a query waits
-            /// on the handle already, or too many queries wait).
+            /// It did not answer in time, or was not asked because a query of
+            /// its owner waits.
             Unanswered,
+            /// Not asked: every slot was taken.
+            Capped,
         }
 
         struct Request {
             duplicate: usize,
-            key: (u32, usize),
+            id: u64,
             state: Arc<AtomicU8>,
         }
 
@@ -2003,9 +2167,11 @@ mod win_handles {
                             .is_ok();
                         if !answered {
                             // Its caller gave up on it: this thread is
-                            // replaced already.
-                            WAITED_ON.remove(&request.key);
+                            // replaced already, and gives back what the query
+                            // held.
+                            WAITED_ON.remove(&request.id);
                             WAITING.fetch_sub(1, Ordering::SeqCst);
+                            give_slot();
                             return;
                         }
                         if answer.send(name).is_err() {
@@ -2017,20 +2183,22 @@ mod win_handles {
             Some(Namer { requests, answers })
         }
 
-        /// The name of `duplicate`, a duplicate of `owner`'s handle
-        /// `handle_value`; the duplicate is closed in every case.
+        /// The name of `duplicate`, a duplicate of one of `owner`'s handles,
+        /// waited for at most `wait`; the duplicate is closed in every case.
         pub(in crate::open_files) fn name_of(
             owner: u32,
-            handle_value: usize,
             duplicate: HANDLE,
+            wait: Duration,
         ) -> Name {
-            let key = (owner, handle_value);
-            if WAITED_ON.contains_key(&key)
-                || WAITING.load(Ordering::SeqCst) >= MAX_WAITING_NAME_QUERIES
-            {
+            if waiting_for(owner) >= MAX_WAITING_NAME_QUERIES_PER_PROCESS {
                 // SAFETY: the duplicate is ours and is not used again.
                 unsafe { CloseHandle(duplicate) };
                 return Name::Unanswered;
+            }
+            if !take_slot() {
+                unsafe { CloseHandle(duplicate) };
+                CAPPED_TOTAL.fetch_add(1, Ordering::SeqCst);
+                return Name::Capped;
             }
             NAMER.with(|slot| {
                 let mut slot = slot.borrow_mut();
@@ -2038,28 +2206,34 @@ mod win_handles {
                     *slot = spawn_namer();
                 }
                 let Some(namer) = slot.as_ref() else {
+                    give_slot();
                     unsafe { CloseHandle(duplicate) };
                     return Name::Unanswered;
                 };
                 let state = Arc::new(AtomicU8::new(IN_FLIGHT));
+                let id = NEXT_QUERY.fetch_add(1, Ordering::SeqCst);
                 let request = Request {
                     duplicate: duplicate as usize,
-                    key,
+                    id,
                     state: state.clone(),
                 };
                 if let Err(mpsc::SendError(request)) = namer.requests.send(request) {
                     // The naming thread is gone: the next query starts one.
                     *slot = None;
+                    give_slot();
                     unsafe { CloseHandle(request.duplicate as HANDLE) };
                     return Name::Unanswered;
                 }
-                match namer.answers.recv_timeout(NAME_QUERY_TIMEOUT) {
-                    Ok(name) => Name::Answered(name),
+                match namer.answers.recv_timeout(wait) {
+                    Ok(name) => {
+                        give_slot();
+                        Name::Answered(name)
+                    }
                     Err(mpsc::RecvTimeoutError::Timeout) => {
-                        // Counted and remembered before the thread can see
-                        // it given up on, so that its own release follows.
+                        // Counted and recorded before the thread can see it
+                        // given up on, so that its release follows.
                         WAITING.fetch_add(1, Ordering::SeqCst);
-                        WAITED_ON.insert(key, ());
+                        WAITED_ON.insert(id, owner);
                         let given_up = state
                             .compare_exchange(
                                 IN_FLIGHT,
@@ -2069,13 +2243,15 @@ mod win_handles {
                             )
                             .is_ok();
                         if given_up {
+                            // The slot stays taken until the thread returns.
                             ABANDONED_TOTAL.fetch_add(1, Ordering::SeqCst);
                             *slot = None;
                             Name::Unanswered
                         } else {
                             // It answered in the meantime.
-                            WAITED_ON.remove(&key);
+                            WAITED_ON.remove(&id);
                             WAITING.fetch_sub(1, Ordering::SeqCst);
+                            give_slot();
                             match namer.answers.recv() {
                                 Ok(name) => Name::Answered(name),
                                 Err(_) => {
@@ -2086,7 +2262,9 @@ mod win_handles {
                         }
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        // The thread is gone without answering: its slot with it.
                         *slot = None;
+                        give_slot();
                         Name::Unanswered
                     }
                 }
@@ -2409,10 +2587,12 @@ mod win_handles {
             let Ok(path) = std::env::var("FLODBADD_LOCK_WAIT_CHILD") else {
                 return;
             };
+            // The other file first: its handle comes before the waiting one,
+            // so it is named before the read gives up on this process.
             let other = std::env::var("FLODBADD_LOCK_WAIT_OTHER").unwrap();
+            let other = std::fs::File::open(other).unwrap();
             let holder = std::fs::File::open(&path).unwrap();
             let waiter = std::fs::File::open(&path).unwrap(); // synchronous, read
-            let other = std::fs::File::open(other).unwrap();
             let mut overlapped = [0usize; 4];
             let holder_handle = holder.as_raw_handle() as HANDLE;
             assert_ne!(
@@ -2455,9 +2635,10 @@ mod win_handles {
         /// A process waiting in a synchronous `LockFileEx` on a file it holds
         /// (the range is locked through its other handle): its lookup gives
         /// up on the waiting handle after `NAME_QUERY_TIMEOUT`, counts it
-        /// unanswered and names the rest; the next lookup does not wait on
-        /// it again while the first query waits; once the process exits (its
-        /// I/O cancelled) the given-up query returns and its thread leaves.
+        /// unanswered and names what came before it; the next lookup asks
+        /// none of its handles while that query waits; once the process
+        /// exits (its I/O cancelled) the given-up query returns and its
+        /// thread leaves.
         #[test]
         #[serial_test::serial(open_files_os_state)]
         fn a_handle_waiting_on_a_lock_is_reported_unanswered_once_timed_out() {
@@ -2485,11 +2666,16 @@ mod win_handles {
             let stdout = child.stdout.take().unwrap();
             let (ready_tx, ready_rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
-                let ready = std::io::BufReader::new(stdout)
+                let mut lines = std::io::BufReader::new(stdout)
                     .lines()
-                    .map_while(Result::ok)
+                    .map_while(Result::ok);
+                let ready = lines
+                    .by_ref()
                     .any(|line| line.contains("flodbadd-lock-wait-ready"));
                 let _ = ready_tx.send(ready);
+                // Read to the end: a closed pipe would fail the child's
+                // last lines.
+                lines.for_each(drop);
             });
             let ready = ready_rx
                 .recv_timeout(Duration::from_secs(30))
@@ -2543,6 +2729,470 @@ mod win_handles {
                 "the waited-on handle was asked again: {second_took:?}"
             );
             assert!(released, "the given-up query returned and its thread left");
+        }
+
+        /// Child of the probes below. `REVIEW2_MODE`:
+        /// - `plain`: hold `REVIEW2_FILE` for reading;
+        /// - `lockdups`: hold `REVIEW2_FILE` locked through one handle, wait in a
+        ///   synchronous `LockFileEx` on it through another, and keep
+        ///   `REVIEW2_DUPS` duplicates of the waiting handle;
+        /// - `slow`: as `lockdups`, but the waiting handle's lock is granted and
+        ///   released every `REVIEW2_PERIOD_MS` (the holder releases and takes
+        ///   the range again), so a name query on it waits up to the period.
+        ///
+        /// Prints a ready token, returns when stdin closes. (Review 2's
+        /// helper, as written.)
+        #[test]
+        #[ignore]
+        fn review2_child() {
+            use std::io::{BufRead, Write};
+            use std::os::windows::io::AsRawHandle;
+            extern "system" {
+                fn LockFileEx(
+                    h: HANDLE,
+                    f: u32,
+                    r: u32,
+                    lo: u32,
+                    hi: u32,
+                    ov: *mut [usize; 4],
+                ) -> i32;
+                fn UnlockFileEx(h: HANDLE, r: u32, lo: u32, hi: u32, ov: *mut [usize; 4]) -> i32;
+            }
+            let Ok(mode) = std::env::var("REVIEW2_MODE") else {
+                return;
+            };
+            let path = std::env::var("REVIEW2_FILE").unwrap();
+            let dups: usize = std::env::var("REVIEW2_DUPS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let period: u64 = std::env::var("REVIEW2_PERIOD_MS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(900);
+            let mut keep: Vec<std::fs::File> = Vec::new();
+            let mut copies: Vec<HANDLE> = Vec::new();
+            let holder = std::fs::File::open(&path).unwrap();
+            let waiter = std::fs::File::open(&path).unwrap();
+            if mode == "plain" {
+                keep.push(holder);
+            } else {
+                let h = holder.as_raw_handle() as usize;
+                let w = waiter.as_raw_handle() as usize;
+                let current = unsafe { GetCurrentProcess() };
+                for _ in 0..dups {
+                    let mut copy: HANDLE = ptr::null_mut();
+                    unsafe {
+                        DuplicateHandle(
+                            current,
+                            w as HANDLE,
+                            current,
+                            &mut copy,
+                            0,
+                            0,
+                            DUPLICATE_SAME_ACCESS,
+                        )
+                    };
+                    copies.push(copy);
+                }
+                if mode == "lockdups" {
+                    let mut ov = [0usize; 4];
+                    assert_ne!(unsafe { LockFileEx(h as HANDLE, 2, 0, !0, !0, &mut ov) }, 0);
+                    std::thread::spawn(move || {
+                        let mut ov = [0usize; 4];
+                        unsafe { LockFileEx(w as HANDLE, 2, 0, !0, !0, &mut ov) };
+                    });
+                } else {
+                    std::thread::spawn(move || loop {
+                        let mut ov = [0usize; 4];
+                        unsafe { LockFileEx(h as HANDLE, 2, 0, !0, !0, &mut ov) };
+                        std::thread::sleep(Duration::from_millis(period));
+                        let mut ov = [0usize; 4];
+                        unsafe { UnlockFileEx(h as HANDLE, 0, !0, !0, &mut ov) };
+                    });
+                    std::thread::sleep(Duration::from_millis(50));
+                    std::thread::spawn(move || loop {
+                        let mut ov = [0usize; 4];
+                        unsafe { LockFileEx(w as HANDLE, 2, 0, !0, !0, &mut ov) };
+                        let mut ov = [0usize; 4];
+                        unsafe { UnlockFileEx(w as HANDLE, 0, !0, !0, &mut ov) };
+                    });
+                }
+                keep.push(holder);
+                keep.push(waiter);
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            println!("review2-child-ready");
+            let _ = std::io::stdout().flush();
+            let mut line = String::new();
+            let _ = std::io::stdin().lock().read_line(&mut line);
+            for c in copies {
+                unsafe { CloseHandle(c) };
+            }
+            drop(keep);
+            std::process::exit(0);
+        }
+
+        fn review2_spawn(
+            mode: &str,
+            path: &std::path::Path,
+            dups: usize,
+        ) -> Option<std::process::Child> {
+            review2_spawn_with_period(mode, path, dups, 900)
+        }
+
+        fn review2_spawn_with_period(
+            mode: &str,
+            path: &std::path::Path,
+            dups: usize,
+            period_ms: u64,
+        ) -> Option<std::process::Child> {
+            use std::io::BufRead;
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "open_files::win_handles::tests::review2_child",
+                    "--ignored",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env("REVIEW2_MODE", mode)
+                .env("REVIEW2_FILE", path)
+                .env("REVIEW2_DUPS", dups.to_string())
+                .env("REVIEW2_PERIOD_MS", period_ms.to_string())
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .ok()?;
+            let stdout = child.stdout.take().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut lines = std::io::BufReader::new(stdout)
+                    .lines()
+                    .map_while(Result::ok);
+                let ready = lines
+                    .by_ref()
+                    .any(|line| line.contains("review2-child-ready"));
+                let _ = tx.send(ready);
+                // Read to the end: a closed pipe would fail the child's
+                // last lines.
+                lines.for_each(drop);
+            });
+            if rx.recv_timeout(Duration::from_secs(30)).unwrap_or(false) {
+                Some(child)
+            } else {
+                let _ = child.kill();
+                None
+            }
+        }
+
+        fn review2_stop(mut child: std::process::Child) {
+            drop(child.stdin.take());
+            let _ = child.wait();
+        }
+
+        fn review2_read_bounded(pid: u32) -> Option<(crate::open_files::OpenFilesRead, Duration)> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let started = Instant::now();
+                let read = super::super::read_open_files_fresh(pid);
+                let _ = tx.send((read, started.elapsed()));
+            });
+            rx.recv_timeout(Duration::from_secs(60)).ok()
+        }
+
+        fn review2_wait_released(waiting_before: usize) -> bool {
+            (0..200).any(|_| {
+                std::thread::sleep(Duration::from_millis(50));
+                crate::open_files::name_queries_waiting() <= waiting_before
+            })
+        }
+
+        /// One process whose waiting file object is reachable through six
+        /// handles: one query waits (`MAX_WAITING_NAME_QUERIES_PER_PROCESS`),
+        /// the process's other handles are not asked, and the read takes one
+        /// timeout. Review 2's test, adapted from the round-3 host-wide cap
+        /// of 4 to the per-process limit.
+        #[test]
+        #[serial_test::serial(open_files_os_state)]
+        fn review2_the_cap_bounds_the_waiting_queries() {
+            use crate::open_files::{
+                name_queries_waiting, MAX_WAITING_NAME_QUERIES_PER_PROCESS, NAME_QUERY_TIMEOUT,
+            };
+            let (path, held) = held_sentinel("review2-cap");
+            drop(held);
+            let before = name_queries_waiting();
+            let child = review2_spawn("lockdups", &path, 5).expect("child");
+            let read = review2_read_bounded(child.id());
+            let waiting = name_queries_waiting();
+            review2_stop(child);
+            let released = review2_wait_released(before);
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+            let (read, took) = read.expect("the lookup blocked");
+            assert!(read.unanswered >= 6, "{read:?}");
+            assert_eq!(
+                waiting,
+                before + MAX_WAITING_NAME_QUERIES_PER_PROCESS,
+                "waiting"
+            );
+            assert!(
+                took < NAME_QUERY_TIMEOUT * (MAX_WAITING_NAME_QUERIES_PER_PROCESS as u32 + 1),
+                "{took:?}"
+            );
+            assert!(released, "the given-up queries returned");
+        }
+
+        /// While one process's query waits, another process's file is still
+        /// named. (Review 2's test, as written.)
+        #[test]
+        #[serial_test::serial(open_files_os_state)]
+        fn review2_a_waiting_process_does_not_blind_another() {
+            use crate::open_files::name_queries_waiting;
+            let (locked, held) = held_sentinel("review2-blind-locked");
+            drop(held);
+            let (plain, held) = held_sentinel("review2-blind-plain");
+            drop(held);
+            let before = name_queries_waiting();
+            let attacker = review2_spawn("lockdups", &locked, 5).expect("attacker");
+            let bystander = review2_spawn("plain", &plain, 0).expect("bystander");
+            let _ = review2_read_bounded(attacker.id());
+            let read = review2_read_bounded(bystander.id());
+            let named = read
+                .as_ref()
+                .is_some_and(|(read, _)| names(&read.paths, &plain));
+            review2_stop(attacker);
+            review2_stop(bystander);
+            let released = review2_wait_released(before);
+            let _ = std::fs::remove_dir_all(locked.parent().unwrap());
+            let _ = std::fs::remove_dir_all(plain.parent().unwrap());
+            let (read, _) = read.expect("the lookup blocked");
+            assert!(released, "the given-up queries returned");
+            assert!(named, "the bystander's file went unnamed: {read:?}");
+        }
+
+        /// A file object whose pending lock is granted every 0.9 s, through
+        /// nine handles: every query answers just inside its timeout, and the
+        /// read of that one process stays within its budget. (Review 2's
+        /// test, as written.)
+        #[test]
+        #[serial_test::serial(open_files_os_state)]
+        fn review2_a_slow_answering_process_is_read_within_a_bound() {
+            use crate::open_files::{name_queries_waiting, NAME_QUERY_TIMEOUT};
+            let (path, held) = held_sentinel("review2-slow");
+            drop(held);
+            let before = name_queries_waiting();
+            let child = review2_spawn("slow", &path, 8).expect("child");
+            let read = review2_read_bounded(child.id());
+            review2_stop(child);
+            let released = review2_wait_released(before);
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+            let (read, took) = read.expect("the lookup blocked");
+            assert!(released);
+            assert!(
+                took < NAME_QUERY_TIMEOUT * 3,
+                "one process took {took:?}: {read:?}"
+            );
+        }
+
+        /// Lowers the slot ceiling for a test, and restores it when dropped
+        /// (a failing assertion included).
+        struct LoweredCeiling;
+
+        impl LoweredCeiling {
+            fn to(slots: usize) -> Self {
+                naming::CEILING_FOR_TESTS.store(slots, std::sync::atomic::Ordering::SeqCst);
+                LoweredCeiling
+            }
+        }
+
+        impl Drop for LoweredCeiling {
+            fn drop(&mut self) {
+                naming::CEILING_FOR_TESTS.store(0, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        /// With every slot taken by a waiting query, another process's handles
+        /// are not asked: its read says so (`capped`) and the count moves;
+        /// once the query returns, that process is named again.
+        #[test]
+        #[serial_test::serial(open_files_os_state)]
+        fn the_host_ceiling_stops_naming_and_is_counted() {
+            use crate::open_files::{name_queries_capped_total, name_queries_waiting};
+            let (locked, held) = held_sentinel("ceiling-locked");
+            drop(held);
+            let (plain, held) = held_sentinel("ceiling-plain");
+            drop(held);
+            let before = name_queries_waiting();
+            let attacker = review2_spawn("lockdups", &locked, 0).expect("attacker");
+            let bystander = review2_spawn("plain", &plain, 0).expect("bystander");
+            let (blocked, capped_before, capped_after) = {
+                let _ceiling = LoweredCeiling::to(before + 1);
+                let _ = review2_read_bounded(attacker.id());
+                let capped_before = name_queries_capped_total();
+                let blocked = review2_read_bounded(bystander.id());
+                (blocked, capped_before, name_queries_capped_total())
+            };
+            review2_stop(attacker);
+            let released = review2_wait_released(before);
+            let named_after = review2_read_bounded(bystander.id())
+                .is_some_and(|(read, _)| names(&read.paths, &plain));
+            review2_stop(bystander);
+            let _ = std::fs::remove_dir_all(locked.parent().unwrap());
+            let _ = std::fs::remove_dir_all(plain.parent().unwrap());
+            let (blocked, _) = blocked.expect("the lookup blocked");
+            assert!(blocked.paths.is_empty(), "{blocked:?}");
+            assert!(
+                blocked.capped >= 1 && blocked.unanswered >= blocked.capped,
+                "{blocked:?}"
+            );
+            assert!(
+                capped_after > capped_before,
+                "{capped_before} {capped_after}"
+            );
+            assert!(released, "the given-up query returned");
+            assert!(named_after, "named again once a slot is free");
+        }
+
+        /// Callers that read at once never hold more slots than the ceiling:
+        /// the check and the count are one step. Four waiting processes read
+        /// together under a ceiling of two leave two queries waiting.
+        #[test]
+        #[serial_test::serial(open_files_os_state)]
+        fn concurrent_callers_never_exceed_the_ceiling() {
+            use crate::open_files::name_queries_waiting;
+            let before = name_queries_waiting();
+            let mut dirs = Vec::new();
+            let mut children = Vec::new();
+            for i in 0..4 {
+                let (path, held) = held_sentinel(&format!("ceiling-race-{i}"));
+                drop(held);
+                children.push(review2_spawn("lockdups", &path, 0).expect("child"));
+                dirs.push(path);
+            }
+            let reads: Vec<Option<(crate::open_files::OpenFilesRead, Duration)>> = {
+                let _ceiling = LoweredCeiling::to(before + 2);
+                let start = Arc::new(std::sync::Barrier::new(children.len()));
+                let readers: Vec<_> = children
+                    .iter()
+                    .map(|child| {
+                        let (pid, start) = (child.id(), start.clone());
+                        std::thread::spawn(move || {
+                            start.wait();
+                            let started = Instant::now();
+                            let read = super::super::read_open_files_fresh(pid);
+                            (read, started.elapsed())
+                        })
+                    })
+                    .collect();
+                readers.into_iter().map(|r| r.join().ok()).collect()
+            };
+            let waiting = name_queries_waiting();
+            for child in children {
+                review2_stop(child);
+            }
+            let released = review2_wait_released(before);
+            for path in &dirs {
+                let _ = std::fs::remove_dir_all(path.parent().unwrap());
+            }
+            assert!(reads.iter().all(Option::is_some), "{reads:?}");
+            assert!(
+                waiting <= before + 2,
+                "waiting {waiting}, before {before}: {reads:?}"
+            );
+            assert!(released, "the given-up queries returned");
+        }
+
+        /// Taking a slot checks the ceiling and counts the slot in one step:
+        /// eight callers released together under a ceiling two above what is
+        /// taken get exactly two slots.
+        #[test]
+        #[serial_test::serial(open_files_os_state)]
+        fn the_slot_check_and_count_are_one_step() {
+            let before = naming::slots_taken();
+            let granted = {
+                let _ceiling = LoweredCeiling::to(before + 2);
+                let start = Arc::new(std::sync::Barrier::new(8));
+                let callers: Vec<_> = (0..8)
+                    .map(|_| {
+                        let start = start.clone();
+                        std::thread::spawn(move || {
+                            start.wait();
+                            naming::take_slot()
+                        })
+                    })
+                    .collect();
+                let granted: Vec<bool> = callers
+                    .into_iter()
+                    .map(|caller| caller.join().unwrap_or(false))
+                    .collect();
+                granted
+            };
+            let peak = naming::slots_taken();
+            let taken = granted.iter().filter(|granted| **granted).count();
+            for _ in 0..taken {
+                naming::give_slot();
+            }
+            assert_eq!(taken, 2, "{granted:?}");
+            assert_eq!(peak, before + 2);
+            assert_eq!(naming::slots_taken(), before);
+        }
+
+        /// A file object whose pending lock is granted every 0.4 s: every
+        /// query answers inside its timeout, none is given up on, and the read
+        /// still stops at the process's budget, the handles left counted
+        /// unanswered.
+        #[test]
+        #[serial_test::serial(open_files_os_state)]
+        fn a_process_answering_inside_the_timeout_stops_at_its_budget() {
+            use crate::open_files::{name_queries_waiting, NAME_QUERY_PROCESS_BUDGET};
+            let (path, held) = held_sentinel("budget-cut");
+            drop(held);
+            let before = name_queries_waiting();
+            let child = review2_spawn_with_period("slow", &path, 8, 400).expect("child");
+            let read = review2_read_bounded(child.id());
+            review2_stop(child);
+            let released = review2_wait_released(before);
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+            let (read, took) = read.expect("the lookup blocked");
+            assert!(released);
+            assert!(read.unanswered >= 1, "{read:?}");
+            assert!(
+                took < NAME_QUERY_PROCESS_BUDGET + Duration::from_millis(300),
+                "one process took {took:?}: {read:?}"
+            );
+        }
+
+        /// A partial reading is cached with its count of unnamed handles: a
+        /// cached lookup within the TTL says the list is partial, without
+        /// reading the process again, whether the reading was fresh or the
+        /// cached lookup's own.
+        #[test]
+        #[serial_test::serial(open_files_os_state)]
+        fn a_partial_read_is_cached_with_its_marker() {
+            use crate::open_files::name_queries_waiting;
+            let (path, held) = held_sentinel("cached-partial");
+            drop(held);
+            let before = name_queries_waiting();
+            let child = review2_spawn("lockdups", &path, 0).expect("child");
+            let pid = child.id();
+            let fresh = review2_read_bounded(pid);
+            let started = Instant::now();
+            let cached = super::super::get_open_files(pid);
+            let cached_took = started.elapsed();
+            super::super::invalidate_open_files_cache(pid);
+            let enumerated = super::super::get_open_files(pid);
+            let again = super::super::get_open_files(pid);
+            review2_stop(child);
+            super::super::invalidate_open_files_cache(pid);
+            let released = review2_wait_released(before);
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+            let (fresh, _) = fresh.expect("the lookup blocked");
+            assert!(fresh.unanswered >= 1, "{fresh:?}");
+            assert_eq!(cached.unanswered, fresh.unanswered, "{cached:?}");
+            assert!(cached_took < Duration::from_millis(200), "{cached_took:?}");
+            assert!(enumerated.unanswered >= 1, "{enumerated:?}");
+            assert_eq!(again, enumerated);
+            assert!(released);
         }
 
         /// A child process this one may duplicate handles from but not query
@@ -2837,11 +3487,6 @@ mod win_handles {
     }
 }
 
-#[cfg(target_os = "windows")]
-fn enumerate_open_file_paths(pid: u32, live_handle_count: Option<u64>) -> Vec<String> {
-    enumerate_open_files_with_max_age(pid, live_handle_count, win_handles::SNAPSHOT_TTL).paths
-}
-
 /// `pid`'s open files, read from its own handle table now; from the shared
 /// system-wide snapshot (no older than `max_age`) only when that table
 /// cannot be read.
@@ -3016,6 +3661,37 @@ mod tests {
             1,
             "second lookup inside the TTL must hit the cache"
         );
+    }
+
+    /// A partial reading is cached as it was read: a hit within the TTL
+    /// returns its count of unnamed handles with its paths, without reading
+    /// again, and is never served as complete.
+    #[test]
+    fn a_partial_reading_is_cached_with_its_unnamed_count() {
+        let cache = fresh_cache();
+        let calls = Cell::new(0);
+        let t0 = Instant::now();
+        let ttl = Duration::from_secs(15);
+        let enumerate = |_: Option<u64>| {
+            calls.set(calls.get() + 1);
+            OpenFilesRead {
+                paths: vec!["C:\\Users\\u\\a.txt".to_string()],
+                unanswered: 2,
+                capped: 1,
+            }
+        };
+        let first = cached_open_files_read_with(&cache, 3, t0, ttl, Some(8), enumerate);
+        let hit = cached_open_files_read_with(
+            &cache,
+            3,
+            t0 + Duration::from_secs(5),
+            ttl,
+            Some(8),
+            enumerate,
+        );
+        assert_eq!(calls.get(), 1, "the hit did not read again");
+        assert_eq!(hit, first);
+        assert_eq!((hit.unanswered, hit.capped), (2, 1));
     }
 
     #[test]

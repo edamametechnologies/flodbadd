@@ -16,11 +16,11 @@ databases, sensitive paths) are refreshed in most releases.
 
 ### Added
 
-- `open_files::read_open_files_fresh` returns an `OpenFilesRead`: the paths read and how many handles went unnamed (`unanswered`). On Windows a handle's name query is waited for at most `NAME_QUERY_TIMEOUT`; at most `MAX_WAITING_NAME_QUERIES` queries wait at once (`name_queries_waiting`, `name_queries_abandoned_total`). `get_open_file_paths_fresh` is unchanged.
+- `open_files::read_open_files_fresh` returns an `OpenFilesRead`: the paths read, how many handles went unnamed (`unanswered`) and, of those, how many were not asked because the host-wide limit on name queries was reached (`capped`). `open_files::get_open_files` is the cached lookup in the same shape: a partial reading is cached with its count, so it is never served as complete. On Windows a handle's name query is waited for at most `NAME_QUERY_TIMEOUT`, one process's read at most `NAME_QUERY_PROCESS_BUDGET`, a process has at most `MAX_WAITING_NAME_QUERIES_PER_PROCESS` query waiting, and at most `MAX_NAME_QUERY_THREADS` queries are in flight or waiting on the host (`name_queries_waiting`, `name_queries_abandoned_total`, `name_queries_capped_total`). `get_open_file_paths_fresh` and `get_open_file_paths` are unchanged.
 
 ### Fixed
 
-- Windows: reading the open files of a process that waits on a lock of a file it holds no longer waits until the lock is released: that handle is reported unanswered after a second and the rest is read.
+- Windows: reading the open files of a process that waits on a lock of a file it holds no longer waits until the lock is released: that handle is reported unanswered after a second, the handles read before it are named and the rest is reported unanswered. Such a process no longer stops the naming of other processes' files, and a process whose file answers each query just inside the timeout is read in a bounded time.
 - Windows: open files are read from each process's own handle table instead of a system-wide snapshot of every process's handles, so a lookup costs what its process holds. On a host where another process held over a million handles, reading the open files of 25 processes took several seconds and now takes a fraction of one. A process that has exited is read as holding nothing without reading the system-wide table. The system-wide table, still read for a process whose own table cannot be, is the extended one, so on both routes handle values and process IDs above 65,535 are read in full and a process with a large handle table is no longer reported with repeated or wrong paths.
 
 ## 2.3 (2.3.0 to 2.3.3, 2026-11-01 to 2026-11-22)
