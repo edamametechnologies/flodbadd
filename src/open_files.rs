@@ -2513,9 +2513,8 @@ mod win_handles {
             assert!(named, "{paths:?}");
         }
 
-        /// Review W1-1, finding 1, as the review wrote it: a lookup of this
-        /// process while one of its handles waits in a synchronous
-        /// `LockFileEx` returns.
+        /// A lookup of this process while one of its handles waits in a
+        /// synchronous `LockFileEx` returns.
         #[test]
         #[serial_test::serial(open_files_os_state)]
         fn a_pending_synchronous_lock_does_not_block_the_lookup() {
@@ -2740,8 +2739,7 @@ mod win_handles {
         ///   released every `REVIEW2_PERIOD_MS` (the holder releases and takes
         ///   the range again), so a name query on it waits up to the period.
         ///
-        /// Prints a ready token, returns when stdin closes. (Review 2's
-        /// helper, as written.)
+        /// Prints a ready token, returns when stdin closes.
         #[test]
         #[ignore]
         fn review2_child() {
@@ -2911,8 +2909,7 @@ mod win_handles {
         /// One process whose waiting file object is reachable through six
         /// handles: one query waits (`MAX_WAITING_NAME_QUERIES_PER_PROCESS`),
         /// the process's other handles are not asked, and the read takes one
-        /// timeout. Review 2's test, adapted from the round-3 host-wide cap
-        /// of 4 to the per-process limit.
+        /// timeout.
         #[test]
         #[serial_test::serial(open_files_os_state)]
         fn review2_the_cap_bounds_the_waiting_queries() {
@@ -2943,7 +2940,7 @@ mod win_handles {
         }
 
         /// While one process's query waits, another process's file is still
-        /// named. (Review 2's test, as written.)
+        /// named.
         #[test]
         #[serial_test::serial(open_files_os_state)]
         fn review2_a_waiting_process_does_not_blind_another() {
@@ -2972,8 +2969,7 @@ mod win_handles {
 
         /// A file object whose pending lock is granted every 0.9 s, through
         /// nine handles: every query answers just inside its timeout, and the
-        /// read of that one process stays within its budget. (Review 2's
-        /// test, as written.)
+        /// read of that one process stays within its budget.
         #[test]
         #[serial_test::serial(open_files_os_state)]
         fn review2_a_slow_answering_process_is_read_within_a_bound() {
