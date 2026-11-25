@@ -2742,7 +2742,7 @@ mod win_handles {
         /// Prints a ready token, returns when stdin closes.
         #[test]
         #[ignore]
-        fn review2_child() {
+        fn naming_child() {
             use std::io::{BufRead, Write};
             use std::os::windows::io::AsRawHandle;
             extern "system" {
@@ -2820,7 +2820,7 @@ mod win_handles {
                 keep.push(waiter);
             }
             std::thread::sleep(Duration::from_millis(300));
-            println!("review2-child-ready");
+            println!("naming-child-ready");
             let _ = std::io::stdout().flush();
             let mut line = String::new();
             let _ = std::io::stdin().lock().read_line(&mut line);
@@ -2831,15 +2831,15 @@ mod win_handles {
             std::process::exit(0);
         }
 
-        fn review2_spawn(
+        fn naming_spawn(
             mode: &str,
             path: &std::path::Path,
             dups: usize,
         ) -> Option<std::process::Child> {
-            review2_spawn_with_period(mode, path, dups, 900)
+            naming_spawn_with_period(mode, path, dups, 900)
         }
 
-        fn review2_spawn_with_period(
+        fn naming_spawn_with_period(
             mode: &str,
             path: &std::path::Path,
             dups: usize,
@@ -2849,7 +2849,7 @@ mod win_handles {
             let mut child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "open_files::win_handles::tests::review2_child",
+                    "open_files::win_handles::tests::naming_child",
                     "--ignored",
                     "--nocapture",
                     "--test-threads=1",
@@ -2870,7 +2870,7 @@ mod win_handles {
                     .map_while(Result::ok);
                 let ready = lines
                     .by_ref()
-                    .any(|line| line.contains("review2-child-ready"));
+                    .any(|line| line.contains("naming-child-ready"));
                 let _ = tx.send(ready);
                 // Read to the end: a closed pipe would fail the child's
                 // last lines.
@@ -2884,12 +2884,12 @@ mod win_handles {
             }
         }
 
-        fn review2_stop(mut child: std::process::Child) {
+        fn naming_stop(mut child: std::process::Child) {
             drop(child.stdin.take());
             let _ = child.wait();
         }
 
-        fn review2_read_bounded(pid: u32) -> Option<(crate::open_files::OpenFilesRead, Duration)> {
+        fn naming_read_bounded(pid: u32) -> Option<(crate::open_files::OpenFilesRead, Duration)> {
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
                 let started = Instant::now();
@@ -2899,7 +2899,7 @@ mod win_handles {
             rx.recv_timeout(Duration::from_secs(60)).ok()
         }
 
-        fn review2_wait_released(waiting_before: usize) -> bool {
+        fn naming_wait_released(waiting_before: usize) -> bool {
             (0..200).any(|_| {
                 std::thread::sleep(Duration::from_millis(50));
                 crate::open_files::name_queries_waiting() <= waiting_before
@@ -2912,18 +2912,18 @@ mod win_handles {
         /// timeout.
         #[test]
         #[serial_test::serial(open_files_os_state)]
-        fn review2_the_cap_bounds_the_waiting_queries() {
+        fn naming_the_cap_bounds_the_waiting_queries() {
             use crate::open_files::{
                 name_queries_waiting, MAX_WAITING_NAME_QUERIES_PER_PROCESS, NAME_QUERY_TIMEOUT,
             };
-            let (path, held) = held_sentinel("review2-cap");
+            let (path, held) = held_sentinel("naming-cap");
             drop(held);
             let before = name_queries_waiting();
-            let child = review2_spawn("lockdups", &path, 5).expect("child");
-            let read = review2_read_bounded(child.id());
+            let child = naming_spawn("lockdups", &path, 5).expect("child");
+            let read = naming_read_bounded(child.id());
             let waiting = name_queries_waiting();
-            review2_stop(child);
-            let released = review2_wait_released(before);
+            naming_stop(child);
+            let released = naming_wait_released(before);
             let _ = std::fs::remove_dir_all(path.parent().unwrap());
             let (read, took) = read.expect("the lookup blocked");
             assert!(read.unanswered >= 6, "{read:?}");
@@ -2943,23 +2943,23 @@ mod win_handles {
         /// named.
         #[test]
         #[serial_test::serial(open_files_os_state)]
-        fn review2_a_waiting_process_does_not_blind_another() {
+        fn naming_a_waiting_process_does_not_blind_another() {
             use crate::open_files::name_queries_waiting;
-            let (locked, held) = held_sentinel("review2-blind-locked");
+            let (locked, held) = held_sentinel("naming-blind-locked");
             drop(held);
-            let (plain, held) = held_sentinel("review2-blind-plain");
+            let (plain, held) = held_sentinel("naming-blind-plain");
             drop(held);
             let before = name_queries_waiting();
-            let attacker = review2_spawn("lockdups", &locked, 5).expect("attacker");
-            let bystander = review2_spawn("plain", &plain, 0).expect("bystander");
-            let _ = review2_read_bounded(attacker.id());
-            let read = review2_read_bounded(bystander.id());
+            let attacker = naming_spawn("lockdups", &locked, 5).expect("attacker");
+            let bystander = naming_spawn("plain", &plain, 0).expect("bystander");
+            let _ = naming_read_bounded(attacker.id());
+            let read = naming_read_bounded(bystander.id());
             let named = read
                 .as_ref()
                 .is_some_and(|(read, _)| names(&read.paths, &plain));
-            review2_stop(attacker);
-            review2_stop(bystander);
-            let released = review2_wait_released(before);
+            naming_stop(attacker);
+            naming_stop(bystander);
+            let released = naming_wait_released(before);
             let _ = std::fs::remove_dir_all(locked.parent().unwrap());
             let _ = std::fs::remove_dir_all(plain.parent().unwrap());
             let (read, _) = read.expect("the lookup blocked");
@@ -2972,15 +2972,15 @@ mod win_handles {
         /// read of that one process stays within its budget.
         #[test]
         #[serial_test::serial(open_files_os_state)]
-        fn review2_a_slow_answering_process_is_read_within_a_bound() {
+        fn naming_a_slow_answering_process_is_read_within_a_bound() {
             use crate::open_files::{name_queries_waiting, NAME_QUERY_TIMEOUT};
-            let (path, held) = held_sentinel("review2-slow");
+            let (path, held) = held_sentinel("naming-slow");
             drop(held);
             let before = name_queries_waiting();
-            let child = review2_spawn("slow", &path, 8).expect("child");
-            let read = review2_read_bounded(child.id());
-            review2_stop(child);
-            let released = review2_wait_released(before);
+            let child = naming_spawn("slow", &path, 8).expect("child");
+            let read = naming_read_bounded(child.id());
+            naming_stop(child);
+            let released = naming_wait_released(before);
             let _ = std::fs::remove_dir_all(path.parent().unwrap());
             let (read, took) = read.expect("the lookup blocked");
             assert!(released);
@@ -3019,20 +3019,20 @@ mod win_handles {
             let (plain, held) = held_sentinel("ceiling-plain");
             drop(held);
             let before = name_queries_waiting();
-            let attacker = review2_spawn("lockdups", &locked, 0).expect("attacker");
-            let bystander = review2_spawn("plain", &plain, 0).expect("bystander");
+            let attacker = naming_spawn("lockdups", &locked, 0).expect("attacker");
+            let bystander = naming_spawn("plain", &plain, 0).expect("bystander");
             let (blocked, capped_before, capped_after) = {
                 let _ceiling = LoweredCeiling::to(before + 1);
-                let _ = review2_read_bounded(attacker.id());
+                let _ = naming_read_bounded(attacker.id());
                 let capped_before = name_queries_capped_total();
-                let blocked = review2_read_bounded(bystander.id());
+                let blocked = naming_read_bounded(bystander.id());
                 (blocked, capped_before, name_queries_capped_total())
             };
-            review2_stop(attacker);
-            let released = review2_wait_released(before);
-            let named_after = review2_read_bounded(bystander.id())
+            naming_stop(attacker);
+            let released = naming_wait_released(before);
+            let named_after = naming_read_bounded(bystander.id())
                 .is_some_and(|(read, _)| names(&read.paths, &plain));
-            review2_stop(bystander);
+            naming_stop(bystander);
             let _ = std::fs::remove_dir_all(locked.parent().unwrap());
             let _ = std::fs::remove_dir_all(plain.parent().unwrap());
             let (blocked, _) = blocked.expect("the lookup blocked");
@@ -3062,7 +3062,7 @@ mod win_handles {
             for i in 0..4 {
                 let (path, held) = held_sentinel(&format!("ceiling-race-{i}"));
                 drop(held);
-                children.push(review2_spawn("lockdups", &path, 0).expect("child"));
+                children.push(naming_spawn("lockdups", &path, 0).expect("child"));
                 dirs.push(path);
             }
             let reads: Vec<Option<(crate::open_files::OpenFilesRead, Duration)>> = {
@@ -3084,9 +3084,9 @@ mod win_handles {
             };
             let waiting = name_queries_waiting();
             for child in children {
-                review2_stop(child);
+                naming_stop(child);
             }
-            let released = review2_wait_released(before);
+            let released = naming_wait_released(before);
             for path in &dirs {
                 let _ = std::fs::remove_dir_all(path.parent().unwrap());
             }
@@ -3144,10 +3144,10 @@ mod win_handles {
             let (path, held) = held_sentinel("budget-cut");
             drop(held);
             let before = name_queries_waiting();
-            let child = review2_spawn_with_period("slow", &path, 8, 400).expect("child");
-            let read = review2_read_bounded(child.id());
-            review2_stop(child);
-            let released = review2_wait_released(before);
+            let child = naming_spawn_with_period("slow", &path, 8, 400).expect("child");
+            let read = naming_read_bounded(child.id());
+            naming_stop(child);
+            let released = naming_wait_released(before);
             let _ = std::fs::remove_dir_all(path.parent().unwrap());
             let (read, took) = read.expect("the lookup blocked");
             assert!(released);
@@ -3169,18 +3169,18 @@ mod win_handles {
             let (path, held) = held_sentinel("cached-partial");
             drop(held);
             let before = name_queries_waiting();
-            let child = review2_spawn("lockdups", &path, 0).expect("child");
+            let child = naming_spawn("lockdups", &path, 0).expect("child");
             let pid = child.id();
-            let fresh = review2_read_bounded(pid);
+            let fresh = naming_read_bounded(pid);
             let started = Instant::now();
             let cached = super::super::get_open_files(pid);
             let cached_took = started.elapsed();
             super::super::invalidate_open_files_cache(pid);
             let enumerated = super::super::get_open_files(pid);
             let again = super::super::get_open_files(pid);
-            review2_stop(child);
+            naming_stop(child);
             super::super::invalidate_open_files_cache(pid);
-            let released = review2_wait_released(before);
+            let released = naming_wait_released(before);
             let _ = std::fs::remove_dir_all(path.parent().unwrap());
             let (fresh, _) = fresh.expect("the lookup blocked");
             assert!(fresh.unanswered >= 1, "{fresh:?}");
