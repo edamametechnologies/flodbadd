@@ -2160,9 +2160,18 @@ pub const DELIVERY_STEP_BACK_MS: u64 = 5_000;
 /// `delivered` moved to `at_ms`: forward, or back past
 /// [`DELIVERY_STEP_BACK_MS`].
 pub fn advance_delivery(delivered: &AtomicU64, at_ms: u64) {
-    let _ = delivered.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-        (at_ms > current || current.saturating_sub(at_ms) > DELIVERY_STEP_BACK_MS).then_some(at_ms)
-    });
+    // An explicit compare-and-swap loop: `fetch_update` is deprecated in
+    // newer toolchains, and this form builds the same on every one.
+    let mut current = delivered.load(Ordering::Acquire);
+    loop {
+        if !(at_ms > current || current.saturating_sub(at_ms) > DELIVERY_STEP_BACK_MS) {
+            return;
+        }
+        match delivered.compare_exchange_weak(current, at_ms, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return,
+            Err(actual) => current = actual,
+        }
+    }
 }
 
 /// Up to when the sensor has delivered every event ([`note_delivered_through`]).

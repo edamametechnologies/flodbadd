@@ -2123,11 +2123,23 @@ mod win_handles {
 
         /// Take a slot if one is free: the check and the count are one step.
         pub(super) fn take_slot() -> bool {
-            SLOTS
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |taken| {
-                    (taken < ceiling()).then_some(taken + 1)
-                })
-                .is_ok()
+            // An explicit compare-and-swap loop: `fetch_update` is deprecated
+            // in newer toolchains, and this form builds the same on every one.
+            let mut taken = SLOTS.load(Ordering::SeqCst);
+            loop {
+                if taken >= ceiling() {
+                    return false;
+                }
+                match SLOTS.compare_exchange_weak(
+                    taken,
+                    taken + 1,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(_) => return true,
+                    Err(actual) => taken = actual,
+                }
+            }
         }
 
         pub(super) fn give_slot() {
