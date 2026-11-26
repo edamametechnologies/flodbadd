@@ -192,6 +192,34 @@ fn build_fallback_patterns() -> Vec<String> {
 lazy_static::lazy_static! {
     static ref PATTERNS_SNAPSHOT: ArcSwap<Vec<String>> =
         ArcSwap::from_pointee(build_fallback_patterns());
+    /// The same patterns, lowercased ([`is_sensitive_path_any_case`]).
+    static ref PATTERNS_LOWER_SNAPSHOT: ArcSwap<Vec<String>> =
+        ArcSwap::from_pointee(lowercased(&build_fallback_patterns()));
+}
+
+fn lowercased(patterns: &[String]) -> Vec<String> {
+    patterns.iter().map(|p| p.to_ascii_lowercase()).collect()
+}
+
+fn store_patterns(patterns: Vec<String>) {
+    PATTERNS_LOWER_SNAPSHOT.store(Arc::new(lowercased(&patterns)));
+    PATTERNS_SNAPSHOT.store(Arc::new(patterns));
+}
+
+/// [`is_sensitive_path`] whatever the path's case: for a path a caller has
+/// lowercased (the Windows ETW tables key files by canonical, lowercased
+/// paths). It can only match more than the cased predicate, never less.
+pub fn is_sensitive_path_any_case(path: &str) -> bool {
+    is_sensitive_normalized(&path.replace('\\', "/").to_ascii_lowercase())
+}
+
+/// [`is_sensitive_path_any_case`] for a path the caller has normalized
+/// already (forward slashes, lowercased): no allocation.
+pub fn is_sensitive_normalized(normalized: &str) -> bool {
+    PATTERNS_LOWER_SNAPSHOT
+        .load()
+        .iter()
+        .any(|pat| crate::sensitive_paths::catalog_pattern_matches(normalized, pat))
 }
 
 /// Refresh the sync-accessible pattern snapshot from the cloud model.
@@ -206,14 +234,14 @@ pub async fn refresh_patterns_snapshot() {
         .into_iter()
         .map(str::to_string)
         .collect();
-    PATTERNS_SNAPSHOT.store(Arc::new(patterns));
+    store_patterns(patterns);
 }
 
 /// Install `patterns` as the snapshot (tests: the compile-time fallback a
 /// process starts with, [`compile_time_fallback_patterns`]).
 #[cfg(test)]
 pub(crate) fn set_patterns_snapshot_for_tests(patterns: Vec<String>) {
-    PATTERNS_SNAPSHOT.store(Arc::new(patterns));
+    store_patterns(patterns);
 }
 
 /// The patterns the snapshot holds before any refresh (tests).

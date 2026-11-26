@@ -150,14 +150,21 @@ ETW process table.
 ### 2. FIM writer attribution
 
 `FileIo` events run in the calling process's context, so the event header pid is
-the actor. `record_file_attribution` writes `(pid, process_name, process_path,
-recorded_at)` into the file attribution table keyed by the canonical path.
-Deletes and renames go to a second table of the same shape, the namespace
-table (`get_file_namespace_attribution`), so a delete never takes the file's
-writer and a write looked up after its file is gone never takes the remover
-(see "2026-10-06 -- deletes and renames carry their actor" below). The payloads
-are decoded by `src/etw_fileio_payload.rs`, which is pure and unit-tested on
-every host.
+the actor. `record_file_attribution` adds `(pid, process_name, process_path,
+recorded_at)`, with the operation's kernel time, to the records the file
+attribution table keeps for the canonical path (`PathActorRecords`, the
+newest `ACTOR_RECORDS_PER_PATH` operations, sorted by kernel time). Deletes and
+renames go to a second table of the same shape, the namespace table, so a
+delete never takes the file's writer and a write looked up after its file is
+gone never takes the remover (see "2026-10-06 -- deletes and renames carry
+their actor" below). The payloads are decoded by `src/etw_fileio_payload.rs`,
+which is pure and unit-tested on every host.
+
+A lookup for a file event (`file_writer_at`, `file_namespace_actor_at`) takes
+the operation nearest before the time the event was handled, never one the
+kernel saw after it (`record_explains_event`, with `EVENT_TIME_SLACK_MS` for the
+two clocks). `get_file_attribution` and `get_file_namespace_attribution` still
+answer with the latest operation.
 
 The image recorded with a pid comes from the process table, unless the process
 holding the pid there started after the FileIo event (`started_at`, the
@@ -166,8 +173,8 @@ predecessor's, and only `pid-N` is recorded.
 
 | Property | Value |
 |---|---|
-| Max entries | 50,000 |
-| TTL | 30 s (enforced on prune and again on read) |
+| Max entries | 50,000 paths, `ACTOR_RECORDS_PER_PATH` (8) operations each |
+| TTL | `ETW_FILE_TABLE_TTL_SECS` (30 s; enforced on prune and again on read) |
 | Prune cadence | every 1,000 inserts |
 | Reader | `fim::kernel_table_attribution_for`, Tier 1 of the Windows attribution ladder (writes: file attribution table; deletes and renames: namespace table) |
 
@@ -185,7 +192,200 @@ table or by nobody, and a temp (non-sensitive) write gets no probe at all:
 ETW records the writer at write time, the kernel event is usually delivered
 after the directory notification, and the watcher queues a deferred lookup of
 the same table at 2 s and 8 s (`FIM_ATTRIBUTION_RETRY_DELAYS_MS`) that never
-touches the file.
+touches the file. The deferred lookup (`fim::deferred_lookup_kind`) also runs:
+
+- for a sensitive write whose writer is missing or only a guess: the record
+  replaces a guess (`FimEventStore::attribute_measured_actor`), never a
+  measured writer;
+- for every event answered from a record when it was handled, whatever the
+  record's age: the event's own operation may not have been delivered yet,
+  and the record read then was the previous operation of the path (a write to
+  a store 0.3 s after its owner saved it read as the owner's). A nearer
+  record replaces the answer (`FimEventStore::supersede_actor`); an answer
+  older than `RECORD_DELIVERY_WINDOW_MS` (`answer_is_provisional`) is looked
+  for a second time at 8 s. For a sensitive write the answer is final only
+  once the session has delivered past the event (below): on an idle runner a
+  write's record was read 2.07 s after it, just after the first lookup, and
+  a write 0.3 s after another process's kept that process's name;
+- for an event answered from the path cache (Tier 2): the cache holds the
+  name an earlier probe gave the path, and a record of the event's own write
+  replaces it. The cached name stays only when no record explains the event
+  and no closer is measured.
+
+The lookups wait in the attribution worker in two heaps ordered by when each
+is due (`fim::DeferredQueue`), one for sensitive events and one for the rest,
+fed by two channels of 2,048 from the notify thread. A due sensitive lookup is
+taken before any other, a burst of temp lookups never fills the queue a
+sensitive one needs, and what does not fit is dropped and counted
+(`fim::deferred_attribution_drops`). Until 2.3.4 the worker scanned its whole
+pending list for each lookup it took, which cost about a quarter of a core on
+a build's temp churn, and a full channel dropped a sensitive lookup as readily
+as a temp one, logged at debug only.
+
+A sensitive write still gets the Tier 3 probe when the notification is handled.
+Without a session, the first holder is the writer, as before. While the
+session runs, the writer among the holders is chosen once the session has
+delivered what happened around the event (`fim::choose_holder`, in the
+deferred lookup); until then the first holder stands as a guess
+(`writer_inferred`) and is not cached.
+
+"Delivered" is measured, not assumed. The session handler stamps a
+high-water mark with the kernel time of every event it reads, whatever the
+provider, less `SESSION_DELIVERY_SLACK_MS` (2 s, two of the one-second buffer
+flushes: each processor has its own buffer, so an event is read after every
+event more than a flush period older than it;
+`etw_fileio_payload::DeliveryMark`, `l7_etw::delivered_through_ms`). A
+sensitive write is settled at the first deferred lookup at which the mark is
+past the event and its clock slack (`etw_fileio_payload::delivered_past`),
+looked at again every second until then (`FIM_SETTLE_RECHECK_MS`), and at the
+last attempt (8 s) with whatever the session has delivered. On an idle runner
+an operation was read 1.4 s after it happened at the median and up to 2.6 s,
+so a decision taken at a fixed 2 s missed the engine's operations through the
+writer's object in 3 of 20 runs and named the engine as a measured writer. A
+holder named the measured writer before the last attempt is read again then:
+one the session now shows holding the file only through another process's
+object is replaced (`fim::revise_settled_holder`,
+`FimEventStore::revise_holder`) and dropped from the path cache. A user-mode
+writer operates through a handle of its own and never reads that way later,
+so this direction hides none.
+
+- a holder is a guess only when every operation the session saw it make on
+  the file went through a file object another process used first, after
+  that object's last handle was closed
+  (`etw_fileio_payload::HolderStanding::AnothersObject`,
+  `l7_etw::holder_through_anothers_object`);
+- a holder that opened the file, was the first seen using one of its
+  objects, or used one while a handle to it was open (a handle duplicated or
+  inherited from another process) is named as a measured writer, and so is
+  one the session never saw operate on the file (a handle older than the
+  session, unused since), as before;
+- the first holder that is not a guess is named, so the order in which the
+  file system lists the holders does not decide. A holder named as a
+  measured writer is kept in the path cache (Tier 2);
+- when no holder is named that way and no record within the delivery window
+  explains the write, the process whose close raised the notification is
+  named (`l7_etw::file_closer_before`, `fim::name_closer`). Failing a
+  closer, the first holder, as a guess.
+
+The closer arbitrates. An in-place write is notified when the handle that
+made it is closed (`FileIo/Cleanup`), and a close of a handle that only read
+raises no modify notification. The process whose close came nearest before
+the notification, within `RECORD_DELIVERY_WINDOW_MS`, is named as a measured
+writer when all of these hold (`etw_fileio_payload::PathAccesses::closer`):
+
+- its close came after the record that answered the event, if one did (a
+  record older than the delivery window is often the previous write of the
+  path: the event's own write, through a handle older than the session or a
+  mapped view, left none);
+- no other process closed the file since that record, within the window:
+  with two closes, the session cannot tell which one raised it;
+- nobody else operated on the file through a handle between its close and
+  the notification: its close is the last operation the session saw on the
+  file. Operations through an object after that object's last handle closed
+  come from a kernel reference (the antivirus filter, the cache) and do not
+  count; neither do the closer's own.
+
+A measured closer replaces what the event had: a guess, a cached name, or
+such an older record. Otherwise the closer is named as a guess: it replaces a
+guess, and an older record of another process (that record no longer stands
+for the event), but never a cached name. A closer that is the record's own
+process leaves the record as it is. The rule was chosen over the three
+alternatives on what the detector raises: naming the older record (released
+code) credited a thief's close to the store's owner, which the detector
+suppresses as self-access, and an owner's close to whichever process wrote
+before; naming nobody turned every close by an owner whose handle predates the
+session into an unknown writer of a credential store; naming the closer only
+as a guess left `Local State` and `Preferences` silent where released code
+alerted.
+
+Why the object and not the operation: an antivirus engine scanning a file just
+written takes the writer's own file object from its file system filter and
+issues its controls and queries through it, with no open of its own, after
+the writer's last handle closed (FileIo/Cleanup) and before the object is
+released (FileIo/Close): 61 engine operations out of 61 in three traces on
+Windows Server 2025. No handle reaches an object after its last one closed, so
+such an operation comes from a kernel reference. A process that works through
+a handle, whatever it does with it (a mapped view written and flushed, a
+timestamp set, nothing the session reads as a write), operates while a handle
+exists and stays measured. An earlier rule, "saw the holder touch the file and
+never write it", failed both ways: a process writing through a mapped view
+read as a reader, and the engine read as never seen whenever nothing had
+named the file.
+
+The record (`etw_fileio_payload::FileAccesses`, `PathAccesses`) keeps, per
+file, the file objects the session saw used: who opened each, the first and
+last operation of each process through it (`ObjectUser`), the close of its
+last handle and its release, with kernel times in microseconds
+(`ObjectRecord`). An object is
+kept until its FileIo/Close, and at most 40 s after its last operation
+(`FILE_ACCESS_TTL_SECS`: every reader asks about an event at most 30 s old,
+the drain-time backfill's bound, and an event's operations are read a few
+seconds after it); only objects that existed when the holders were listed
+are read. The record keeps at most `FILE_ACCESS_MAX_PATHS` (4,096) files.
+Past it, down to seven eighths of the bound, the files used least recently
+go, every file that is not sensitive before any sensitive one: the readers
+only ever ask about sensitive files, and `%TEMP%`, a default watch root,
+can see thousands of new files a second. A sensitive file the bound reaches
+is not removed: its objects are dropped and the file reads as forgotten for
+the moments they covered (`HolderStanding::Forgotten`), so a holder of it is
+named as a guess, never as a measured writer on what the record no longer
+holds, and no closer is named. A sensitive file is never dropped within
+`SENSITIVE_FILE_PIN` (10 s) of the session reading its last operation: its
+writer is settled up to 8 s after the notification, and its operations are
+read up to the 2 s delivery slack after they happen (asserted against the
+file monitor's retry schedule). Under a flood of sensitive files the record
+holds, past its bound, what the flood touched in the last 10 s. Paths the
+file monitor excludes (a browser's caches inside its profile, build output:
+`sensitive_paths::is_fim_excluded_path`) are not recorded at all
+(`etw_fileio_payload::access_class`, `AccessClass`): no reader asks about
+them, and a burst of files in a browser's disk cache, which raises no file
+monitor event but sits inside the browser's sensitive profile, pushed a
+store out during its settle until the pin and the exclusion. Their keys stay
+named, so their operations are dropped instead of waiting in the unresolved
+queue. When the record forgot a file around an event, an older record that
+answered the event is kept as a guess (`fim::name_closer`,
+`FimEventStore::doubt_actor`): the record that would have shown a later
+close is gone. The named keys are bounded the same way (8,192; excluded
+files' keys first), and the bound's drops are counted
+(`l7_etw::file_access_evictions`, carried with the monitor's status as
+`fim::FimAttributionCounters`). Before the bound, 150 s of a build-like
+churn in a watched temp directory (about 2,700 file operations a second)
+grew the record to about 180 MB, with a TTL of 120 s and no limit: some
+500,000 file objects in 23,000 files. A churn reuses the kernel's file
+control block addresses, which are the files' keys, and a new file at a
+reused key took every object of the deleted file it replaced, up to 32. A
+key that names another file now carries the old file's objects only while
+one of them is still open (a rename); once every one was closed, the file is
+gone and nothing of it is the new one's. Which operations write and which use an object is
+`etw_fileio_payload::read_operation`: FileIo/Read, QueryInfo and FSControl
+are decoded for it (`FileIoAction::Access`), and a paging write is read like
+any other write (it names no path in the measured sequences, and in the
+record it is an operation of its issuer through the object).
+
+An open names its file by path. Every other event carries the file's key
+(`FileKey`), which every object of the file shares and a rename keeps: a key
+is named by any event on an object whose path is known, by a rename, and by
+the monitor's own opens of the files it watches (the holder probe, the
+content hash). The session reads the monitor's own events for that only, so
+the file behind a handle older than the session is named when the monitor
+probes it, before its holders are settled. Operations on a key not named yet
+wait in a bounded queue (`UNRESOLVED_ACCESSES_MAX`).
+
+A rename carries the old name's latest write to the new name
+(`etw_fileio_payload::carry_write_record`), at the write's own kernel time: a
+file saved by writing a temp file and renaming it over the original
+(`ReplaceFileW`, or a move that replaces it) is written under the temp name
+only, and the modify reported on its own name right after the rename names
+the process that wrote it. A later write to that name is nearer to its own
+event than the carried write, so it answers for that event once delivered.
+
+The drain-time backfill (`fim::backfill_missing_process_attribution`, run when
+a consumer reads the events) looks each event's operation up at the event's
+own time and, while the session runs, attributes only events younger than
+`FIM_BACKFILL_MAX_EVENT_AGE_SECS` (the tables' TTL). Without the bound, events
+hours old took the process holding the file at the time of the pass, and their
+`last_modified` moved, so an incremental reader graded them again. Without a
+session the backfill keeps its released, unbounded selection.
 
 Tier 3 used the Restart Manager until 86b46e0 (2026-09-27). `RmGetList` first
 tests whether a file is free by opening it for read/write with no sharing;
@@ -199,10 +399,10 @@ does not involve ETW.
 Tier 1 carries the pid of the process the kernel saw, which is what
 `FimEvent.process_pid` exposes so a consumer can join a FIM event to the
 writer's exec event by pid rather than by image path (7d4ada3). Tier 3 carries
-the pid of the holder it found; when the path is a directory the holder is
-only a guess at the writer, and the event says so (`FimEvent.writer_inferred`,
-ef2f754, 2026-10-10). Tier 2 and Tier 3b carry no pid, and a Tier 3b result is
-always marked inferred.
+the pid of the holder it names; when the path is a directory, or the holder is
+a reader the session saw, it is only a guess at the writer, and the event says
+so (`FimEvent.writer_inferred`, ef2f754, 2026-10-10). Tier 2 and Tier 3b carry
+no pid, and a Tier 3b result is always marked inferred.
 
 Recording is confined to the paths a reader can ask about.
 `fim_attribution::is_attributable` is consulted before anything is allocated:
@@ -331,7 +531,7 @@ Beside the operations, the session tells the record what it can vouch for:
 
 | Fact | How the session reports it |
 |---|---|
-| Delivery | Every event of Session A, while stores are published, moves `note_delivered_through` to the event's time less 2 s (`ETW_DELIVERY_SLACK_MS`, two of the session's one-second buffer flushes) |
+| Delivery | Every event of Session A, while stores are published, moves `note_delivered_through` to the event's time less 2 s (`SESSION_DELIVERY_SLACK_MS`, two of the session's one-second buffer flushes); the same mark, kept whether or not stores are published, tells the file monitor when to settle a file's holders (`DeliveryMark`) |
 | Lost events | An `RT_LostEvent` from the session calls `note_lost`: every record is complete from then only |
 | Session end | When `ProcessTrace` returns (a `shutdown`, or another controller stopped the session) `note_lost` is called as well: this process records nothing from then on, since nothing restarts its session |
 | A directory removed or renamed away | Every delete and rename also calls `note_tree_changed`: when the path is a store directory, or holds a store root, the records below it are complete from then only |
@@ -870,6 +1070,106 @@ every host:
 | `FileIo/Cleanup`, `FileIo/Close` | Removes it |
 | Table full (65,536) | Entries older than 120 s go; if it is still full, the oldest tenth |
 
+### 2026-11-23 and 2026-11-24 -- a file's holder is not its writer; operations keep their kernel time
+
+An antivirus engine was named as the writer of a browser's profile file, a
+fraction of a second after the browser had saved it by replacing it, with the
+same content the browser wrote. Measured with the kernel logger on Windows
+Server 2025, for a writer saving as the browser does (temp file written through
+the cache, flushed, closed, `ReplaceFileW` over the original):
+
+- The engine never writes the file. It opens, queries and reads it, and issues
+  file-system controls through the closed writer's object.
+- The flush and the lazy writer's later write are paging writes (`IoFlags`
+  `0x43` in the flusher's context, `0x3` in the system process) through a
+  file object that no FileIo/Create names, so the session's table has no path
+  for them and records nothing. A replay of the whole trace through the
+  table's rules records no write by the engine or the system process.
+- The file's own name had no write record at all: the content was written
+  under the temp name, and the rename recorded only who renamed it.
+
+The engine came from the file monitor's Tier 3 probe, which named the process
+holding the file open when the event was handled; the 10 s cache spread it to
+the next events of the path without a pid; and the drain-time backfill applied
+the answer to every older event of the path still missing a writer, some three
+hours old. Three changes:
+
+| Change | Where |
+|---|---|
+| Each table operation keeps its kernel time; a lookup takes the operation nearest before the event, never a later one | `PathActorRecords`, `l7_etw::file_writer_at`, `l7_etw::file_namespace_actor_at` |
+| Every answer read from a record, and every answer from the path cache, is read again at 2 s; a nearer record replaces it | `fim::deferred_lookup_kind`, `fim::deferred_outcome`, `FimEventStore::supersede_actor` |
+| A sensitive write with no writer or a guessed one reads the write table again at 2 s and 8 s; the record replaces the guess | `FimEventStore::attribute_measured_actor` |
+| While the session runs, a holder is a guess only when it operated on the file through another process's file object after that object's last handle closed; any other holder stays measured; the order of the holders does not decide | `fim::choose_holder`, `etw_fileio_payload::HolderStanding`, `l7_etw::holder_through_anothers_object` |
+| The session reads the monitor's own opens to name the files it probes | `etw_fileio_payload::FileAccesses::observe` |
+| With no holder of its own and no record, the process that closed the file last is named as a guess | `l7_etw::file_closer_before`, `FimEventStore::infer_writer` |
+| A rename carries the old name's write to the new name at its kernel time | `etw_fileio_payload::carry_write_record` |
+| While the session runs, the Windows backfill attributes only events younger than the tables' TTL | `FIM_BACKFILL_MAX_EVENT_AGE_SECS` |
+
+The first version of the change (2026-11-23) made every holder a guess while
+the session ran: a writer whose handle predates the session, still holding the
+file it appended to, lost its measured attribution. It also left the tables
+without operation times, so the deferred lookup could take a write made after
+the event, and a rename carry was withdrawn because a later writer's event,
+handled before that writer's record arrived, took the saver. The kernel time
+closes those. The second version chose the holder by whether the session had
+seen it touch the file without writing it: a process that wrote a store
+through a mapped view and set its timestamp read as a reader, and the engine
+read as never seen for every write through a handle older than the session
+(nothing had named the file by the time the holders were settled). The
+holder is now chosen by whose file object it operated through, and the
+monitor's own probe names the file.
+
+A real write by another process is unchanged: its FileIo/Create or
+FileIo/Write is recorded under the file's name and read by Tier 1 or by the
+deferred lookup. Paging writes do not reach the write table in the measured
+sequences (they go through an object no open names); they are read like any
+other write.
+
+### 2026-11-25 -- settled on delivered data; the closer arbitrates
+
+Three changes after the third review of the holder rule:
+
+| Change | Where |
+|---|---|
+| A sensitive write's holders and closer are settled once the session's high-water mark is past the event (looked at again every second), or at 8 s with what is there; a holder named measured earlier is read again at 8 s and becomes a guess if it now shows only another's object | `etw_fileio_payload::DeliveryMark`, `delivered_past`, `l7_etw::delivered_through_ms`, `fim::process_work_item_with`, `fim::revise_settled_holder`, `FimEventStore::revise_holder` |
+| The process whose close raised the notification is named, measured when its close is the last operation through a handle on the file, the only close since the record that answered the event, and after it; otherwise a guess, which replaces another process's older record | `etw_fileio_payload::PathAccesses::closer`, `closer_at`, `l7_etw::file_closer_before`, `fim::name_closer`, `FimEventStore::name_closer` |
+| The deferred lookups wait in two heaps by due time, sensitive first; two channels; drops counted | `fim::DeferredQueue`, `fim::deferred_attribution_drops` |
+| A sensitive write answered from a record within the delivery window is final only once the session has delivered past the event | `fim::process_work_item_with` |
+| The access record is pruned every `FILE_ACCESS_PRUNE_PERIOD` (5 s) instead of every thousand operations, and a path the file-object table vetted is not checked again per operation | `etw_fileio_payload::FileAccesses`, `l7_etw::note_access` |
+| The access record is bounded (4,096 files, sensitive ones last and kept as a mark that reads as forgotten; 8,192 named keys; a 40 s TTL), its drops counted and carried to the core; a reused key address carries nothing of the gone file; the attribution tables and the record allocate for what they hold | `etw_fileio_payload::FILE_ACCESS_MAX_PATHS`, `FileAccessTable`, `HolderStanding::Forgotten`, `fim::FimAttributionCounters`, `PathActorRecords::push` |
+| A sensitive file is never dropped within 10 s of its last operation; paths the file monitor excludes are not recorded; a file forgotten around an event leaves an older record that answered it a guess | `etw_fileio_payload::SENSITIVE_FILE_PIN`, `access_class`, `AccessClass`, `forgot_at`, `l7_etw::file_access_forgot`, `fim::name_closer`, `FimEventStore::doubt_actor` |
+
+Measured on Windows Server 2025 for the last row, with a burst of about
+2,500 files a second written into a browser's disk cache (excluded by the
+file monitor, inside the browser's sensitive profile) while a process wrote
+a store through a mapped view and set its time. Before: the record dropped
+the store within its settle (about 120,000 sensitive files forgotten in
+25 s), and the write read as a guess on `Local State`, as the antivirus
+engine's guess on `Preferences` and for a writer whose handle predated the
+session, and as the previous saver's, measured, when another process had
+saved the store 6 s earlier. After: the writer, measured, in every case, on
+both stores; the record held one to seven files through the burst and dropped
+none. A temp churn under a watch root costs what it cost before the change
+(150 s: 87 to 89 s of CPU and 70 to 73 MB, against 88 to 92 s and 70 to
+76 MB). A flood of sensitive files the monitor does not exclude keeps what
+10 s of it touched: about 55,000 files after 30 s at 2,700 files a second,
+20 to 30 MB more than without the pin.
+
+Measured on Windows Server 2025 before the change: the pre-session writer
+scenario (a handle opened before the session, written in place and closed)
+named the engine as a measured writer in 3 of 20 idle runs, because the
+decision was taken at a fixed 2 s; a process appending through a handle older
+than the session, 5.6 s after another process's write, was credited to that
+process, measured, as on released code; and a temp churn of about 3,000
+operations a second under a watch root cost the monitoring process about
+0.28 of a core more than released code. Per-thread CPU put that cost in the
+session's thread, not in the deferred queue (the file monitor's threads cost
+the same on both builds): about 2.5 s of every 30 s went to the access
+record's prune, which walked every file it held every thousand operations,
+and the rest to recording each operation (decoding reads, queries and
+controls, normalizing the path, the record's map). The prune now runs every
+five seconds.
+
 ## Privilege, deployment and failure modes
 
 Both sessions need Administrator or LocalSystem. `edamame_helper` runs as a
@@ -974,6 +1274,71 @@ has to re-derive that from `EnableFlags`, not as a roadmap.
   full table evicted. Its writes, deletes and renames by object are dropped;
   a `FileIo/DeletePath` and the new name of a `FileIo/RenamePath` name their
   file and do not depend on the table.
+- **A write through a mapped view is often not attributed.** Its pages reach
+  the file as paging writes through the object the file's section was created
+  with, which is the first opener's (or one the file system made without an
+  open) and is no longer in the table once that opener closed it. Measured on
+  Windows Server 2025: a process that mapped an existing store, wrote its view
+  and flushed it (or left the flush to the system) produced no write record,
+  and no file monitor event either.
+- **An answer read when the notification is handled can be the previous
+  operation, for up to 2 s.** The event's own record is usually delivered
+  after the notification; until the deferred lookup reads the tables again
+  (`answer_is_provisional`), an event can carry the previous actor of the
+  path. An operation whose record is lost (`RT_LostEvent`) or older than the
+  TTL leaves the older answer in place.
+- **A holder is settled on what the session has delivered, or at 8 s.** A
+  sensitive write waits until the session's high-water mark is past it; a
+  session that delivers nothing for eight seconds (no event at all, an idle
+  host) gets its holders decided with what is there. A holder named as a
+  measured writer is read again at 8 s, in the one direction (measured to
+  guess). The mark assumes every processor's buffer is flushed within two
+  seconds; a buffer held longer can leave an operation unread at the
+  decision. The tables keep the newest `ACTOR_RECORDS_PER_PATH` operations of
+  a path, so more operations than that on one path between an event and its
+  lookup leave the event's own out.
+- **A holder that opens the file itself stays measured.** An on-demand or
+  scheduled antivirus scan, a backup or indexing agent, opens the files it
+  reads: when one holds a store at the moment of its event and no record
+  explains the write, it is named as its writer, as before. Only the
+  scan-on-close through the writer's object is told apart.
+- **An object with no close of its last handle seen proves nothing.** A
+  process seen using another's object before any FileIo/Cleanup of it stays
+  measured: it may hold a handle to it. The cache's stream objects, which
+  never have a handle, are in that case, so the system process seen through
+  one stays measured when it is listed as a holder.
+- **The closer is measured by elimination.** The process named when nobody
+  holds the file through an object of its own is the one whose close came
+  nearest before the notification, within `RECORD_DELIVERY_WINDOW_MS`; it is
+  measured only when it is the only process that closed the file since the
+  record and nobody operated on the file through a handle after its close.
+  The session does not see which handle modified the file, but a reader
+  whose close is the last is named measured only when the writer's own
+  close is not in the record within that second: the notification handled
+  more than a second after the writer's close, or the writer's
+  `FileIo/Cleanup` lost. With both closes in the record, the reader is a
+  guess. Each process's first
+  and last operation through an object are kept, not every operation, so a
+  process whose operations span the writer's close counts as operating
+  after it (a guess, the safe side for the owner). A cache flush through a
+  stream object, which never has a handle, counts as another process's
+  operation: if one falls between the close and the notification, the
+  closer is a guess.
+- **The access record is bounded.** A file that is not sensitive can be
+  dropped seconds after its last operation during a temp churn; only a
+  rename onto a sensitive name within that time would have carried its
+  objects to a file a reader asks about. A sensitive file is dropped only
+  when the record holds nothing else and 10 s after its last operation was
+  read, and then reads as forgotten: its holders are guesses, never
+  measured writers, for the moments its objects covered, and an older record
+  that answered an event is kept as a guess. The pin covers the deferred
+  lookups (8 s after the notification) with 2 s for the session to deliver;
+  a notification handled more than about 2 s after the session read the
+  file's last operation, or the drain-time backfill (events up to 30 s old),
+  can find a file a flood of other sensitive files pushed out, and its
+  writer is then a guess. A file renamed from a path the monitor excludes
+  carries no record of what was done to it under that name; the rename
+  itself is recorded under the new name.
 - **An open's outcome is not observed.** The session receives the initiation of
   an open, not its completion. The attribution tables record a creating or
   truncating disposition as a write whether or not the open succeeded, and the

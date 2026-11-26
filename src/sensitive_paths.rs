@@ -493,9 +493,16 @@ fn home_relative_entries(roots: &WatchRootsJSON) -> impl Iterator<Item = &String
 /// store as FIM events because they generate enormous CPU load on dev
 /// machines without producing security-relevant signal.
 pub fn is_fim_excluded_path(path: &str) -> bool {
-    let normalized = path.replace('\\', "/").to_lowercase();
-    let patterns = FIM_EXCLUDED_PATTERNS_SNAPSHOT.load();
-    patterns.iter().any(|pat| normalized.contains(pat.as_str()))
+    is_fim_excluded_normalized(&path.replace('\\', "/").to_lowercase())
+}
+
+/// [`is_fim_excluded_path`] for a path the caller has normalized already
+/// (forward slashes, lowercased): no allocation.
+pub fn is_fim_excluded_normalized(normalized: &str) -> bool {
+    FIM_EXCLUDED_PATTERNS_SNAPSHOT
+        .load()
+        .iter()
+        .any(|pat| normalized.contains(pat.as_str()))
 }
 
 /// Returns a copy of the current FIM exclusion pattern list (already

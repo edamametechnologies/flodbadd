@@ -130,9 +130,16 @@ pub fn file_event_predates_process(event_at: Option<i64>, process_started_at: Op
 /// A FILETIME (100 ns intervals since 1601-01-01, the clock of the event
 /// header timestamps) as epoch milliseconds. `None` before the Unix epoch.
 pub fn filetime_to_unix_ms(filetime: i64) -> Option<u64> {
+    filetime_to_unix_us(filetime).map(|us| us / 1_000)
+}
+
+/// The same in epoch microseconds: the order of two operations a
+/// millisecond apart or less (a handle's close and the first operation
+/// after it) is read from it.
+pub fn filetime_to_unix_us(filetime: i64) -> Option<u64> {
     const FILETIME_UNIX_EPOCH: i64 = 116_444_736_000_000_000;
     let since_epoch = filetime.checked_sub(FILETIME_UNIX_EPOCH)?;
-    u64::try_from(since_epoch / 10_000).ok()
+    u64::try_from(since_epoch / 10).ok()
 }
 
 #[cfg(all(target_os = "windows", feature = "etw"))]
@@ -160,6 +167,7 @@ mod win {
     };
     use windows::Win32::System::Threading::GetCurrentProcessId;
 
+    use crate::etw_fileio_payload::{ActorRecord, FileAccessTable, FileAccesses, PathActorRecords};
     use crate::process_events as proc_events;
 
     const KERNEL_LOGGER_NAME: &str = "NT Kernel Logger";
@@ -253,7 +261,7 @@ mod win {
 
     // File attribution table limits -- same as ES on macOS (l7_es.rs)
     const FILE_ATTR_MAX_ENTRIES: usize = 50_000;
-    const FILE_ATTR_TTL_SECS: u64 = 30;
+    const FILE_ATTR_TTL_SECS: u64 = super::ETW_FILE_TABLE_TTL_SECS;
     const FILE_ATTR_PRUNE_INTERVAL: u64 = 1_000;
 
     /// FILETIME of the UNIX epoch (100 ns intervals since 1601-01-01).
@@ -265,6 +273,53 @@ mod win {
         pub process_name: String,
         pub process_path: String,
         pub recorded_at: Instant,
+    }
+
+    /// An attribution table: per canonical path, the operations the session
+    /// saw, each with its kernel time (`PathActorRecords`).
+    type ActorTable = DashMap<String, PathActorRecords<FimEtwAttribution>>;
+
+    fn record_is_fresh(attr: &FimEtwAttribution) -> bool {
+        attr.recorded_at.elapsed().as_secs() <= FILE_ATTR_TTL_SECS
+    }
+
+    /// The access record's TTL: how long a file object last used counts.
+    fn access_is_fresh(recorded_at: Instant) -> bool {
+        recorded_at.elapsed().as_secs() <= FILE_ACCESS_TTL_SECS
+    }
+
+    /// How long the access record keeps a file object after its last
+    /// operation. Its readers ask about events at most
+    /// `fim::FIM_BACKFILL_MAX_EVENT_AGE_SECS` (30 s, the ETW tables' TTL) old
+    /// (the drain-time backfill; the deferred lookups end at 8 s); an
+    /// event's own operations are read up to a few seconds after it
+    /// (`etw_fileio_payload::SESSION_DELIVERY_SLACK_MS`), and the record is
+    /// pruned every five seconds: 30 + 5 + 5 s of margin. An object idle for
+    /// longer answers nothing a reader asks. It was 120 s, the file-object
+    /// table's TTL, until 2.3.4.
+    const FILE_ACCESS_TTL_SECS: u64 = 40;
+
+    // The record outlives every event a reader asks about, its delivery and
+    // a prune period.
+    const _: () = assert!(
+        FILE_ACCESS_TTL_SECS * 1_000
+            >= super::ETW_FILE_TABLE_TTL_SECS * 1_000
+                + crate::etw_fileio_payload::SESSION_DELIVERY_SLACK_MS
+                + crate::etw_fileio_payload::FILE_ACCESS_PRUNE_PERIOD.as_millis() as u64
+    );
+
+    /// How many file keys the access record keeps named: twice the files it
+    /// keeps (`etw_fileio_payload::FILE_ACCESS_MAX_PATHS`), a key of a file
+    /// whose record went being of no use.
+    const FILE_ACCESS_MAX_KEYS: usize = 2 * crate::etw_fileio_payload::FILE_ACCESS_MAX_PATHS;
+
+    fn etw_actor(record: &ActorRecord<FimEtwAttribution>) -> EtwActor {
+        EtwActor {
+            pid: record.actor.pid,
+            process_name: record.actor.process_name.clone(),
+            process_path: record.actor.process_path.clone(),
+            at_ms: record.at_ms,
+        }
     }
 
     pub struct FileEventCounters {
@@ -308,9 +363,12 @@ mod win {
     pub struct FlodbaddL7Etw {
         process_table: Arc<DashMap<u32, EtwProcessInfo>>,
         connection_table: Arc<DashMap<TcpConnectionKey, u32>>,
-        file_attribution_table: Arc<DashMap<String, FimEtwAttribution>>,
+        file_attribution_table: Arc<ActorTable>,
         /// Who deleted or renamed a path (see the module header, table 4).
-        file_namespace_table: Arc<DashMap<String, FimEtwAttribution>>,
+        file_namespace_table: Arc<ActorTable>,
+        /// Who touched a path, by the file's identity
+        /// (`etw_fileio_payload::FileAccesses`).
+        file_access_table: Arc<FileAccessTable>,
         // Diagnostics counter; the read path lives on the trace-thread
         // clone, so the struct's own handle is retention-only.
         #[allow(dead_code)]
@@ -448,6 +506,7 @@ mod win {
             let connection_table = Arc::new(DashMap::new());
             let file_attribution_table = Arc::new(DashMap::new());
             let file_namespace_table = Arc::new(DashMap::new());
+            let file_access_table = Arc::new(FileAccessTable::new("etw_file_accesses"));
             let file_insert_counter = Arc::new(AtomicU64::new(0));
             let file_event_counters = Arc::new(FileEventCounters::default());
             let available = Arc::new(AtomicBool::new(false));
@@ -456,6 +515,7 @@ mod win {
             let ct = Arc::clone(&connection_table);
             let ft = Arc::clone(&file_attribution_table);
             let nt = Arc::clone(&file_namespace_table);
+            let at = Arc::clone(&file_access_table);
             let fc = Arc::clone(&file_insert_counter);
             let av = Arc::clone(&available);
             let (outcome_tx, outcome_rx) = std::sync::mpsc::channel::<bool>();
@@ -474,7 +534,7 @@ mod win {
             if let Err(e) = std::thread::Builder::new()
                 .name("etw-client".into())
                 .spawn(move || {
-                    Self::run_etw_session(pt, ct, ft, nt, fc, av, outcome);
+                    Self::run_etw_session(pt, ct, ft, nt, at, fc, av, outcome);
                 })
             {
                 // The closure, and the outcome sender with it, is dropped:
@@ -507,6 +567,7 @@ mod win {
                 connection_table,
                 file_attribution_table,
                 file_namespace_table,
+                file_access_table,
                 file_insert_counter,
                 file_event_counters,
                 available,
@@ -715,8 +776,9 @@ mod win {
         fn run_etw_session(
             process_table: Arc<DashMap<u32, EtwProcessInfo>>,
             connection_table: Arc<DashMap<TcpConnectionKey, u32>>,
-            file_table: Arc<DashMap<String, FimEtwAttribution>>,
-            namespace_table: Arc<DashMap<String, FimEtwAttribution>>,
+            file_table: Arc<ActorTable>,
+            namespace_table: Arc<ActorTable>,
+            access_table: Arc<FileAccessTable>,
             file_counter: Arc<AtomicU64>,
             available: Arc<AtomicBool>,
             mut outcome: SessionOutcome,
@@ -740,6 +802,9 @@ mod win {
             });
             THREAD_NAMESPACE_TABLE.with(|t| {
                 *t.borrow_mut() = Some(Arc::clone(&namespace_table));
+            });
+            THREAD_FILE_ACCESS_TABLE.with(|t| {
+                *t.borrow_mut() = Some(Arc::clone(&access_table));
             });
 
             unsafe {
@@ -991,40 +1056,161 @@ mod win {
         }
 
         pub fn get_file_attribution(&self, path: &str) -> Option<(u32, String, String)> {
-            Self::lookup_file_actor(&self.file_attribution_table, path)
+            Self::lookup_latest(&self.file_attribution_table, path)
         }
 
         /// The process that deleted or renamed `path` (a rename's old or new
         /// name), never its writer: `(pid, process_name, process_path)`.
         pub fn get_file_namespace_attribution(&self, path: &str) -> Option<(u32, String, String)> {
-            Self::lookup_file_actor(&self.file_namespace_table, path)
+            Self::lookup_latest(&self.file_namespace_table, path)
         }
 
-        fn lookup_file_actor(
-            table: &DashMap<String, FimEtwAttribution>,
+        /// The write nearest before an event on `path` handled at
+        /// `event_ms` (`PathActorRecords::explaining`).
+        pub fn file_writer_at(&self, path: &str, event_ms: u64) -> Option<EtwActor> {
+            Self::lookup_at(&self.file_attribution_table, path, event_ms)
+        }
+
+        /// The delete or rename nearest before an event on `path` handled
+        /// at `event_ms`.
+        pub fn file_namespace_actor_at(&self, path: &str, event_ms: u64) -> Option<EtwActor> {
+            Self::lookup_at(&self.file_namespace_table, path, event_ms)
+        }
+
+        /// Whether `pid`, holding the file at `path` at `at_ms`, operated
+        /// on it only through another process's file object, after that
+        /// object's last handle closed: `None` while no session runs.
+        pub fn holder_through_anothers_object(
+            &self,
             path: &str,
-        ) -> Option<(u32, String, String)> {
-            // The lookup key is the canonical form. Callers from the
-            // `notify` side typically supply Win32-shaped paths
-            // (`C:\Users\...`), while ETW recorded NT-object paths
-            // (`\Device\HarddiskVolume3\Users\...`). Both sides are
-            // normalized through `normalize_win_path` so they collide
-            // on a single key.
-            let key = normalize_win_path(path);
-            let entry = table.get(&key)?;
-            let attr = entry.value();
-            if attr.recorded_at.elapsed().as_secs() > FILE_ATTR_TTL_SECS {
+            pid: u32,
+            at_ms: u64,
+        ) -> Option<bool> {
+            if !self.is_available() {
                 return None;
             }
-            Some((
-                attr.pid,
-                attr.process_name.clone(),
-                attr.process_path.clone(),
+            let key = normalize_win_path(path);
+            let standing = crate::etw_fileio_payload::holder_standing(
+                &self.file_access_table,
+                &key,
+                pid,
+                at_ms,
+                access_is_fresh,
+            );
+            let wrote = self
+                .file_attribution_table
+                .get(&key)
+                .is_some_and(|records| records.has_actor(pid, |attr| attr.pid, record_is_fresh));
+            // A holder of a file the record has forgotten around that
+            // moment (its bound) is not named a measured writer either.
+            Some(crate::etw_fileio_payload::holder_is_a_guess(
+                standing, wrote,
             ))
+        }
+
+        /// Whether the access record forgot the file at `path` around an
+        /// event handled at `at_ms` (`etw_fileio_payload::forgot_at`):
+        /// `false` while no session runs.
+        pub fn file_access_forgot(&self, path: &str, at_ms: u64) -> bool {
+            self.is_available()
+                && crate::etw_fileio_payload::forgot_at(
+                    &self.file_access_table,
+                    &normalize_win_path(path),
+                    at_ms,
+                )
+        }
+
+        /// The process that closed its last handle to the file at `path`
+        /// nearest before `at_ms`, with the kernel time of that close and
+        /// the image the session knew the pid by then (it has often exited
+        /// by the time it is asked about), and whether the session vouches
+        /// for its close as the one that raised the event, after the record
+        /// of `after_ms` that answered it
+        /// (`etw_fileio_payload::PathAccesses::closer`).
+        pub fn file_closer_before(
+            &self,
+            path: &str,
+            at_ms: u64,
+            after_ms: Option<u64>,
+        ) -> Option<FileCloser> {
+            if !self.is_available() {
+                return None;
+            }
+            let closer = crate::etw_fileio_payload::closer_at(
+                &self.file_access_table,
+                &normalize_win_path(path),
+                at_ms,
+                after_ms,
+                access_is_fresh,
+            )?;
+            let closed_at_ms = closer.at_us / 1_000;
+            let (process_name, process_path) = self.process_image_at(closer.pid, closed_at_ms)?;
+            Some(FileCloser {
+                actor: EtwActor {
+                    pid: closer.pid,
+                    process_name,
+                    process_path,
+                    at_ms: closed_at_ms,
+                },
+                measured: closer.measured,
+            })
+        }
+
+        /// The image `pid` ran at `at_ms` (Unix milliseconds): the process
+        /// table's, or that of a process that ended since. `None` when the
+        /// pid is unknown or belonged to another process then.
+        fn process_image_at(&self, pid: u32, at_ms: u64) -> Option<(String, String)> {
+            // The same clock as the event header timestamps (FILETIME).
+            let at = i64::try_from(at_ms)
+                .ok()
+                .map(|ms| ms * 10_000 + 116_444_736_000_000_000);
+            if let Some(info) = self.process_table.get(&pid) {
+                if !super::file_event_predates_process(at, info.started_at) {
+                    return Some((info.process_name.clone(), info.process_path.clone()));
+                }
+            }
+            RECENTLY_ENDED
+                .get(&pid)
+                .filter(|ended| {
+                    ended.ended.elapsed().as_secs() <= FILE_ATTR_TTL_SECS
+                        && !super::file_event_predates_process(at, ended.started_at)
+                })
+                .map(|ended| (ended.process_name.clone(), ended.process_path.clone()))
+        }
+
+        // The lookup key is the canonical form. Callers from the `notify`
+        // side typically supply Win32-shaped paths (`C:\Users\...`), while
+        // ETW recorded NT-object paths (`\Device\HarddiskVolume3\Users\...`).
+        // Both sides are normalized through `normalize_win_path` so they
+        // collide on a single key.
+        fn lookup_latest(table: &ActorTable, path: &str) -> Option<(u32, String, String)> {
+            let entry = table.get(&normalize_win_path(path))?;
+            let record = entry.value().latest(record_is_fresh)?;
+            Some((
+                record.actor.pid,
+                record.actor.process_name.clone(),
+                record.actor.process_path.clone(),
+            ))
+        }
+
+        fn lookup_at(table: &ActorTable, path: &str, event_ms: u64) -> Option<EtwActor> {
+            let entry = table.get(&normalize_win_path(path))?;
+            entry
+                .value()
+                .explaining(event_ms, record_is_fresh)
+                .map(etw_actor)
         }
 
         pub fn file_attribution_count(&self) -> usize {
             self.file_attribution_table.len()
+        }
+
+        pub fn file_access_stats(&self) -> crate::etw_fileio_payload::FileAccessStats {
+            self.file_access_table.stats()
+        }
+
+        pub fn file_access_evictions(&self) -> (u64, u64) {
+            self.file_access_table.evictions()
         }
 
         pub fn file_event_stats(&self) -> u64 {
@@ -1043,7 +1229,7 @@ mod win {
         /// predecessor's last file operation). Then, as for a pid the table
         /// does not know, only the pid is recorded.
         fn record_file_attribution(
-            file_table: &DashMap<String, FimEtwAttribution>,
+            file_table: &ActorTable,
             file_counter: &AtomicU64,
             process_table: &DashMap<u32, EtwProcessInfo>,
             path: String,
@@ -1059,11 +1245,17 @@ mod win {
 
             // Store the canonical form so lookups from any path shape
             // (NT object manager, Win32, long-path-prefixed) collide on
-            // the same key.
+            // the same key. The operation keeps the kernel's time, so a
+            // lookup takes the operation behind its event, never a later
+            // one; an event without a timestamp takes the time it is
+            // handled, which is no earlier than the operation.
             let key = normalize_win_path(&path);
+            let at_ms = at
+                .and_then(super::filetime_to_unix_ms)
+                .unwrap_or_else(crate::store_writers::now_ms);
 
-            file_table.insert(
-                key,
+            file_table.entry(key).or_default().push(
+                at_ms,
                 FimEtwAttribution {
                     pid,
                     process_name,
@@ -1078,20 +1270,24 @@ mod win {
             }
         }
 
-        fn prune_file_attribution_table(table: &DashMap<String, FimEtwAttribution>) {
+        fn prune_file_attribution_table(table: &ActorTable) {
             // `Instant::now() - TTL` panics within TTL seconds of boot
             // (monotonic-from-boot clock underflow); keep all entries when
             // uptime < TTL since nothing can be older than the window.
             if let Some(cutoff) =
                 Instant::now().checked_sub(std::time::Duration::from_secs(FILE_ATTR_TTL_SECS))
             {
-                table.retain(|_, v| v.recorded_at > cutoff);
+                table.retain(|_, records| !records.retain(|attr| attr.recorded_at > cutoff));
             }
 
             if table.len() > FILE_ATTR_MAX_ENTRIES {
                 let mut entries: Vec<_> = table
                     .iter()
-                    .map(|e| (e.key().clone(), e.value().recorded_at))
+                    .filter_map(|e| {
+                        e.value()
+                            .latest(|_| true)
+                            .map(|record| (e.key().clone(), record.actor.recorded_at))
+                    })
                     .collect();
                 entries.sort_by_key(|(_, ts)| *ts);
                 let to_remove = entries.len() - FILE_ATTR_MAX_ENTRIES;
@@ -1114,12 +1310,26 @@ mod win {
             const { std::cell::RefCell::new(None) };
         static THREAD_CONNECTION_TABLE: std::cell::RefCell<Option<Arc<DashMap<TcpConnectionKey, u32>>>> =
             const { std::cell::RefCell::new(None) };
-        static THREAD_FILE_TABLE: std::cell::RefCell<Option<Arc<DashMap<String, FimEtwAttribution>>>> =
+        static THREAD_FILE_TABLE: std::cell::RefCell<Option<Arc<ActorTable>>> =
             const { std::cell::RefCell::new(None) };
         static THREAD_FILE_COUNTER: std::cell::RefCell<Option<Arc<AtomicU64>>> =
             const { std::cell::RefCell::new(None) };
-        static THREAD_NAMESPACE_TABLE: std::cell::RefCell<Option<Arc<DashMap<String, FimEtwAttribution>>>> =
+        static THREAD_NAMESPACE_TABLE: std::cell::RefCell<Option<Arc<ActorTable>>> =
             const { std::cell::RefCell::new(None) };
+        static THREAD_FILE_ACCESS_TABLE: std::cell::RefCell<Option<Arc<FileAccessTable>>> =
+            const { std::cell::RefCell::new(None) };
+        // Only the ProcessTrace thread touches it: no lock needed.
+        static THREAD_FILE_ACCESSES: std::cell::RefCell<FileAccesses> =
+            std::cell::RefCell::new(
+                FileAccesses::new(
+                    FILE_ACCESS_MAX_KEYS,
+                    std::time::Duration::from_secs(FILE_ACCESS_TTL_SECS),
+                )
+                .bounded(
+                    crate::etw_fileio_payload::FILE_ACCESS_MAX_PATHS,
+                    crate::etw_fileio_payload::access_class,
+                ),
+            );
         // Only the ProcessTrace thread touches it: no lock needed.
         static THREAD_FILE_OBJECTS: std::cell::RefCell<crate::etw_fileio_payload::FileObjectPaths> =
             std::cell::RefCell::new(crate::etw_fileio_payload::FileObjectPaths::new(
@@ -1147,6 +1357,39 @@ mod win {
     /// requesters).
     static PROGRAM_IMAGES: once_cell::sync::Lazy<DashMap<u32, ProgramImage>> =
         once_cell::sync::Lazy::new(DashMap::new);
+
+    /// The image of a process that ended a moment ago. A file event is
+    /// settled a few seconds after it happened (`fim`'s deferred lookup),
+    /// and the process that closed a file and exited is gone from the
+    /// process table by then.
+    struct EndedProcess {
+        process_name: String,
+        process_path: String,
+        started_at: Option<i64>,
+        ended: Instant,
+    }
+
+    static RECENTLY_ENDED: once_cell::sync::Lazy<DashMap<u32, EndedProcess>> =
+        once_cell::sync::Lazy::new(DashMap::new);
+    const RECENTLY_ENDED_MAX: usize = 2_048;
+
+    fn remember_ended_process(info: &EtwProcessInfo) {
+        if RECENTLY_ENDED.len() >= RECENTLY_ENDED_MAX {
+            RECENTLY_ENDED.retain(|_, ended| ended.ended.elapsed().as_secs() <= FILE_ATTR_TTL_SECS);
+            if RECENTLY_ENDED.len() >= RECENTLY_ENDED_MAX {
+                RECENTLY_ENDED.clear();
+            }
+        }
+        RECENTLY_ENDED.insert(
+            info.pid,
+            EndedProcess {
+                process_name: info.process_name.clone(),
+                process_path: info.process_path.clone(),
+                started_at: info.started_at,
+                ended: Instant::now(),
+            },
+        );
+    }
 
     /// The process that made a `PsOpenProcess` call, as the audit thread
     /// names it.
@@ -1865,9 +2108,14 @@ mod win {
         }
     }
 
-    /// How far behind an event's time the session is taken to have
-    /// delivered every earlier event (two of its one-second buffer flushes).
-    const ETW_DELIVERY_SLACK_MS: u64 = 2_000;
+    /// The kernel session's high-water mark: every event up to it was read
+    /// (`etw_fileio_payload::DeliveryMark`).
+    static SESSION_DELIVERY: crate::etw_fileio_payload::DeliveryMark =
+        crate::etw_fileio_payload::DeliveryMark::new();
+
+    pub fn delivered_through_ms() -> Option<u64> {
+        SESSION_DELIVERY.through_ms()
+    }
 
     unsafe extern "system" fn event_record_callback(record: *mut EVENT_RECORD) {
         if record.is_null() {
@@ -1879,14 +2127,19 @@ mod win {
         let opcode = header.EventDescriptor.Opcode;
         // The session's buffers are flushed per processor: every event up
         // to this one's time, less a slack of two flush periods, was
-        // delivered.
+        // delivered. The file monitor settles a file's holders and closer
+        // once the mark is past the event, the store-writer record reads the
+        // same.
         if let Some(at_ms) = Some(header.TimeStamp)
-            .filter(|t| *t > 0 && crate::store_writers::is_configured())
+            .filter(|t| *t > 0)
             .and_then(super::filetime_to_unix_ms)
         {
-            crate::store_writers::note_delivered_through(
-                at_ms.saturating_sub(ETW_DELIVERY_SLACK_MS),
-            );
+            SESSION_DELIVERY.note(at_ms);
+            if crate::store_writers::is_configured() {
+                crate::store_writers::note_delivered_through(
+                    at_ms.saturating_sub(crate::etw_fileio_payload::SESSION_DELIVERY_SLACK_MS),
+                );
+            }
         }
 
         if provider == TCP_IP_GUID {
@@ -2383,6 +2636,7 @@ mod win {
                 THREAD_PROCESS_TABLE.with(|t| {
                     if let Some(table) = t.borrow().as_ref() {
                         if let Some((_, info)) = table.remove(&pid) {
+                            remember_ended_process(&info);
                             proc_events::push(proc_events::ProcessEvent {
                                 timestamp_ms: proc_events::now_ms(),
                                 kind: proc_events::ProcessEventKind::Exit,
@@ -2485,12 +2739,6 @@ mod win {
             return;
         }
 
-        // Skip our own file I/O
-        let own_pid = GetCurrentProcessId();
-        if pid == own_pid {
-            return;
-        }
-
         let data = std::slice::from_raw_parts(data_ptr as *const u8, data_len);
         let ptr_size = if (event.EventHeader.Flags as u32) & EVENT_HEADER_FLAG_32_BIT_HEADER != 0 {
             4
@@ -2500,17 +2748,61 @@ mod win {
         let Some(action) = decode(opcode, data, ptr_size) else {
             return;
         };
+        // The key of the file the event names, for the access record
+        // (`note_access`).
+        let file_key = crate::etw_fileio_payload::file_key(opcode, data, ptr_size);
+
+        // Our own file I/O is no one's write and no holder's operation. It
+        // still names files: the monitor's open of a file it watches (its
+        // holder probe, its content hash) ties the file's key to its path,
+        // which is how the file behind a handle older than the session is
+        // known by the time its holders are settled.
+        if pid == GetCurrentProcessId() {
+            match action {
+                FileIoAction::Open {
+                    file_object: Some(file_object),
+                    path,
+                    ..
+                } => remember_file_object(file_object, path),
+                FileIoAction::Release { file_object } => {
+                    let path = take_file_object(file_object);
+                    note_access(None, None, file_key, path.as_deref(), 0);
+                }
+                FileIoAction::Access { file_object }
+                | FileIoAction::Write { file_object }
+                | FileIoAction::SetInfo { file_object, .. } => {
+                    let path = file_object_path(file_object);
+                    note_access(None, None, file_key, path.as_deref(), 0);
+                }
+                _ => {}
+            }
+            return;
+        }
+
         let at = Some(event.EventHeader.TimeStamp).filter(|t| *t > 0);
+        // What the event did to which file object, and whether the write
+        // table records it (`read_operation`); the kernel time of the
+        // operation, in microseconds, for the access record.
+        let reading = crate::etw_fileio_payload::read_operation(opcode, &action);
+        let at_us = at
+            .and_then(super::filetime_to_unix_us)
+            .unwrap_or_else(|| crate::store_writers::now_ms().saturating_mul(1_000));
+        let note = |named: Option<&str>| {
+            note_access(Some(pid), reading.object, file_key, named, at_us);
+        };
 
         match action {
             FileIoAction::Open {
                 file_object,
                 path,
-                writes,
+                writes: _,
                 deletes_on_close,
             } => {
                 if let Some(file_object) = file_object {
                     remember_file_object(file_object, path.clone());
+                    // The opener's own object (kept only for a path a
+                    // lookup can ask about).
+                    note(file_object_path(file_object).as_deref());
                 }
                 // The store-writer record: what the open is
                 // (`store_ops_for_open`), and a delete on close.
@@ -2553,20 +2845,34 @@ mod win {
                 if deletes_on_close {
                     record_file_actor(FileActorTable::Namespace, path.clone(), pid, at);
                 }
-                if writes {
+                // A creating or truncating open (`read_operation`).
+                if reading.table_write {
                     record_file_actor(FileActorTable::Write, path, pid, at);
                 }
             }
             FileIoAction::Write { file_object } => {
-                if let Some(path) = file_object_path(file_object) {
+                let path = file_object_path(file_object);
+                note(path.as_deref());
+                if let Some(path) = path {
                     store_record(store_ops::WRITE, &path, pid, at);
-                    record_file_actor(FileActorTable::Write, path, pid, at);
+                    if reading.table_write {
+                        record_file_actor(FileActorTable::Write, path, pid, at);
+                    }
                 }
             }
             FileIoAction::Release { file_object } => {
-                let _ = take_file_object(file_object);
+                // The object's path ends at the close of its last handle
+                // (FileIo/Cleanup); the access record keeps the object until
+                // FileIo/Close, by the file's key.
+                let path = take_file_object(file_object);
+                note(path.as_deref());
+            }
+            FileIoAction::Access { file_object } => {
+                let path = file_object_path(file_object);
+                note(path.as_deref());
             }
             FileIoAction::Delete { file_object } => {
+                note(file_object_path(file_object).as_deref());
                 if let Some(path) = file_object_path(file_object) {
                     store_record(store_ops::REMOVE, &path, pid, at);
                     store_tree_changed(&path, at);
@@ -2574,6 +2880,7 @@ mod win {
                 }
             }
             FileIoAction::Rename { file_object } => {
+                note(file_object_path(file_object).as_deref());
                 if let Some(path) = file_object_path(file_object) {
                     store_record(store_ops::RENAME_FROM, &path, pid, at);
                     store_tree_changed(&path, at);
@@ -2591,15 +2898,23 @@ mod win {
             } => {
                 // The object still names the old path (FileIo/Rename records
                 // it as well); from here on it names the new one, for a write
-                // or a delete through it.
+                // or a delete through it. The content under the new name is
+                // what was written under the old one: its write comes along,
+                // at its own kernel time (`carry_write_actor`).
                 if let Some(file_object) = file_object {
                     if let Some(old_path) = file_object_path(file_object) {
                         store_record(store_ops::RENAME_FROM, &old_path, pid, at);
                         store_tree_changed(&old_path, at);
+                        carry_write_actor(&old_path, &new_path);
                         record_file_actor(FileActorTable::Namespace, old_path, pid, at);
                     }
                     remember_file_object(file_object, new_path.clone());
                 }
+                // The file keeps its identity under its new name.
+                note(
+                    Some(new_path.as_str())
+                        .filter(|path| crate::fim_attribution::is_attributable(path)),
+                );
                 store_record(store_ops::RENAME_TO, &new_path, pid, at);
                 store_tree_moved_in(&new_path, at);
                 record_file_actor(FileActorTable::Namespace, new_path, pid, at);
@@ -2608,13 +2923,78 @@ mod win {
                 file_object,
                 info_class,
             } => {
-                // For the store-writer record only: the attribution tables
-                // do not read this event.
-                if let Some(path) = file_object_path(file_object) {
-                    store_record(store_ops_for_set_info(info_class), &path, pid, at);
+                // For the store-writer record and the access record only: the
+                // attribution tables do not read this event.
+                let ops = store_ops_for_set_info(info_class);
+                let path = file_object_path(file_object);
+                note(path.as_deref());
+                if let Some(path) = path {
+                    store_record(ops, &path, pid, at);
                 }
             }
         }
+    }
+
+    /// One FileIo event for the access record
+    /// (`etw_fileio_payload::FileAccesses::observe`): `pid` operated through
+    /// `object` on the file `file_key` names, at `at_us`; `named` is the path
+    /// the event or its object names, when the table knows one. `pid` is
+    /// `None` for the monitor's own events, which only name files. Only
+    /// attributable paths are named: the file-object table keeps no other
+    /// (`remember_file_object`), and a rename's new name is checked by the
+    /// caller, so the path is not checked again for every operation.
+    fn note_access(
+        pid: Option<u32>,
+        object: Option<(u64, crate::etw_fileio_payload::ObjectUse)>,
+        file_key: Option<u64>,
+        named: Option<&str>,
+        at_us: u64,
+    ) {
+        let named = named.map(normalize_win_path);
+        if file_key.is_none() && named.is_none() {
+            return;
+        }
+        THREAD_FILE_ACCESS_TABLE.with(|t| {
+            let t = t.borrow();
+            let Some(table) = t.as_ref() else {
+                return;
+            };
+            THREAD_FILE_ACCESSES.with(|accesses| {
+                accesses.borrow_mut().observe(
+                    pid,
+                    object,
+                    file_key,
+                    named,
+                    at_us,
+                    Instant::now(),
+                    table,
+                );
+            });
+        });
+    }
+
+    /// A rename moved the content written under `old_path` to `new_path`:
+    /// the old name's latest write becomes a write of the new name, with
+    /// the kernel time of the write (`etw_fileio_payload::carry_write_record`).
+    /// A file saved by renaming a temp file over it is written under the
+    /// temp name only, and its own name had no writer. The carried write is
+    /// older than any later write to the new name, so a lookup for a later
+    /// event takes that write once it is delivered (and the file monitor
+    /// reads the table again for an answer it got from an older write).
+    fn carry_write_actor(old_path: &str, new_path: &str) {
+        if !crate::fim_attribution::is_attributable(new_path) {
+            return;
+        }
+        THREAD_FILE_TABLE.with(|ft| {
+            if let Some(table) = ft.borrow().as_ref() {
+                crate::etw_fileio_payload::carry_write_record(
+                    table,
+                    &normalize_win_path(old_path),
+                    &normalize_win_path(new_path),
+                    record_is_fresh,
+                );
+            }
+        });
     }
 
     fn record_file_actor(table: FileActorTable, path: String, pid: u32, at: Option<i64>) {
@@ -2902,8 +3282,46 @@ mod win {
             None
         }
 
+        pub fn file_writer_at(&self, _path: &str, _event_ms: u64) -> Option<EtwActor> {
+            None
+        }
+
+        pub fn file_namespace_actor_at(&self, _path: &str, _event_ms: u64) -> Option<EtwActor> {
+            None
+        }
+
+        pub fn holder_through_anothers_object(
+            &self,
+            _path: &str,
+            _pid: u32,
+            _at_ms: u64,
+        ) -> Option<bool> {
+            None
+        }
+
+        pub fn file_closer_before(
+            &self,
+            _path: &str,
+            _at_ms: u64,
+            _after_ms: Option<u64>,
+        ) -> Option<FileCloser> {
+            None
+        }
+
+        pub fn file_access_forgot(&self, _path: &str, _at_ms: u64) -> bool {
+            false
+        }
+
         pub fn file_attribution_count(&self) -> usize {
             0
+        }
+
+        pub fn file_access_stats(&self) -> crate::etw_fileio_payload::FileAccessStats {
+            crate::etw_fileio_payload::FileAccessStats::default()
+        }
+
+        pub fn file_access_evictions(&self) -> (u64, u64) {
+            (0, 0)
         }
 
         pub fn file_event_stats(&self) -> u64 {
@@ -3019,8 +3437,108 @@ pub fn get_file_namespace_attribution(path: &str) -> Option<(u32, String, String
     win::global().get_file_namespace_attribution(path)
 }
 
+/// How long the FileIo session's attribution tables keep an operation, in
+/// seconds (enforced on prune and again on read).
+pub const ETW_FILE_TABLE_TTL_SECS: u64 = 30;
+
+/// A process the FileIo session saw operate on a path, with the kernel time
+/// of the operation (Unix milliseconds).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EtwActor {
+    pub pid: u32,
+    pub process_name: String,
+    pub process_path: String,
+    pub at_ms: u64,
+}
+
+/// The write to `path` nearest before an event on it handled at `event_ms`
+/// (Unix milliseconds), within the table's TTL. A write the kernel saw after
+/// the event is never the answer (`etw_fileio_payload::record_explains_event`).
+pub fn file_writer_at(path: &str, event_ms: u64) -> Option<EtwActor> {
+    win::global().file_writer_at(path, event_ms)
+}
+
+/// The delete or rename of `path` nearest before an event on it handled at
+/// `event_ms`, within the table's TTL.
+pub fn file_namespace_actor_at(path: &str, event_ms: u64) -> Option<EtwActor> {
+    win::global().file_namespace_actor_at(path, event_ms)
+}
+
+/// Whether `pid`, holding the file at `path` at `at_ms` (Unix
+/// milliseconds), operated on it only through a file object another process
+/// used first, after that object's last handle was closed
+/// (`etw_fileio_payload::HolderStanding::AnothersObject`). `Some(false)`
+/// when the session saw it open the file, use an object of the file first
+/// or use one while a handle to it was open, when it saw no operation of
+/// `pid` on the file (a handle older than the session), and when the write
+/// table names it; `None` while no session runs. `Some(true)` too when the
+/// access record dropped what it held about the file around that moment
+/// (its bound: `etw_fileio_payload::HolderStanding::Forgotten`). Only a
+/// holder this answers `Some(true)` for is a guess at the file's writer.
+pub fn holder_through_anothers_object(path: &str, pid: u32, at_ms: u64) -> Option<bool> {
+    win::global().holder_through_anothers_object(path, pid, at_ms)
+}
+
+/// The process whose close of its last handle to a file came nearest
+/// before an event, and whether the session vouches for it as the process
+/// whose close raised the event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileCloser {
+    /// The process, the image the session knew it by and the kernel time of
+    /// the close.
+    pub actor: EtwActor,
+    pub measured: bool,
+}
+
+/// The process that closed its last handle to the file at `path` nearest
+/// before an event handled at `at_ms` (Unix milliseconds), within the
+/// delivery window, with the kernel time of that close and the image the
+/// session knew it by: an in-place write is notified when the handle that
+/// made it closes. Measured when its close came after the record of
+/// `after_ms` that answered the event, no other process closed the file
+/// since, and nobody operated on it through a handle after it
+/// (`etw_fileio_payload::PathAccesses::closer`); a guess otherwise. `None`
+/// when the session saw none, cannot name the process, or does not run.
+pub fn file_closer_before(path: &str, at_ms: u64, after_ms: Option<u64>) -> Option<FileCloser> {
+    win::global().file_closer_before(path, at_ms, after_ms)
+}
+
+/// Whether the access record's bound dropped what it held about the file at
+/// `path` around an event handled at `at_ms` (Unix milliseconds): nothing
+/// the session saw then vouches for any process
+/// (`etw_fileio_payload::forgot_at`). `false` without a session.
+pub fn file_access_forgot(path: &str, at_ms: u64) -> bool {
+    win::global().file_access_forgot(path, at_ms)
+}
+
+/// Up to which kernel time (Unix milliseconds) the kernel session has
+/// delivered every event (`etw_fileio_payload::DeliveryMark`). `None`
+/// before its first event and without a session.
+pub fn delivered_through_ms() -> Option<u64> {
+    #[cfg(all(target_os = "windows", feature = "etw"))]
+    {
+        win::delivered_through_ms()
+    }
+    #[cfg(not(all(target_os = "windows", feature = "etw")))]
+    {
+        None
+    }
+}
+
 pub fn file_attribution_count() -> usize {
     win::global().file_attribution_count()
+}
+
+/// The FileIo access record's size and what its bound dropped
+/// (`etw_fileio_payload::FileAccessTable::stats`); zeros without a session.
+pub fn file_access_stats() -> crate::etw_fileio_payload::FileAccessStats {
+    win::global().file_access_stats()
+}
+
+/// The files whose objects the access record's bound dropped since the
+/// session started: (sensitive, the others). Cheap; zeros without a session.
+pub fn file_access_evictions() -> (u64, u64) {
+    win::global().file_access_evictions()
 }
 
 /// Lost-event reports the kernel session delivered since the process

@@ -44,13 +44,66 @@ pub const FIM_BACKFILL_TIER3_PROBE_LIMIT: usize = 4;
 const FIM_HASH_WORK_QUEUE_CAPACITY: usize = 2_048;
 #[cfg(target_os = "windows")]
 const FIM_HASH_QUIET_DELAY_MS: u64 = 250;
+/// The capacity of each channel of deferred lookups (sensitive events, the
+/// rest) between the notify thread and the attribution worker.
 #[cfg(target_os = "windows")]
 const FIM_ATTRIBUTION_WORK_QUEUE_CAPACITY: usize = 2_048;
-/// When a temp event without a writer re-reads the ETW table: the kernel
-/// event of a fresh write is usually delivered after the file monitor's
-/// notification, and a table entry lives `l7_etw::FILE_ATTR_TTL_SECS` (30 s).
-#[cfg(target_os = "windows")]
+/// When an event re-reads the ETW tables: the kernel event of a fresh write
+/// is usually delivered after the file monitor's notification, and a table
+/// entry lives `l7_etw::ETW_FILE_TABLE_TTL_SECS` (30 s).
+#[cfg(any(target_os = "windows", test))]
 const FIM_ATTRIBUTION_RETRY_DELAYS_MS: [u64; 2] = [2_000, 8_000];
+// The access record keeps a sensitive file whole until its writer is
+// settled: the last attempt after the notification, plus the time the
+// session takes to deliver the file's operations
+// (`etw_fileio_payload::SENSITIVE_FILE_PIN`).
+#[cfg(any(target_os = "windows", test))]
+const _: () = assert!(
+    crate::etw_fileio_payload::SENSITIVE_FILE_PIN.as_millis() as u64
+        >= FIM_ATTRIBUTION_RETRY_DELAYS_MS[FIM_ATTRIBUTION_RETRY_DELAYS_MS.len() - 1]
+            + crate::etw_fileio_payload::SESSION_DELIVERY_SLACK_MS
+);
+/// How old an event the drain-time backfill still attributes on Windows
+/// while the ETW session runs: the time the ETW tables keep an operation
+/// (`l7_etw::ETW_FILE_TABLE_TTL_SECS`). An older event is explained neither
+/// by those tables nor by a probe of who holds the file now. The backfill
+/// used to apply such an answer to every event of the path still missing a
+/// writer, hours old included, and to move their `last_modified`, so an
+/// incremental reader graded them again with a writer they never had. The
+/// watcher's own deferred lookups (`FIM_ATTRIBUTION_RETRY_DELAYS_MS`) end
+/// well within it.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+const FIM_BACKFILL_MAX_EVENT_AGE_SECS: i64 = crate::l7_etw::ETW_FILE_TABLE_TTL_SECS as i64;
+
+// The bound is the ETW tables' TTL, and the deferred lookups end inside it.
+#[cfg(any(target_os = "windows", test))]
+const _: () = assert!(
+    FIM_BACKFILL_MAX_EVENT_AGE_SECS as u64 == crate::l7_etw::ETW_FILE_TABLE_TTL_SECS
+        && FIM_ATTRIBUTION_RETRY_DELAYS_MS[1] < FIM_BACKFILL_MAX_EVENT_AGE_SECS as u64 * 1_000
+);
+
+/// The age bound of the drain-time backfill, `None` for none: on Windows
+/// while the ETW session runs, [`FIM_BACKFILL_MAX_EVENT_AGE_SECS`]. Without
+/// the session the backfill is the only later attribution there is, and it
+/// keeps its released behaviour. macOS and Linux keep it unbounded: their
+/// kernel sources attach the writer to most events when they happen, and a
+/// daemon that drains once per detector tick would otherwise lose the
+/// kernel-table rescue its temp-staging events rely on.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn backfill_max_event_age(etw_running: bool) -> Option<chrono::Duration> {
+    etw_running.then(|| chrono::Duration::seconds(FIM_BACKFILL_MAX_EVENT_AGE_SECS))
+}
+
+/// Whether the drain-time backfill still attributes an event stamped
+/// `event_ts`, at `now`, under the bound `max_age`.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn backfill_admits(
+    event_ts: DateTime<Utc>,
+    now: DateTime<Utc>,
+    max_age: Option<chrono::Duration>,
+) -> bool {
+    max_age.is_none_or(|max_age| now.signed_duration_since(event_ts) <= max_age)
+}
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 struct CachedAttribution {
@@ -155,8 +208,9 @@ fn lookup_cache(path: &str) -> Option<(Option<String>, Option<String>, bool)> {
 /// holding a directory open (an enumeration, a change watcher, a current
 /// directory) writes nothing, so the holders of a directory event's own
 /// path are no more measured than those of its parents. The
-/// metadata query opens nothing exclusively.
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+/// metadata query opens nothing exclusively. On Windows a file's holders
+/// are chosen with what the ETW session saw of each (`choose_holder`).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn holder_is_inferred(path: &Path) -> bool {
     path.is_dir()
 }
@@ -424,12 +478,25 @@ impl FimWatcher {
                 .context("Failed to spawn FIM hash worker")?,
         );
         #[cfg(target_os = "windows")]
-        let (attribution_tx, attribution_rx) =
+        let (sensitive_attribution_tx, sensitive_attribution_rx) =
             std::sync::mpsc::sync_channel(FIM_ATTRIBUTION_WORK_QUEUE_CAPACITY);
         #[cfg(target_os = "windows")]
+        let (other_attribution_tx, other_attribution_rx) =
+            std::sync::mpsc::sync_channel(FIM_ATTRIBUTION_WORK_QUEUE_CAPACITY);
+        #[cfg(target_os = "windows")]
+        let attribution_tx = AttributionSender {
+            sensitive: sensitive_attribution_tx,
+            other: other_attribution_tx,
+        };
+        #[cfg(target_os = "windows")]
         let attribution_worker = Some(
-            spawn_fim_attribution_worker(store.clone(), running.clone(), attribution_rx)
-                .context("Failed to spawn FIM attribution worker")?,
+            spawn_fim_attribution_worker(
+                store.clone(),
+                running.clone(),
+                sensitive_attribution_rx,
+                other_attribution_rx,
+            )
+            .context("Failed to spawn FIM attribution worker")?,
         );
 
         #[cfg(target_os = "linux")]
@@ -1441,10 +1508,83 @@ fn process_fim_hash_work_item(store: &FimEventStore, hash_work: FimHashWorkItem)
     true
 }
 
-/// A temp event still missing its writer, to look up again in the ETW table
-/// once the kernel event has been delivered. Map lookups only: the file is
-/// never opened (see `best_effort_process_attribution`, tier 3).
+/// Where an event's actor came from when its notification was handled.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Answered {
+    /// No actor, or a guess: a holder still to be settled, the holder of a
+    /// parent directory.
+    #[default]
+    Nothing,
+    /// The path cache (Tier 2): the name an earlier probe gave the path,
+    /// with no record of this event's operation behind it.
+    Cache,
+    /// An ETW record (Tier 1), with the kernel time of its operation
+    /// (Unix milliseconds).
+    Record(u64),
+}
+
+/// A process, with the image it ran when it was looked at: one that held
+/// the file when it was probed, or one that closed it.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Holder {
+    pid: u32,
+    name: Option<String>,
+    path: Option<String>,
+}
+
+/// What the file monitor knew when it handled an event on Windows, for the
+/// deferred lookup: where its answer came from, and the processes holding
+/// the file when it probed it, the writer still to be chosen among them.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct NotifyAnswer {
+    answered: Answered,
+    holders: Vec<Holder>,
+}
+
 #[cfg(target_os = "windows")]
+thread_local! {
+    /// The notify thread's answers, by path, between the attribution of an
+    /// event (`best_effort_process_attribution`) and the queuing of its
+    /// deferred lookup (`fim_attribution_work_item_for_event`), both on the
+    /// notify thread.
+    static NOTIFY_ANSWERS: std::cell::RefCell<std::collections::HashMap<String, NotifyAnswer>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+#[cfg(target_os = "windows")]
+fn stash_notify_answer(path: &str, answer: NotifyAnswer) {
+    NOTIFY_ANSWERS.with(|answers| {
+        let mut answers = answers.borrow_mut();
+        // Bounded: an answer is taken right after it is stashed.
+        if answers.len() >= 1_024 {
+            answers.clear();
+        }
+        answers.insert(path.to_string(), answer);
+    });
+}
+
+#[cfg(target_os = "windows")]
+fn take_notify_answer(path: &str) -> NotifyAnswer {
+    NOTIFY_ANSWERS.with(|answers| answers.borrow_mut().remove(path).unwrap_or_default())
+}
+
+/// Forget what an earlier event of `path` left: an answer is for the event
+/// being attributed now, and an event dropped before its lookup was queued
+/// never took its own.
+#[cfg(target_os = "windows")]
+fn clear_notify_answer(path: &str) {
+    NOTIFY_ANSWERS.with(|answers| {
+        answers.borrow_mut().remove(path);
+    });
+}
+
+/// An event to look up again in the ETW tables once the session has
+/// delivered everything up to it. Map lookups only: the file is never opened
+/// (see `best_effort_process_attribution`, tier 3).
+#[cfg(any(target_os = "windows", test))]
 #[derive(Debug)]
 struct FimAttributionWorkItem {
     uid: String,
@@ -1452,19 +1592,65 @@ struct FimAttributionWorkItem {
     /// Which table answers: the writers, or who deleted or renamed it.
     kind: AttributionKind,
     attempt: usize,
+    /// When it was queued: each attempt is due a fixed time after it
+    /// (`FIM_ATTRIBUTION_RETRY_DELAYS_MS`).
+    queued_at: std::time::Instant,
     ready_at: std::time::Instant,
+    /// When the event was handled (Unix milliseconds): the operation behind
+    /// it is the record nearest before it, never one after it. The holders
+    /// were listed then.
+    event_ms: u64,
+    /// Where the event's actor came from when it was handled: a record is
+    /// read again (the event's own may have been on its way), a cached name
+    /// gives way to a record.
+    answered: Answered,
+    /// The processes that held the file when it was probed, the writer to
+    /// choose among them once the session has delivered their operations.
+    holders: Vec<Holder>,
+    /// A sensitive write: its holders, or failing them the process that
+    /// closed the file last, are settled once the session has delivered
+    /// past the event, or at the last attempt.
+    sensitive: bool,
+    /// Settled already.
+    settled: bool,
+    /// The holder named its measured writer before the last attempt, read
+    /// again then.
+    settled_measured: Option<u32>,
 }
 
-/// An event without its actor yet, to look up again in the ETW tables:
-/// a temp write (sensitive writes keep their drain-time probes), or a delete
-/// or rename, sensitive or not, whose actor is in the namespace table or
-/// nowhere (no probe can stand in for it).
-#[cfg(target_os = "windows")]
-fn fim_attribution_work_item_for_event(
+/// Which ETW table an event asks once the session has delivered everything
+/// up to it: `None` when no session runs or when no table records its kind.
+///
+/// - A write under a temp root or to a sensitive file whose writer is
+///   missing or only guessed (`writer_inferred`: a holder of the file or of
+///   a parent) asks the writers. The notification is usually handled before
+///   the write's record arrives, and the record replaces the guess
+///   (`FimEventStore::attribute_measured_actor`). Until 2.3.4 a sensitive
+///   write kept whatever the holder probe found when the notification was
+///   handled, and the process holding a store just replaced is often an
+///   antivirus engine scanning it.
+/// - An event answered from a record asks again, whatever the record's age:
+///   the event's own operation may not have been delivered yet, and the
+///   record read then was the previous operation of the path (another
+///   process writing a store a fraction of a second after its owner saved it
+///   read as the owner). A nearer record replaces the answer
+///   (`FimEventStore::supersede_actor`).
+/// - An event answered from the path cache asks too: the cache holds the
+///   name an earlier probe gave the path, and a record of this event's own
+///   write replaces it.
+/// - A delete or a rename, sensitive or not, asks the namespace table: its
+///   actor is there or nowhere, no probe can stand in for it.
+#[cfg(any(target_os = "windows", test))]
+fn deferred_lookup_kind(
     event: &FimEvent,
     etw_available: bool,
-) -> Option<FimAttributionWorkItem> {
-    if !etw_available || event.process_name.is_some() || event.process_path.is_some() {
+    answer: &NotifyAnswer,
+) -> Option<AttributionKind> {
+    if !etw_available {
+        return None;
+    }
+    let measured = !process_attribution_missing(event) && !event.writer_inferred;
+    if measured && answer.answered == Answered::Nothing {
         return None;
     }
     let path = Path::new(&event.path);
@@ -1474,30 +1660,62 @@ fn fim_attribution_work_item_for_event(
             kernel_lookup_eligible(path, event.is_sensitive, event.event_type, etw_available)
         }
         AttributionKind::Writer => {
-            !event.is_sensitive && should_attempt_process_attribution(path, false, event.event_type)
+            should_attempt_process_attribution(path, event.is_sensitive, event.event_type)
         }
     };
-    if !queue {
-        return None;
-    }
+    queue.then_some(kind)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn fim_attribution_work_item(
+    event: &FimEvent,
+    etw_available: bool,
+    answer: NotifyAnswer,
+) -> Option<FimAttributionWorkItem> {
+    let kind = deferred_lookup_kind(event, etw_available, &answer)?;
+    let queued_at = std::time::Instant::now();
     Some(FimAttributionWorkItem {
         uid: event.uid.clone(),
         path: event.path.clone(),
         kind,
         attempt: 0,
-        ready_at: std::time::Instant::now()
-            + std::time::Duration::from_millis(FIM_ATTRIBUTION_RETRY_DELAYS_MS[0]),
+        queued_at,
+        ready_at: queued_at + std::time::Duration::from_millis(FIM_ATTRIBUTION_RETRY_DELAYS_MS[0]),
+        event_ms: event_time_ms(event.timestamp),
+        answered: answer.answered,
+        holders: answer.holders,
+        sensitive: event.is_sensitive,
+        settled: false,
+        settled_measured: None,
     })
 }
 
 #[cfg(target_os = "windows")]
-fn queue_fim_attribution_work(
-    tx: &std::sync::mpsc::SyncSender<FimAttributionWorkItem>,
-    work: FimAttributionWorkItem,
-) {
-    match tx.try_send(work) {
+fn fim_attribution_work_item_for_event(
+    event: &FimEvent,
+    etw_available: bool,
+) -> Option<FimAttributionWorkItem> {
+    fim_attribution_work_item(event, etw_available, take_notify_answer(&event.path))
+}
+
+/// The notify thread's side of the deferred lookups: a channel for
+/// sensitive events and one for the rest, so a burst of temp events never
+/// fills the one a sensitive event needs.
+#[cfg(target_os = "windows")]
+#[derive(Clone)]
+struct AttributionSender {
+    sensitive: std::sync::mpsc::SyncSender<FimAttributionWorkItem>,
+    other: std::sync::mpsc::SyncSender<FimAttributionWorkItem>,
+}
+
+#[cfg(target_os = "windows")]
+fn queue_fim_attribution_work(tx: &AttributionSender, work: FimAttributionWorkItem) {
+    let sensitive = work.sensitive;
+    let channel = if sensitive { &tx.sensitive } else { &tx.other };
+    match channel.try_send(work) {
         Ok(()) => {}
         Err(std::sync::mpsc::TrySendError::Full(_)) => {
+            note_deferred_lookup_dropped(sensitive);
             debug!("FIM: dropping deferred attribution work item because queue is full");
         }
         Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
@@ -1506,78 +1724,681 @@ fn queue_fim_attribution_work(
     }
 }
 
-/// Looks the item up in the ETW table: `None` when it is done (attributed,
-/// or out of attempts), the item to try again later otherwise.
+/// Deferred lookups dropped because their queue was full, since the process
+/// started: sensitive events and the rest (temp events, deletes, renames).
+/// A dropped event keeps the actor it had when its notification was
+/// handled.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct DeferredAttributionDrops {
+    pub sensitive: u64,
+    pub other: u64,
+}
+
+#[cfg(any(target_os = "windows", test))]
+static DEFERRED_DROPPED_SENSITIVE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+#[cfg(any(target_os = "windows", test))]
+static DEFERRED_DROPPED_OTHER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(any(target_os = "windows", test))]
+fn note_deferred_lookup_dropped(sensitive: bool) {
+    let counter = if sensitive {
+        &DEFERRED_DROPPED_SENSITIVE
+    } else {
+        &DEFERRED_DROPPED_OTHER
+    };
+    counter.fetch_add(1, Ordering::Relaxed);
+}
+
+/// What the Windows file monitor's attribution dropped since the process
+/// started: deferred lookups past their queue ([`DeferredAttributionDrops`]),
+/// and files whose objects the ETW access record's bound dropped
+/// (`l7_etw::file_access_evictions`). A dropped sensitive lookup leaves the
+/// event with the answer it had when its notification was handled; a
+/// dropped sensitive file's holders read as guesses for the moments it
+/// covered. Zeros elsewhere. Carried to the core with the monitor's status.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FimAttributionCounters {
+    pub deferred_dropped_sensitive: u64,
+    pub deferred_dropped_other: u64,
+    pub access_evicted_sensitive: u64,
+    pub access_evicted_other: u64,
+}
+
+/// [`FimAttributionCounters`] now.
+pub fn attribution_counters() -> FimAttributionCounters {
+    let drops = deferred_attribution_drops();
+    let (access_evicted_sensitive, access_evicted_other) = crate::l7_etw::file_access_evictions();
+    FimAttributionCounters {
+        deferred_dropped_sensitive: drops.sensitive,
+        deferred_dropped_other: drops.other,
+        access_evicted_sensitive,
+        access_evicted_other,
+    }
+}
+
+/// The deferred lookups the Windows file monitor dropped since the process
+/// started ([`DeferredAttributionDrops`]); zero elsewhere.
+pub fn deferred_attribution_drops() -> DeferredAttributionDrops {
+    #[cfg(any(target_os = "windows", test))]
+    {
+        DeferredAttributionDrops {
+            sensitive: DEFERRED_DROPPED_SENSITIVE.load(Ordering::Relaxed),
+            other: DEFERRED_DROPPED_OTHER.load(Ordering::Relaxed),
+        }
+    }
+    #[cfg(not(any(target_os = "windows", test)))]
+    {
+        DeferredAttributionDrops::default()
+    }
+}
+
+/// What a deferred lookup does with the record it found.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeferredOutcome {
+    /// The event has no actor or a guessed one: the record is its measured
+    /// actor.
+    Attribute,
+    /// The event was answered from an older record, or from the path cache:
+    /// this record is nearer to the event, delivered since.
+    Supersede,
+    /// Nothing nearer than the event's answer.
+    Keep,
+    /// No record yet.
+    Retry,
+}
+
+/// The outcome of a deferred lookup that found a record of `found_at_ms`
+/// for an event answered as `answered`. The lookup itself refuses every
+/// record after the event.
+#[cfg(any(target_os = "windows", test))]
+fn deferred_outcome(found_at_ms: Option<u64>, answered: Answered) -> DeferredOutcome {
+    match (found_at_ms, answered) {
+        (None, _) => DeferredOutcome::Retry,
+        (Some(_), Answered::Nothing) => DeferredOutcome::Attribute,
+        (Some(_), Answered::Cache) => DeferredOutcome::Supersede,
+        (Some(found), Answered::Record(answered)) if found > answered => DeferredOutcome::Supersede,
+        (Some(_), Answered::Record(_)) => DeferredOutcome::Keep,
+    }
+}
+
+/// The process the file monitor names among those holding a file, and
+/// whether as a guess. `through_anothers_object(pid)` is the ETW session's
+/// view (`l7_etw::holder_through_anothers_object`): `Some(true)` when every
+/// operation it saw the process make on the file went through a file object
+/// another process used first, after that object's last handle closed;
+/// `Some(false)` when the process opened or first used an object of the
+/// file, used one through a handle, or was never seen operating on the file
+/// (a handle older than the session); `None` when no session runs.
+///
+/// The first holder that does not hold the file through another's object is
+/// named, as a measured writer: released code measured it, and so does
+/// this. Only when every holder holds it that way (an antivirus engine's
+/// filter scanning the file through the writer's object) is the first one
+/// named, as a guess. The order in which the file system lists the holders
+/// does not decide: an engine listed before the owner no longer hides it. A
+/// directory's holders are always guesses.
+#[cfg(any(target_os = "windows", test))]
+fn choose_holder(
+    holders: &[u32],
+    is_dir: bool,
+    through_anothers_object: impl Fn(u32) -> Option<bool>,
+) -> Option<(u32, bool)> {
+    let first = *holders.first()?;
+    if is_dir {
+        return Some((first, true));
+    }
+    if let Some(&measured) = holders
+        .iter()
+        .find(|pid| through_anothers_object(**pid) != Some(true))
+    {
+        return Some((measured, false));
+    }
+    Some((first, true))
+}
+
+/// What Tier 3 reports when the notification is handled.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NotifiedHolder {
+    pid: u32,
+    inferred: bool,
+    /// The holder is settled by the deferred lookup (`choose_holder`), once
+    /// the session has delivered what each holder did; not cached.
+    settle_later: bool,
+}
+
+/// Tier 3's answer for a file whose holders are `holders`: while the ETW
+/// session runs, the first holder stands as a guess until the deferred
+/// lookup settles it; without a session, or for a directory, it is decided
+/// here as before (`choose_holder` with nothing seen).
+#[cfg(any(target_os = "windows", test))]
+fn holder_at_notification(
+    holders: &[u32],
+    is_dir: bool,
+    etw_running: bool,
+) -> Option<NotifiedHolder> {
+    if etw_running && !is_dir {
+        return holders.first().map(|pid| NotifiedHolder {
+            pid: *pid,
+            inferred: true,
+            settle_later: true,
+        });
+    }
+    choose_holder(holders, is_dir, |_| None).map(|(pid, inferred)| NotifiedHolder {
+        pid,
+        inferred,
+        settle_later: false,
+    })
+}
+
+/// The lookups a deferred attribution reads (injected for the tests).
+#[cfg(any(target_os = "windows", test))]
+struct DeferredLookups<'a> {
+    /// The ETW record behind an event of this kind on this path at this
+    /// time.
+    record: &'a dyn Fn(&str, AttributionKind, u64) -> Option<crate::l7_etw::EtwActor>,
+    /// The session's view of a holder of the path at this time
+    /// (`choose_holder`).
+    through_anothers_object: &'a dyn Fn(&str, u32, u64) -> Option<bool>,
+    /// The process that closed its last handle to the path nearest before
+    /// this time, with the image it ran then, and whether the session
+    /// vouches for its close as the one that raised the event, after the
+    /// record of the third argument (`l7_etw::file_closer_before`).
+    closer: &'a dyn Fn(&str, u64, Option<u64>) -> Option<(Holder, bool)>,
+    /// Whether the session's access record forgot the path around this
+    /// time: its bound dropped the file's objects
+    /// (`l7_etw::file_access_forgot`).
+    forgot: &'a dyn Fn(&str, u64) -> bool,
+    /// Up to when the session has delivered every operation
+    /// (`l7_etw::delivered_through_ms`).
+    delivered_through: &'a dyn Fn() -> Option<u64>,
+    /// A process's name and path.
+    process: &'a dyn Fn(u32) -> (Option<String>, Option<String>),
+    /// Keeps a holder named as a measured writer in the path cache (Tier 2),
+    /// as Tier 3 did when it decided at once.
+    remember: &'a dyn Fn(&str, &Option<String>, &Option<String>),
+    /// Drops what the path cache holds for the path.
+    forget: &'a dyn Fn(&str),
+}
+
+/// How often a sensitive write whose writer is still to be settled is
+/// looked at again, between the first attempt and the last, while the
+/// session has not delivered past it.
+#[cfg(any(target_os = "windows", test))]
+const FIM_SETTLE_RECHECK_MS: u64 = 1_000;
+
+/// Looks the item up: `None` when it is done, the item to try again later
+/// otherwise. A record is a measurement: it fills a missing actor, replaces
+/// a guessed one and a cached name, and replaces an answer read from a
+/// record only when it is nearer to the event.
+///
+/// A sensitive write is settled once the session has delivered past the
+/// event, so that what it says about the file around the event is complete
+/// (on an idle host its buffers go out once a second, and an operation can
+/// be read more than two seconds after it happened), or at the last attempt
+/// with what is there ([`settle_writer`]). A holder named the measured
+/// writer before the last attempt is read again then
+/// ([`revise_settled_holder`]).
+#[cfg(any(target_os = "windows", test))]
+fn process_work_item_with(
+    store: &FimEventStore,
+    mut work: FimAttributionWorkItem,
+    lookups: &DeferredLookups<'_>,
+) -> Option<FimAttributionWorkItem> {
+    let last = work.attempt + 1 >= FIM_ATTRIBUTION_RETRY_DELAYS_MS.len();
+    let settles = work.sensitive && work.kind == AttributionKind::Writer;
+    // The session has delivered every operation up to the event: no nearer
+    // record can arrive, and what the access record says is complete.
+    let delivered =
+        crate::etw_fileio_payload::delivered_past((lookups.delivered_through)(), work.event_ms);
+    let found = (lookups.record)(&work.path, work.kind, work.event_ms);
+    let outcome = deferred_outcome(found.as_ref().map(|actor| actor.at_ms), work.answered);
+    let record_pid = found.as_ref().map(|actor| actor.pid);
+    match (outcome, found) {
+        (DeferredOutcome::Attribute | DeferredOutcome::Supersede, Some(actor)) => {
+            let at_ms = actor.at_ms;
+            if outcome == DeferredOutcome::Attribute {
+                store.attribute_measured_actor(
+                    &work.uid,
+                    actor.process_name,
+                    actor.process_path,
+                    actor.pid,
+                );
+            } else {
+                store.supersede_actor(&work.uid, actor.process_name, actor.process_path, actor.pid);
+            }
+            // A record from within the delivery window is the event's own
+            // write once the session has delivered past the event (a
+            // sensitive write's own record can be read more than two
+            // seconds after it, and a nearer one replaces this one). An
+            // older one may be the previous write of the path, the event's
+            // own having left none: the process whose close raised the
+            // notification may answer instead (`settle_writer`).
+            let provisional =
+                crate::etw_fileio_payload::answer_is_provisional(at_ms, work.event_ms);
+            if !settles || work.settled || (!provisional && (delivered || last)) {
+                return None;
+            }
+            work.answered = Answered::Record(at_ms);
+        }
+        (DeferredOutcome::Keep, _) => {
+            // The record that answered is still the nearest before the
+            // event. One from within the delivery window is the event's
+            // own, or all the session will give, once the session has
+            // delivered past the event (for a temp write, at the first
+            // attempt); an older one is looked for once more, and the
+            // closer may answer instead.
+            if let Answered::Record(at_ms) = work.answered {
+                if !crate::etw_fileio_payload::answer_is_provisional(at_ms, work.event_ms)
+                    && (!settles || delivered || last)
+                {
+                    return None;
+                }
+            }
+        }
+        _ => {}
+    }
+    if settles {
+        if !work.settled && (delivered || last) {
+            work.settled = true;
+            settle_writer(store, &mut work, record_pid, lookups);
+        } else if last {
+            revise_settled_holder(store, &mut work, lookups);
+        }
+        if !work.settled && !last {
+            // Not delivered yet: again in a second, until the last attempt.
+            let last_at = work.queued_at
+                + std::time::Duration::from_millis(
+                    FIM_ATTRIBUTION_RETRY_DELAYS_MS[FIM_ATTRIBUTION_RETRY_DELAYS_MS.len() - 1],
+                );
+            let recheck =
+                std::time::Instant::now() + std::time::Duration::from_millis(FIM_SETTLE_RECHECK_MS);
+            if recheck < last_at {
+                return Some(FimAttributionWorkItem {
+                    ready_at: recheck,
+                    ..work
+                });
+            }
+        }
+    }
+    let (attempt, after_ms) = next_attribution_attempt(work.attempt)?;
+    Some(FimAttributionWorkItem {
+        attempt,
+        ready_at: work.queued_at + std::time::Duration::from_millis(after_ms),
+        ..work
+    })
+}
+
+/// The image a holder ran when the file was probed, else what the process
+/// table says now: a process that has exited since is still named.
+#[cfg(any(target_os = "windows", test))]
+fn holder_image(holders: &[Holder], pid: u32, lookups: &DeferredLookups<'_>) -> Holder {
+    match holders.iter().find(|holder| holder.pid == pid) {
+        Some(holder) if holder.name.is_some() || holder.path.is_some() => holder.clone(),
+        _ => {
+            let (name, path) = (lookups.process)(pid);
+            Holder { pid, name, path }
+        }
+    }
+}
+
+/// Settles the writer of a sensitive write that no record within the
+/// delivery window explains:
+///
+/// - the holder that holds the file through an object of its own, or that
+///   the session never saw, is its measured writer (`choose_holder`);
+/// - otherwise the process whose close raised the notification
+///   ([`name_closer`]);
+/// - failing that, the first holder, as a guess.
+#[cfg(any(target_os = "windows", test))]
+fn settle_writer(
+    store: &FimEventStore,
+    work: &mut FimAttributionWorkItem,
+    record_pid: Option<u32>,
+    lookups: &DeferredLookups<'_>,
+) {
+    let (path, at_ms) = (work.path.clone(), work.event_ms);
+    let pids: Vec<u32> = work.holders.iter().map(|holder| holder.pid).collect();
+    let chosen = choose_holder(&pids, false, |pid| {
+        (lookups.through_anothers_object)(&path, pid, at_ms)
+    });
+    match chosen {
+        Some((pid, false)) => {
+            let holder = holder_image(&work.holders, pid, lookups);
+            if holder.name.is_some() || holder.path.is_some() {
+                (lookups.remember)(&work.path, &holder.name, &holder.path);
+            }
+            if store.settle_holder(&work.uid, holder.name, holder.path, pid, false) {
+                work.settled_measured = Some(pid);
+            }
+        }
+        guess => {
+            let first = guess.map(|(pid, _)| holder_image(&work.holders, pid, lookups));
+            name_closer(store, work, record_pid, first, lookups);
+        }
+    }
+}
+
+/// No holder holds the file through an object of its own. An in-place
+/// write is notified when the handle that made it closes, so the process
+/// whose close came nearest before the notification is named
+/// (`l7_etw::file_closer_before`):
+///
+/// - measured, when the session vouches for its close as the one that
+///   raised the notification: it came after the record that answered the
+///   event, no other process closed the file since, and nobody operated on
+///   the file through a handle after it. It replaces what the event had: a
+///   guess, a cached name, or a record older than the delivery window (the
+///   previous write of the path: the event's own, through a handle older
+///   than the session or a mapped view, left none).
+/// - as a guess otherwise. It replaces a guess, and such a record when it
+///   is another process's: the record no longer stands for the event, and
+///   nothing the session saw vouches for either. A cached name stays.
+///
+/// Without a closer, a record stays and a guess becomes `first`, the first
+/// holder, as a guess. A record stays measured only while the session's
+/// access record holds the file around the event: one that forgot it (its
+/// bound) shows no closer whoever closed it, and the record is then kept
+/// as a guess: a burst of files that pushed the store out during the
+/// settle turned a mapped write after another process's save into that
+/// process's, measured.
+#[cfg(any(target_os = "windows", test))]
+fn name_closer(
+    store: &FimEventStore,
+    work: &FimAttributionWorkItem,
+    record_pid: Option<u32>,
+    first: Option<Holder>,
+    lookups: &DeferredLookups<'_>,
+) {
+    let after_ms = match work.answered {
+        Answered::Record(at_ms) => Some(at_ms),
+        Answered::Nothing | Answered::Cache => None,
+    };
+    match (
+        (lookups.closer)(&work.path, work.event_ms, after_ms),
+        work.answered,
+    ) {
+        // The record's own process closed it: the record stands.
+        (Some((closer, _)), Answered::Record(_)) if record_pid == Some(closer.pid) => {}
+        (Some((closer, true)), _) => {
+            store.name_closer(&work.uid, closer.name, closer.path, closer.pid, true);
+        }
+        (Some((closer, false)), Answered::Record(_)) => {
+            store.name_closer(&work.uid, closer.name, closer.path, closer.pid, false);
+        }
+        (Some((closer, false)), _) => {
+            store.infer_writer(&work.uid, closer.name, closer.path, closer.pid);
+        }
+        (None, Answered::Record(_)) if (lookups.forgot)(&work.path, work.event_ms) => {
+            store.doubt_actor(&work.uid);
+        }
+        (None, _) => {
+            if let Some(holder) = first {
+                store.infer_writer(&work.uid, holder.name, holder.path, holder.pid);
+            }
+        }
+    }
+}
+
+/// At the last attempt, the holder named the measured writer at an earlier
+/// one is read again. One the session now shows holding the file only
+/// through another process's object (its operations were read after the
+/// first reading) is not the writer: the writer is settled again without
+/// it. A user-mode writer never reads that way later (it operates through a
+/// handle of its own), so this direction hides none.
+#[cfg(any(target_os = "windows", test))]
+fn revise_settled_holder(
+    store: &FimEventStore,
+    work: &mut FimAttributionWorkItem,
+    lookups: &DeferredLookups<'_>,
+) {
+    let Some(named) = work.settled_measured else {
+        return;
+    };
+    let (path, at_ms) = (work.path.clone(), work.event_ms);
+    if (lookups.through_anothers_object)(&path, named, at_ms) != Some(true) {
+        return;
+    }
+    work.settled_measured = None;
+    (lookups.forget)(&work.path);
+    let pids: Vec<u32> = work.holders.iter().map(|holder| holder.pid).collect();
+    let chosen = choose_holder(&pids, false, |pid| {
+        (lookups.through_anothers_object)(&path, pid, at_ms)
+    });
+    let (holder, inferred) = match chosen {
+        Some((pid, false)) => {
+            let holder = holder_image(&work.holders, pid, lookups);
+            if holder.name.is_some() || holder.path.is_some() {
+                (lookups.remember)(&work.path, &holder.name, &holder.path);
+            }
+            (holder, false)
+        }
+        guess => match (lookups.closer)(&path, at_ms, None) {
+            Some((closer, measured)) => (closer, !measured),
+            None => match guess {
+                Some((pid, _)) => (holder_image(&work.holders, pid, lookups), true),
+                None => return,
+            },
+        },
+    };
+    store.revise_holder(
+        &work.uid,
+        named,
+        holder.name,
+        holder.path,
+        holder.pid,
+        inferred,
+    );
+}
+
 #[cfg(target_os = "windows")]
 fn process_fim_attribution_work_item(
     store: &FimEventStore,
     work: FimAttributionWorkItem,
 ) -> Option<FimAttributionWorkItem> {
-    if let Some((pid, name, proc_path)) = kernel_table_attribution_for(&work.path, work.kind) {
-        store.update_process_attribution(&work.uid, Some(name), Some(proc_path), Some(pid), false);
-        return None;
-    }
-    let (attempt, delay_ms) = next_attribution_retry(work.attempt)?;
-    Some(FimAttributionWorkItem {
-        attempt,
-        ready_at: std::time::Instant::now() + std::time::Duration::from_millis(delay_ms),
-        ..work
-    })
+    let record =
+        |path: &str, kind: AttributionKind, event_ms: u64| etw_table_actor(path, kind, event_ms);
+    let through_anothers_object = |path: &str, pid: u32, at_ms: u64| {
+        crate::l7_etw::holder_through_anothers_object(path, pid, at_ms)
+    };
+    let closer = |path: &str, at_ms: u64, after_ms: Option<u64>| {
+        crate::l7_etw::file_closer_before(path, at_ms, after_ms).map(|closer| {
+            (
+                Holder {
+                    pid: closer.actor.pid,
+                    name: Some(closer.actor.process_name).filter(|name| !name.is_empty()),
+                    path: Some(closer.actor.process_path).filter(|path| !path.is_empty()),
+                },
+                closer.measured,
+            )
+        })
+    };
+    let forgot = crate::l7_etw::file_access_forgot;
+    let delivered_through = crate::l7_etw::delivered_through_ms;
+    let process = |pid: u32| lookup_process_details(pid, None);
+    let remember = |path: &str, name: &Option<String>, process_path: &Option<String>| {
+        cache_attribution(path, name, process_path, false)
+    };
+    let forget = |path: &str| {
+        FIM_ATTRIBUTION_CACHE.remove(path);
+    };
+    process_work_item_with(
+        store,
+        work,
+        &DeferredLookups {
+            record: &record,
+            through_anothers_object: &through_anothers_object,
+            closer: &closer,
+            forgot: &forgot,
+            delivered_through: &delivered_through,
+            process: &process,
+            remember: &remember,
+            forget: &forget,
+        },
+    )
 }
 
-/// The attempt after `attempt` and how long to wait for it, `None` when the
-/// schedule is exhausted.
-#[cfg(target_os = "windows")]
-fn next_attribution_retry(attempt: usize) -> Option<(usize, u64)> {
+/// The attempt after `attempt` and when it is due, in milliseconds after
+/// the item was queued; `None` when the schedule is exhausted.
+#[cfg(any(target_os = "windows", test))]
+fn next_attribution_attempt(attempt: usize) -> Option<(usize, u64)> {
     let next = attempt + 1;
-    let at = *FIM_ATTRIBUTION_RETRY_DELAYS_MS.get(next)?;
-    Some((
-        next,
-        at.saturating_sub(FIM_ATTRIBUTION_RETRY_DELAYS_MS[attempt]),
-    ))
+    FIM_ATTRIBUTION_RETRY_DELAYS_MS
+        .get(next)
+        .map(|after_ms| (next, *after_ms))
+}
+
+/// How many deferred lookups of one kind (sensitive, the rest) the worker
+/// keeps: about eight seconds of a build's temp churn.
+#[cfg(any(target_os = "windows", test))]
+const FIM_ATTRIBUTION_PENDING_MAX: usize = 16_384;
+
+/// A deferred lookup waiting for its time.
+#[cfg(any(target_os = "windows", test))]
+struct Deferred {
+    seq: u64,
+    work: FimAttributionWorkItem,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl PartialEq for Deferred {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl Eq for Deferred {}
+
+#[cfg(any(target_os = "windows", test))]
+impl PartialOrd for Deferred {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Reversed, for a min-heap: the earliest due first, then the first queued.
+#[cfg(any(target_os = "windows", test))]
+impl Ord for Deferred {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (other.work.ready_at, other.seq).cmp(&(self.work.ready_at, self.seq))
+    }
+}
+
+/// The worker's deferred lookups, by when each is due: a heap per kind, so
+/// taking the next one costs a logarithm of the queue, not a scan of it (a
+/// build's temp churn queues thousands a second). A sensitive lookup that is
+/// due goes before any other, and a full queue of temp lookups never takes a
+/// sensitive one's place. What does not fit is dropped and counted.
+#[cfg(any(target_os = "windows", test))]
+struct DeferredQueue {
+    sensitive: std::collections::BinaryHeap<Deferred>,
+    other: std::collections::BinaryHeap<Deferred>,
+    capacity: usize,
+    seq: u64,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl DeferredQueue {
+    fn new(capacity: usize) -> Self {
+        Self {
+            sensitive: std::collections::BinaryHeap::new(),
+            other: std::collections::BinaryHeap::new(),
+            capacity,
+            seq: 0,
+        }
+    }
+
+    /// Queue `work`; `false` (counted) when its kind's queue is full.
+    fn push(&mut self, work: FimAttributionWorkItem) -> bool {
+        let sensitive = work.sensitive;
+        let heap = if sensitive {
+            &mut self.sensitive
+        } else {
+            &mut self.other
+        };
+        if heap.len() >= self.capacity {
+            note_deferred_lookup_dropped(sensitive);
+            return false;
+        }
+        self.seq += 1;
+        heap.push(Deferred {
+            seq: self.seq,
+            work,
+        });
+        true
+    }
+
+    /// The next lookup due by `now`: a sensitive one first.
+    fn pop_due(&mut self, now: std::time::Instant) -> Option<FimAttributionWorkItem> {
+        for heap in [&mut self.sensitive, &mut self.other] {
+            if heap.peek().is_some_and(|next| next.work.ready_at <= now) {
+                return heap.pop().map(|deferred| deferred.work);
+            }
+        }
+        None
+    }
+
+    /// When the next lookup is due.
+    fn next_due(&self) -> Option<std::time::Instant> {
+        [&self.sensitive, &self.other]
+            .into_iter()
+            .filter_map(|heap| heap.peek().map(|next| next.work.ready_at))
+            .min()
+    }
+
+    fn len(&self) -> usize {
+        self.sensitive.len() + self.other.len()
+    }
 }
 
 #[cfg(target_os = "windows")]
 fn spawn_fim_attribution_worker(
     store: Arc<FimEventStore>,
     running: Arc<AtomicBool>,
-    rx: std::sync::mpsc::Receiver<FimAttributionWorkItem>,
+    sensitive_rx: std::sync::mpsc::Receiver<FimAttributionWorkItem>,
+    other_rx: std::sync::mpsc::Receiver<FimAttributionWorkItem>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("fim-attribution-worker".into())
         .spawn(move || {
-            let mut pending: Vec<FimAttributionWorkItem> = Vec::new();
+            let mut pending = DeferredQueue::new(FIM_ATTRIBUTION_PENDING_MAX);
             while running.load(Ordering::SeqCst) {
-                while let Ok(work) = rx.try_recv() {
+                // What the notify thread queued, the sensitive channel first.
+                while let Ok(work) = sensitive_rx.try_recv() {
+                    pending.push(work);
+                }
+                while let Ok(work) = other_rx.try_recv() {
                     pending.push(work);
                 }
                 let now = std::time::Instant::now();
-                let next = pending
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, work)| work.ready_at)
-                    .map(|(index, work)| (index, work.ready_at));
-                let wait = match next {
-                    Some((index, ready_at)) if ready_at <= now => {
-                        let work = pending.swap_remove(index);
-                        if let Some(retry) = process_fim_attribution_work_item(&store, work) {
-                            if pending.len() < FIM_ATTRIBUTION_WORK_QUEUE_CAPACITY {
-                                pending.push(retry);
-                            }
-                        }
-                        continue;
+                if let Some(work) = pending.pop_due(now) {
+                    if let Some(retry) = process_fim_attribution_work_item(&store, work) {
+                        pending.push(retry);
                     }
-                    Some((_, ready_at)) => ready_at
-                        .duration_since(now)
-                        .min(std::time::Duration::from_millis(100)),
-                    None => std::time::Duration::from_millis(100),
-                };
-                match rx.recv_timeout(wait) {
-                    Ok(work) => pending.push(work),
+                    continue;
+                }
+                let wait =
+                    pending
+                        .next_due()
+                        .map_or(std::time::Duration::from_millis(100), |due| {
+                            due.saturating_duration_since(now)
+                                .min(std::time::Duration::from_millis(100))
+                        });
+                match sensitive_rx.recv_timeout(wait) {
+                    Ok(work) => {
+                        pending.push(work);
+                    }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
+            debug!(
+                "FIM: deferred attribution worker stopped with {} lookups pending",
+                pending.len()
+            );
         })
 }
 
@@ -1852,31 +2673,55 @@ fn kernel_lookup_eligible(
 fn kernel_table_attribution_for(
     path: &str,
     kind: AttributionKind,
+    event_ms: u64,
 ) -> Option<(u32, String, String)> {
     #[cfg(target_os = "windows")]
-    if kind == AttributionKind::Remover {
-        return crate::l7_etw::get_file_namespace_attribution(path);
+    {
+        etw_table_actor(path, kind, event_ms)
+            .map(|actor| (actor.pid, actor.process_name, actor.process_path))
     }
     #[cfg(not(target_os = "windows"))]
-    let _ = kind;
-    kernel_table_attribution(path)
+    {
+        let _ = (kind, event_ms);
+        kernel_table_attribution(path, event_ms)
+    }
 }
 
-/// Writer of `path` from the kernel-time attribution table of this platform
-/// (ES on macOS, fanotify on Linux, ETW FileIo on Windows): `(pid, name, path)`.
-/// Cheap map lookups only -- no `lsof`, no open-handle query.
+/// The ETW operation behind an event of `kind` on `path` handled at
+/// `event_ms`: the nearest write (or delete, rename) before it, never one
+/// after it (`l7_etw::file_writer_at`).
+#[cfg(target_os = "windows")]
+fn etw_table_actor(
+    path: &str,
+    kind: AttributionKind,
+    event_ms: u64,
+) -> Option<crate::l7_etw::EtwActor> {
+    match kind {
+        AttributionKind::Writer => crate::l7_etw::file_writer_at(path, event_ms),
+        AttributionKind::Remover => crate::l7_etw::file_namespace_actor_at(path, event_ms),
+    }
+}
+
+/// An event's time as the ETW tables compare it (Unix milliseconds).
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-fn kernel_table_attribution(path: &str) -> Option<(u32, String, String)> {
+fn event_time_ms(timestamp: DateTime<Utc>) -> u64 {
+    u64::try_from(timestamp.timestamp_millis()).unwrap_or(0)
+}
+
+/// Writer of `path` from the kernel-time attribution table of macOS (ES) or
+/// Linux (fanotify): `(pid, name, path)`. Those tables keep the latest
+/// writer, so `event_ms` is not consulted; Windows reads its ETW tables at
+/// the event's time (`etw_table_actor`). Cheap map lookups only -- no
+/// `lsof`, no open-handle query.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn kernel_table_attribution(path: &str, event_ms: u64) -> Option<(u32, String, String)> {
+    let _ = event_ms;
     #[cfg(target_os = "macos")]
     if let Some((pid, name, proc_path)) = crate::l7_es::get_file_attribution(path) {
         return Some((pid, name, proc_path));
     }
     #[cfg(all(target_os = "linux", feature = "ebpf"))]
     if let Some((pid, name, proc_path)) = crate::fim_fanotify::get_file_attribution(path) {
-        return Some((pid, name, proc_path));
-    }
-    #[cfg(target_os = "windows")]
-    if let Some((pid, name, proc_path)) = crate::l7_etw::get_file_attribution(path) {
         return Some((pid, name, proc_path));
     }
     #[cfg(all(target_os = "linux", not(feature = "ebpf")))]
@@ -1896,43 +2741,57 @@ fn kernel_table_attribution(path: &str) -> Option<(u32, String, String)> {
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn backfill_temp_events_from_kernel_tables(store: &FimEventStore, max_events: usize) -> usize {
     let removal_measured = removal_actor_measured();
+    let now = Utc::now();
+    let max_age = backfill_max_event_age(crate::l7_etw::is_available());
     // The selection runs in the store's predicate: only the events this
     // backfill will look up are gathered and cloned.
     let candidates: Vec<FimEvent> = store.recent_matching(max_events, |event| {
-        process_attribution_missing(event)
-            && !event.is_sensitive
-            && kernel_lookup_eligible(
-                Path::new(&event.path),
-                false,
-                event.event_type,
-                removal_measured,
-            )
+        temp_backfill_candidate(event, now, max_age, removal_measured)
     });
     if candidates.is_empty() {
         return 0;
     }
     let mut updated = 0;
     for (kind, class) in split_by_attribution_kind(&candidates) {
-        let (path_order, mut uids_by_path) = group_backfill_candidates_by_path(&class);
-        for path in path_order {
-            let Some(uids) = uids_by_path.remove(&path) else {
-                continue;
-            };
-            if let Some((pid, name, proc_path)) = kernel_table_attribution_for(&path, kind) {
-                for uid in &uids {
-                    store.update_process_attribution(
-                        uid,
-                        Some(name.clone()),
-                        Some(proc_path.clone()),
-                        Some(pid),
-                        false,
-                    );
-                    updated += 1;
-                }
+        // Each event asks for the operation behind it, at its own time.
+        for event in &class {
+            let event_ms = event_time_ms(event.timestamp);
+            if let Some((pid, name, proc_path)) =
+                kernel_table_attribution_for(&event.path, kind, event_ms)
+            {
+                store.update_process_attribution(
+                    &event.uid,
+                    Some(name),
+                    Some(proc_path),
+                    Some(pid),
+                    false,
+                );
+                updated += 1;
             }
         }
     }
     updated
+}
+
+/// Whether the kernel-table backfill looks `event` up at `now`: a temp (not
+/// sensitive) event still missing its actor, young enough for the bound
+/// (`backfill_max_event_age`), on a path the tables record.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn temp_backfill_candidate(
+    event: &FimEvent,
+    now: DateTime<Utc>,
+    max_age: Option<chrono::Duration>,
+    removal_measured: bool,
+) -> bool {
+    process_attribution_missing(event)
+        && !event.is_sensitive
+        && backfill_admits(event.timestamp, now, max_age)
+        && kernel_lookup_eligible(
+            Path::new(&event.path),
+            false,
+            event.event_type,
+            removal_measured,
+        )
 }
 
 /// Candidates split by the actor their lookup asks for. One path can carry
@@ -2022,6 +2881,7 @@ fn best_effort_process_attribution(
     event_type: FimEventType,
 ) -> (Option<String>, Option<String>, Option<u32>, bool) {
     let path_str = path.to_string_lossy();
+    clear_notify_answer(&path_str);
 
     // A delete or a rename, while the ETW session runs: the process the
     // kernel saw do it, or nobody. The namespace event is often delivered
@@ -2029,12 +2889,30 @@ fn best_effort_process_attribution(
     // the same table (`FimAttributionWorkItem`). Never the writers, the
     // cache or the path's holders: they name whoever wrote or holds the
     // file, not whoever removed or renamed it.
+    // The operation behind the event is the record nearest before now, never
+    // a later one; an answer from a record older than the delivery window
+    // is read again once the session has caught up (`NotifyAnswer`).
+    let event_ms = event_time_ms(Utc::now());
     if AttributionKind::of(event_type) == AttributionKind::Remover && removal_actor_measured() {
         if !kernel_lookup_eligible(path, is_sensitive, event_type, true) {
             return (None, None, None, false);
         }
-        return match crate::l7_etw::get_file_namespace_attribution(&path_str) {
-            Some((pid, name, proc_path)) => (Some(name), Some(proc_path), Some(pid), false),
+        return match crate::l7_etw::file_namespace_actor_at(&path_str, event_ms) {
+            Some(actor) => {
+                stash_notify_answer(
+                    &path_str,
+                    NotifyAnswer {
+                        answered: Answered::Record(actor.at_ms),
+                        ..NotifyAnswer::default()
+                    },
+                );
+                (
+                    Some(actor.process_name),
+                    Some(actor.process_path),
+                    Some(actor.pid),
+                    false,
+                )
+            }
             None => (None, None, None, false),
         };
     }
@@ -2047,13 +2925,39 @@ fn best_effort_process_attribution(
     // The lookup canonicalizes the path so it matches whichever shape ETW
     // recorded (NT object manager `\Device\HarddiskVolumeN\...` or
     // long-path-prefixed Win32).
-    if let Some((pid, name, proc_path)) = crate::l7_etw::get_file_attribution(&path_str) {
-        return (Some(name), Some(proc_path), Some(pid), false);
+    if let Some(actor) = crate::l7_etw::file_writer_at(&path_str, event_ms) {
+        stash_notify_answer(
+            &path_str,
+            NotifyAnswer {
+                answered: Answered::Record(actor.at_ms),
+                ..NotifyAnswer::default()
+            },
+        );
+        return (
+            Some(actor.process_name),
+            Some(actor.process_path),
+            Some(actor.pid),
+            false,
+        );
     }
 
     // Tier 2: in-memory cache (positive or negative). Path-keyed: it
-    // remembers the binary, not the instance, so no pid.
+    // remembers the binary, not the instance, so no pid. The name is what an
+    // earlier probe gave the path, not a record of this event's write: while
+    // the session runs the event asks the write table again, and a record
+    // replaces it (`Answered::Cache`). Otherwise the process that held a
+    // store ten seconds ago would be the measured writer of whatever
+    // another process writes to it next.
     if let Some((name, proc_path, inferred)) = lookup_cache(&path_str) {
+        if !inferred && (name.is_some() || proc_path.is_some()) {
+            stash_notify_answer(
+                &path_str,
+                NotifyAnswer {
+                    answered: Answered::Cache,
+                    ..NotifyAnswer::default()
+                },
+            );
+        }
         return (name, proc_path, None, inferred);
     }
 
@@ -2072,12 +2976,58 @@ fn best_effort_process_attribution(
     // but misses atomic-rename writers (e.g. Chrome's `LevelDB`/`User Data`
     // pattern, where Chrome writes to `<file>.tmp`, then renames over the
     // real file and immediately closes the handle).
-    if let Some((pid, fallback_name)) = lookup_pid_for_path(path) {
-        let inferred = holder_is_inferred(path);
-        let result = lookup_process_details(pid, fallback_name);
-        if result.0.is_some() || result.1.is_some() {
-            cache_attribution(&path_str, &result.0, &result.1, inferred);
-            return (result.0, result.1, Some(pid), inferred);
+    //
+    // While the ETW session runs, which holder is the writer is decided
+    // once the session has delivered what each did (`choose_holder`, in the
+    // deferred lookup): the process holding a store just written is often
+    // an antivirus engine scanning it through the writer's own file object,
+    // whose operations arrive after this notification. Until then the first
+    // holder stands as a guess; it is not cached. Without a session the
+    // holder is decided here, as before.
+    let holders = lookup_pids_for_path(path);
+    let decided = holder_at_notification(&holders, path.is_dir(), crate::l7_etw::is_available());
+    if let Some(NotifiedHolder {
+        pid,
+        inferred,
+        settle_later,
+    }) = decided
+    {
+        if settle_later {
+            // Every holder's image is read now, in one pass: the one chosen
+            // two seconds from here may have exited by then.
+            let processes = refreshed_processes();
+            let held: Vec<Holder> = holders
+                .iter()
+                .map(|holder| {
+                    let (name, path) = process_details_in(&processes, *holder, None);
+                    Holder {
+                        pid: *holder,
+                        name,
+                        path,
+                    }
+                })
+                .collect();
+            let first = held
+                .iter()
+                .find(|holder| holder.pid == pid)
+                .cloned()
+                .unwrap_or_default();
+            stash_notify_answer(
+                &path_str,
+                NotifyAnswer {
+                    answered: Answered::Nothing,
+                    holders: held,
+                },
+            );
+            if first.name.is_some() || first.path.is_some() {
+                return (first.name, first.path, Some(pid), inferred);
+            }
+        } else {
+            let result = lookup_process_details(pid, None);
+            if result.0.is_some() || result.1.is_some() {
+                cache_attribution(&path_str, &result.0, &result.1, inferred);
+                return (result.0, result.1, Some(pid), inferred);
+            }
         }
     }
 
@@ -2239,13 +3189,27 @@ fn lookup_process_details(
     pid: u32,
     fallback_name: Option<String>,
 ) -> (Option<String>, Option<String>) {
+    process_details_in(&refreshed_processes(), pid, fallback_name)
+}
+
+/// The process table, read now.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn refreshed_processes() -> System {
     let mut system = System::new_with_specifics(
         RefreshKind::nothing().with_processes(ProcessRefreshKind::everything().without_cpu()),
     );
     system.refresh_specifics(
         RefreshKind::nothing().with_processes(ProcessRefreshKind::everything().without_cpu()),
     );
+    system
+}
 
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn process_details_in(
+    system: &System,
+    pid: u32,
+    fallback_name: Option<String>,
+) -> (Option<String>, Option<String>) {
     let process = system.process(Pid::from_u32(pid));
     let process_path = process
         .and_then(|process| process.exe())
@@ -2279,6 +3243,14 @@ fn lookup_process_details(
 /// rstrtmgr.dll.
 #[cfg(target_os = "windows")]
 fn lookup_pid_for_path(path: &Path) -> Option<(u32, Option<String>)> {
+    lookup_pids_for_path(path).first().map(|pid| (*pid, None))
+}
+
+/// Every process the file system lists as holding `path` open, this one
+/// excepted, in the file system's order. Empty when the file cannot be
+/// queried.
+#[cfg(target_os = "windows")]
+fn lookup_pids_for_path(path: &Path) -> Vec<u32> {
     use std::ffi::c_void;
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
@@ -2309,12 +3281,14 @@ fn lookup_pid_for_path(path: &Path) -> Option<(u32, Option<String>)> {
         ) -> i32;
     }
 
-    let file = std::fs::OpenOptions::new()
+    let Ok(file) = std::fs::OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES)
         .share_mode(FILE_SHARE_READ_WRITE_DELETE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)
-        .ok()?;
+    else {
+        return Vec::new();
+    };
 
     // FILE_PROCESS_IDS_USING_FILE_INFORMATION: a ULONG count, then a
     // ULONG_PTR array, which starts at the second pointer-sized slot.
@@ -2340,7 +3314,7 @@ fn lookup_pid_for_path(path: &Path) -> Option<(u32, Option<String>)> {
             continue;
         }
         if status < 0 {
-            return None;
+            return Vec::new();
         }
         break;
     }
@@ -2354,9 +3328,9 @@ fn lookup_pid_for_path(path: &Path) -> Option<(u32, Option<String>)> {
         .skip(1)
         .take(count)
         .copied()
-        .find(|pid| *pid != 0 && *pid != own_pid)
-        .and_then(|pid| u32::try_from(pid).ok())
-        .map(|pid| (pid, None))
+        .filter(|pid| *pid != 0 && *pid != own_pid)
+        .filter_map(|pid| u32::try_from(pid).ok())
+        .collect()
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -2383,8 +3357,9 @@ pub fn backfill_missing_process_attribution(store: &FimEventStore, max_events: u
             continue;
         };
 
-        // Tier 1: kernel-time table (ES on macOS, fanotify on Linux)
-        if let Some((pid, name, proc_path)) = kernel_table_attribution(&path) {
+        // Tier 1: kernel-time table (ES on macOS, fanotify on Linux; they
+        // keep the latest writer, the time is not consulted)
+        if let Some((pid, name, proc_path)) = kernel_table_attribution(&path, u64::MAX) {
             let name = Some(name);
             let proc_path = Some(proc_path);
             cache_attribution(&path, &name, &proc_path, false);
@@ -2456,14 +3431,31 @@ pub fn backfill_missing_process_attribution(store: &FimEventStore, max_events: u
     updated
 }
 
-#[cfg(target_os = "windows")]
-pub fn backfill_missing_process_attribution(store: &FimEventStore, max_events: usize) -> usize {
-    let updated_temp = backfill_temp_events_from_kernel_tables(store, max_events);
-    let candidates: Vec<FimEvent> = store
+/// The sensitive events the Windows drain-time backfill looks up at `now`:
+/// still missing an actor, not deletes, and young enough for the bound while
+/// the ETW session runs (`backfill_max_event_age`).
+#[cfg(any(target_os = "windows", test))]
+fn sensitive_backfill_candidates(
+    store: &FimEventStore,
+    max_events: usize,
+    now: DateTime<Utc>,
+    etw_running: bool,
+) -> Vec<FimEvent> {
+    let max_age = backfill_max_event_age(etw_running);
+    store
         .get_recent_sensitive_events_missing_process_attribution(max_events)
         .into_iter()
         .filter(should_backfill_process_attribution)
-        .collect();
+        .filter(|event| backfill_admits(event.timestamp, now, max_age))
+        .collect()
+}
+
+#[cfg(target_os = "windows")]
+pub fn backfill_missing_process_attribution(store: &FimEventStore, max_events: usize) -> usize {
+    let updated_temp = backfill_temp_events_from_kernel_tables(store, max_events);
+    let etw_running = crate::l7_etw::is_available();
+    let now = Utc::now();
+    let candidates = sensitive_backfill_candidates(store, max_events, now, etw_running);
     if candidates.is_empty() {
         return updated_temp;
     }
@@ -2473,38 +3465,36 @@ pub fn backfill_missing_process_attribution(store: &FimEventStore, max_events: u
     let mut tier3_probes = 0usize;
 
     for (kind, class) in split_by_attribution_kind(&candidates) {
-        let (path_order, mut uids_by_path) = group_backfill_candidates_by_path(&class);
-        for path in path_order {
-            let Some(uids) = uids_by_path.remove(&path) else {
-                continue;
-            };
-
-            // Tier 1: ETW file attribution table (canonicalizes path internally):
-            // the writers for a write, the namespace table for a rename.
-            if let Some((pid, name, proc_path)) = kernel_table_attribution_for(&path, kind) {
-                let name = Some(name);
-                let proc_path = Some(proc_path);
-                if kind == AttributionKind::Writer {
-                    cache_attribution(&path, &name, &proc_path, false);
-                }
-                for uid in &uids {
+        // Tier 1: the ETW operation behind each event, at the event's own
+        // time (the writers for a write, the namespace table for a rename).
+        let mut unanswered: Vec<FimEvent> = Vec::new();
+        for event in class {
+            match etw_table_actor(&event.path, kind, event_time_ms(event.timestamp)) {
+                Some(actor) => {
                     store.update_process_attribution(
-                        uid,
-                        name.clone(),
-                        proc_path.clone(),
-                        Some(pid),
+                        &event.uid,
+                        Some(actor.process_name),
+                        Some(actor.process_path),
+                        Some(actor.pid),
                         false,
                     );
                     updated += 1;
                 }
-                continue;
+                None => unanswered.push(event),
             }
+        }
 
-            // A rename while the session runs has a measured actor or none: the
-            // cache and the open-handle probes below name a writer or a holder.
-            if kind == AttributionKind::Remover && removal_measured {
+        // A rename while the session runs has a measured actor or none: the
+        // cache and the open-handle probes below name a writer or a holder.
+        if kind == AttributionKind::Remover && removal_measured {
+            continue;
+        }
+
+        let (path_order, mut uids_by_path) = group_backfill_candidates_by_path(&unanswered);
+        for path in path_order {
+            let Some(uids) = uids_by_path.remove(&path) else {
                 continue;
-            }
+            };
 
             // Tier 2: in-memory cache (positive or negative)
             if let Some((name, proc_path, inferred)) = lookup_cache(&path) {
@@ -2529,12 +3519,20 @@ pub fn backfill_missing_process_attribution(store: &FimEventStore, max_events: u
             }
             tier3_probes += 1;
 
+            // The holders, chosen with what the session saw of each
+            // (`choose_holder`); a holder answer is cached only without a
+            // session, which has nothing better to offer the next event.
             let fs_path = Path::new(&path);
-            if let Some((pid, fallback_name)) = lookup_pid_for_path(fs_path) {
-                let (process_name, process_path) = lookup_process_details(pid, fallback_name);
+            let now_ms = event_time_ms(now);
+            let holders = lookup_pids_for_path(fs_path);
+            if let Some((pid, inferred)) = choose_holder(&holders, fs_path.is_dir(), |pid| {
+                crate::l7_etw::holder_through_anothers_object(&path, pid, now_ms)
+            }) {
+                let (process_name, process_path) = lookup_process_details(pid, None);
                 if process_name.is_some() || process_path.is_some() {
-                    let inferred = holder_is_inferred(fs_path);
-                    cache_attribution(&path, &process_name, &process_path, inferred);
+                    if !etw_running {
+                        cache_attribution(&path, &process_name, &process_path, inferred);
+                    }
                     for uid in &uids {
                         store.update_process_attribution(
                             uid,
@@ -3507,60 +4505,1311 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "windows")]
+    /// Which events the watcher asks the ETW tables about again once the
+    /// kernel event has been delivered (`deferred_lookup_kind`).
     #[test]
-    fn test_windows_deferred_attribution_only_for_unattributed_temp_events_under_etw() {
+    fn test_deferred_lookup_for_unmeasured_temp_and_sensitive_writes_under_etw() {
+        let none = NotifyAnswer::default();
         let temp = r"C:\Users\runneradmin\AppData\Local\Temp\.tmpAb\uv-trampoline-1.exe";
         let event = attribution_test_event(temp, false, FimEventType::Create);
-        let work = fim_attribution_work_item_for_event(&event, true).expect("temp event queued");
-        assert_eq!(work.uid, event.uid);
-        assert_eq!(work.attempt, 0);
-        assert_eq!(work.kind, AttributionKind::Writer);
-
+        assert_eq!(
+            deferred_lookup_kind(&event, true, &none),
+            Some(AttributionKind::Writer)
+        );
         // No ETW table to read: nothing to defer.
-        assert!(fim_attribution_work_item_for_event(&event, false).is_none());
-        // Sensitive writes keep their probes; attributed events need nothing.
-        let sensitive = attribution_test_event(temp, true, FimEventType::Create);
-        assert!(fim_attribution_work_item_for_event(&sensitive, true).is_none());
+        assert_eq!(deferred_lookup_kind(&event, false, &none), None);
+        // A sensitive write asks the writers again too, whether it has no
+        // writer yet or only a guessed one; a measured writer needs nothing.
+        let store = r"C:\Users\u\AppData\Local\Google\Chrome\User Data\Local State";
+        let sensitive = attribution_test_event(store, true, FimEventType::Modify);
+        assert_eq!(
+            deferred_lookup_kind(&sensitive, true, &none),
+            Some(AttributionKind::Writer)
+        );
+        assert_eq!(deferred_lookup_kind(&sensitive, false, &none), None);
+        let mut guessed = sensitive.clone();
+        guessed.process_name = Some("MsMpEng.exe".to_string());
+        guessed.process_pid = Some(3584);
+        guessed.writer_inferred = true;
+        assert_eq!(
+            deferred_lookup_kind(&guessed, true, &none),
+            Some(AttributionKind::Writer)
+        );
+        let mut measured = guessed.clone();
+        measured.writer_inferred = false;
+        assert_eq!(deferred_lookup_kind(&measured, true, &none), None);
+        // An answer read from a record is read again whatever its age: the
+        // event's own record may still have been on its way (a write 0.3 s
+        // after the owner's save read as the owner's). So is a cached name.
+        let event_ms = event_time_ms(measured.timestamp);
+        let from_record = |age_ms: u64| NotifyAnswer {
+            answered: Answered::Record(event_ms - age_ms),
+            ..NotifyAnswer::default()
+        };
+        let stale = from_record(6_000);
+        for age_ms in [20, 300, 6_000] {
+            assert_eq!(
+                deferred_lookup_kind(&measured, true, &from_record(age_ms)),
+                Some(AttributionKind::Writer),
+                "{age_ms} ms"
+            );
+            assert_eq!(
+                deferred_lookup_kind(&measured, false, &from_record(age_ms)),
+                None
+            );
+        }
+        let cached = NotifyAnswer {
+            answered: Answered::Cache,
+            ..NotifyAnswer::default()
+        };
+        let mut from_cache = measured.clone();
+        from_cache.process_pid = None;
+        assert_eq!(
+            deferred_lookup_kind(&from_cache, true, &cached),
+            Some(AttributionKind::Writer)
+        );
         // A delete or a rename asks the namespace table again, sensitive or
         // not: no probe can stand in for its actor.
         for event_type in [FimEventType::Delete, FimEventType::Rename] {
             for sensitive in [false, true] {
                 let removed = attribution_test_event(temp, sensitive, event_type);
-                let work = fim_attribution_work_item_for_event(&removed, true)
-                    .expect("delete / rename queued");
-                assert_eq!(work.kind, AttributionKind::Remover);
-                assert!(fim_attribution_work_item_for_event(&removed, false).is_none());
+                assert_eq!(
+                    deferred_lookup_kind(&removed, true, &none),
+                    Some(AttributionKind::Remover)
+                );
+                assert_eq!(deferred_lookup_kind(&removed, false, &none), None);
             }
         }
         let mut attributed = attribution_test_event(temp, false, FimEventType::Modify);
         attributed.process_name = Some("uv.exe".to_string());
-        assert!(fim_attribution_work_item_for_event(&attributed, true).is_none());
+        assert_eq!(deferred_lookup_kind(&attributed, true, &none), None);
         // Outside the temp roots no attribution is attempted at all.
         let other = attribution_test_event(
             r"C:\Users\runneradmin\Documents\notes.txt",
             false,
             FimEventType::Modify,
         );
-        assert!(fim_attribution_work_item_for_event(&other, true).is_none());
+        assert_eq!(deferred_lookup_kind(&other, true, &none), None);
         let other_delete = attribution_test_event(
             r"C:\Users\runneradmin\Documents\notes.txt",
             false,
             FimEventType::Delete,
         );
-        assert!(fim_attribution_work_item_for_event(&other_delete, true).is_none());
+        assert_eq!(deferred_lookup_kind(&other_delete, true, &none), None);
+        // The work item carries the event's time and the answer.
+        let work = fim_attribution_work_item(&measured, true, stale.clone()).expect("queued");
+        assert_eq!(work.attempt, 0);
+        assert!(
+            work.ready_at > std::time::Instant::now(),
+            "the first lookup waits for the session to deliver"
+        );
+        assert_eq!(work.event_ms, event_ms);
+        assert_eq!(work.answered, stale.answered);
+        assert!(work.sensitive && !work.settled);
+        assert!(work.holders.is_empty());
+        let held = fim_attribution_work_item(
+            &guessed,
+            true,
+            NotifyAnswer {
+                answered: Answered::Nothing,
+                holders: vec![holder(3584), holder(16844)],
+            },
+        )
+        .expect("queued");
+        assert_eq!(held.holders, vec![holder(3584), holder(16844)]);
+        assert!(
+            !fim_attribution_work_item(&event, true, none.clone())
+                .expect("temp event queued")
+                .sensitive
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_windows_deferred_attribution_item_starts_at_the_first_attempt() {
+        let temp = r"C:\Users\runneradmin\AppData\Local\Temp\.tmpAb\uv-trampoline-1.exe";
+        let event = attribution_test_event(temp, false, FimEventType::Create);
+        let work = fim_attribution_work_item_for_event(&event, true).expect("temp event queued");
+        assert_eq!(work.uid, event.uid);
+        assert_eq!(work.attempt, 0);
+        assert_eq!(work.kind, AttributionKind::Writer);
+        assert!(fim_attribution_work_item_for_event(&event, false).is_none());
+    }
+
+    /// A writer whose handle predates the session holds the file it appends
+    /// to, and the session never saw it operate on the file. It stays the
+    /// measured writer, as on released code. A holder the session saw
+    /// operate only through another process's object is a guess, and such a
+    /// holder listed before another no longer hides it.
+    #[test]
+    fn a_holder_whose_open_the_session_never_saw_stays_measured() {
+        const ENGINE: u32 = 3264;
+        const PRE_SESSION: u32 = 3452;
+        const OWNER: u32 = 16844;
+        let seen_reading = |pid: u32| Some(pid == ENGINE);
+        // (`Some(true)`: only through another's object, after its last
+        // handle closed.)
+        assert_eq!(
+            choose_holder(&[PRE_SESSION], false, seen_reading),
+            Some((PRE_SESSION, false))
+        );
+        assert_eq!(
+            choose_holder(&[ENGINE], false, seen_reading),
+            Some((ENGINE, true))
+        );
+        // The engine listed first, the owner behind it (F8).
+        assert_eq!(
+            choose_holder(&[ENGINE, OWNER], false, seen_reading),
+            Some((OWNER, false))
+        );
+        // Every holder a reader: the first, as a guess.
+        assert_eq!(
+            choose_holder(&[ENGINE, OWNER], false, |_| Some(true)),
+            Some((ENGINE, true))
+        );
+        // No session: the first holder, measured, as on released code.
+        assert_eq!(
+            choose_holder(&[ENGINE, OWNER], false, |_| None),
+            Some((ENGINE, false))
+        );
+        // A directory's holder is always a guess.
+        assert_eq!(
+            choose_holder(&[OWNER], true, |_| Some(false)),
+            Some((OWNER, true))
+        );
+        assert_eq!(choose_holder(&[], false, |_| None), None);
+    }
+
+    /// Tier 3 when the notification is handled: under ETW the first holder
+    /// is a guess, settled later; without a session it is the measured
+    /// writer, as on released code; a directory's holder is a guess either
+    /// way.
+    #[test]
+    fn the_holder_at_notification_waits_for_the_session_only_while_it_runs() {
+        let holders = [3264u32, 16844];
+        assert_eq!(
+            holder_at_notification(&holders, false, true),
+            Some(NotifiedHolder {
+                pid: 3264,
+                inferred: true,
+                settle_later: true
+            })
+        );
+        assert_eq!(
+            holder_at_notification(&holders, false, false),
+            Some(NotifiedHolder {
+                pid: 3264,
+                inferred: false,
+                settle_later: false
+            })
+        );
+        for etw in [false, true] {
+            assert_eq!(
+                holder_at_notification(&holders, true, etw),
+                Some(NotifiedHolder {
+                    pid: 3264,
+                    inferred: true,
+                    settle_later: false
+                })
+            );
+            assert_eq!(holder_at_notification(&[], false, etw), None);
+        }
+    }
+
+    #[test]
+    fn a_deferred_lookup_takes_a_record_by_what_the_event_already_has() {
+        use Answered::{Cache, Nothing, Record};
+        for answered in [Nothing, Cache, Record(5)] {
+            assert_eq!(deferred_outcome(None, answered), DeferredOutcome::Retry);
+        }
+        assert_eq!(
+            deferred_outcome(Some(5), Nothing),
+            DeferredOutcome::Attribute
+        );
+        // A record replaces a cached name whatever its time.
+        assert_eq!(deferred_outcome(Some(5), Cache), DeferredOutcome::Supersede);
+        assert_eq!(
+            deferred_outcome(Some(9), Record(5)),
+            DeferredOutcome::Supersede
+        );
+        assert_eq!(deferred_outcome(Some(5), Record(5)), DeferredOutcome::Keep);
+        assert_eq!(deferred_outcome(Some(4), Record(5)), DeferredOutcome::Keep);
+    }
+
+    fn actor(pid: u32, name: &str, at_ms: u64) -> crate::l7_etw::EtwActor {
+        crate::l7_etw::EtwActor {
+            pid,
+            process_name: name.to_string(),
+            process_path: format!(r"C:\Tools\{name}"),
+            at_ms,
+        }
+    }
+
+    /// A holder whose image was read when the file was probed.
+    fn holder(pid: u32) -> Holder {
+        Holder {
+            pid,
+            name: Some(format!("h{pid}.exe")),
+            path: Some(format!(r"C:\h{pid}.exe")),
+        }
+    }
+
+    fn work_for(event: &FimEvent, answer: NotifyAnswer) -> FimAttributionWorkItem {
+        fim_attribution_work_item(event, true, answer).expect("queued")
+    }
+
+    /// The lookups `process_work_item_with` reads, injected: the records
+    /// come from a `PathActorRecords`, as the session keeps them, so a
+    /// record after the event is refused there.
+    struct Injected {
+        records: std::cell::RefCell<
+            crate::etw_fileio_payload::PathActorRecords<crate::l7_etw::EtwActor>,
+        >,
+        /// The holders the session saw operate only through another's object.
+        through_anothers: std::cell::RefCell<Vec<u32>>,
+        /// The closer, and whether the session vouches for it.
+        closer: Option<(u32, bool)>,
+        /// The file's access record, read by the session's own arbitration
+        /// (`etw_fileio_payload::closer_at`) in place of `closer` when set.
+        accesses: Option<crate::etw_fileio_payload::FileAccessTable>,
+        /// Up to when the session has delivered: past every event unless a
+        /// test says otherwise.
+        delivered: std::cell::Cell<Option<u64>>,
+        asked_at: std::cell::RefCell<Vec<u64>>,
+        remembered: std::cell::RefCell<Vec<Option<String>>>,
+        forgotten: std::cell::Cell<usize>,
+    }
+
+    /// The key the injected access record keeps the store under.
+    const ACCESS_KEY: &str = "store";
+
+    impl Injected {
+        fn new() -> Self {
+            Self {
+                records: std::cell::RefCell::new(Default::default()),
+                through_anothers: std::cell::RefCell::new(vec![3264]),
+                closer: None,
+                accesses: None,
+                delivered: std::cell::Cell::new(Some(u64::MAX)),
+                asked_at: std::cell::RefCell::new(Vec::new()),
+                remembered: std::cell::RefCell::new(Vec::new()),
+                forgotten: std::cell::Cell::new(0),
+            }
+        }
+
+        /// With the file's access record read by the session's arbitration.
+        fn with_accesses(file: crate::etw_fileio_payload::PathAccesses) -> Self {
+            let table = crate::etw_fileio_payload::FileAccessTable::new("injected_accesses");
+            table.insert(ACCESS_KEY.to_string(), file);
+            Self {
+                accesses: Some(table),
+                ..Self::new()
+            }
+        }
+
+        fn record(&self, at_ms: u64, pid: u32, name: &str) {
+            self.records
+                .borrow_mut()
+                .push(at_ms, actor(pid, name, at_ms));
+        }
+
+        fn run(
+            &self,
+            store: &FimEventStore,
+            work: FimAttributionWorkItem,
+        ) -> Option<FimAttributionWorkItem> {
+            let record = |_: &str, _: AttributionKind, event_ms: u64| {
+                self.records
+                    .borrow()
+                    .explaining(event_ms, |_| true)
+                    .map(|r| r.actor.clone())
+            };
+            let through_anothers_object = |_: &str, pid: u32, at_ms: u64| {
+                self.asked_at.borrow_mut().push(at_ms);
+                Some(self.through_anothers.borrow().contains(&pid))
+            };
+            let closer = |_: &str, at_ms: u64, after_ms: Option<u64>| {
+                self.asked_at.borrow_mut().push(at_ms);
+                let closer = match &self.accesses {
+                    Some(table) => crate::etw_fileio_payload::closer_at(
+                        table,
+                        ACCESS_KEY,
+                        at_ms,
+                        after_ms,
+                        |_| true,
+                    )
+                    .map(|closer| (closer.pid, closer.measured)),
+                    None => self.closer,
+                };
+                closer.map(|(pid, measured)| {
+                    (
+                        Holder {
+                            pid,
+                            name: Some(format!("c{pid}.exe")),
+                            path: None,
+                        },
+                        measured,
+                    )
+                })
+            };
+            let forgot = |_: &str, at_ms: u64| {
+                self.accesses.as_ref().is_some_and(|table| {
+                    crate::etw_fileio_payload::forgot_at(table, ACCESS_KEY, at_ms)
+                })
+            };
+            let delivered_through = || self.delivered.get();
+            let process = |pid: u32| (Some(format!("p{pid}.exe")), Some(format!(r"C:\p{pid}.exe")));
+            let remember = |_: &str, name: &Option<String>, _: &Option<String>| {
+                self.remembered.borrow_mut().push(name.clone());
+            };
+            let forget = |_: &str| self.forgotten.set(self.forgotten.get() + 1);
+            process_work_item_with(
+                store,
+                work,
+                &DeferredLookups {
+                    record: &record,
+                    through_anothers_object: &through_anothers_object,
+                    closer: &closer,
+                    forgot: &forgot,
+                    delivered_through: &delivered_through,
+                    process: &process,
+                    remember: &remember,
+                    forget: &forget,
+                },
+            )
+        }
+    }
+
+    const STORE_PATH: &str = r"C:\Users\u\AppData\Local\Google\Chrome\User Data\Local State";
+
+    fn stored(store: &FimEventStore, writer: Option<(&str, Option<u32>, bool)>) -> FimEvent {
+        let mut event = attribution_test_event(STORE_PATH, true, FimEventType::Modify);
+        if let Some((name, pid, inferred)) = writer {
+            event.process_name = Some(name.to_string());
+            event.process_pid = pid;
+            event.writer_inferred = inferred;
+        }
+        store.insert(event.clone());
+        event
+    }
+
+    fn after(store: &FimEventStore, event: &FimEvent) -> FimEvent {
+        store
+            .get_all_events()
+            .into_iter()
+            .find(|e| e.uid == event.uid)
+            .expect("stored")
+    }
+
+    /// A record is the measurement: it replaces a guess, and a record
+    /// written after the event is refused.
+    #[test]
+    fn the_deferred_lookup_replaces_a_guess_by_the_events_own_record() {
+        let store = FimEventStore::new();
+        let injected = Injected::new();
+        let guessed = stored(&store, Some(("MsMpEng.exe", Some(3264), true)));
+        let event_ms = event_time_ms(guessed.timestamp);
+        injected.record(event_ms - 23, 1848, "w.exe");
+        assert!(injected
+            .run(&store, work_for(&guessed, NotifyAnswer::default()))
+            .is_none());
+        let got = after(&store, &guessed);
+        assert_eq!(got.process_pid, Some(1848));
+        assert!(!got.writer_inferred);
+
+        // A record written after the event explains nothing: the guess
+        // stays and the lookup is tried again.
+        let store = FimEventStore::new();
+        let injected = Injected::new();
+        let later = stored(&store, Some(("MsMpEng.exe", Some(3264), true)));
+        let later_ms = event_time_ms(later.timestamp);
+        injected.record(later_ms + 356, 6896, "next.exe");
+        assert!(injected
+            .run(&store, work_for(&later, NotifyAnswer::default()))
+            .is_some());
+        let got = after(&store, &later);
+        assert_eq!(got.process_pid, Some(3264));
+        assert!(got.writer_inferred);
+    }
+
+    /// An answer read from a record when the notification was handled is
+    /// read again at the first attempt, whatever its age: a write 0.3 s after
+    /// the owner's save was answered from the owner's record, its own still
+    /// on its way.
+    #[test]
+    fn an_answer_from_a_record_gives_way_to_a_nearer_record() {
+        for answered_age_ms in [300u64, 6_000] {
+            let store = FimEventStore::new();
+            let injected = Injected::new();
+            let event = stored(&store, Some(("owner.exe", Some(932), false)));
+            let event_ms = event_time_ms(event.timestamp);
+            let answered = event_ms - answered_age_ms;
+            injected.record(answered, 932, "owner.exe");
+            injected.record(event_ms - 20, 8020, "other.exe");
+            let answer = NotifyAnswer {
+                answered: Answered::Record(answered),
+                ..NotifyAnswer::default()
+            };
+            assert!(
+                injected.run(&store, work_for(&event, answer)).is_none(),
+                "{answered_age_ms} ms"
+            );
+            let got = after(&store, &event);
+            assert_eq!(got.process_pid, Some(8020), "{answered_age_ms} ms");
+            assert_eq!(got.process_name.as_deref(), Some("other.exe"));
+        }
+        // Nothing nearer: an answer from within the delivery window is the
+        // event's own and is done; an older one is looked for once more,
+        // then left.
+        for (answered_age_ms, again) in [(300u64, false), (6_000, true)] {
+            let store = FimEventStore::new();
+            let injected = Injected::new();
+            let event = stored(&store, Some(("owner.exe", Some(932), false)));
+            let event_ms = event_time_ms(event.timestamp);
+            let answered = event_ms - answered_age_ms;
+            injected.record(answered, 932, "owner.exe");
+            let answer = NotifyAnswer {
+                answered: Answered::Record(answered),
+                ..NotifyAnswer::default()
+            };
+            let next = injected.run(&store, work_for(&event, answer));
+            assert_eq!(next.is_some(), again, "{answered_age_ms} ms");
+            if let Some(next) = next {
+                assert_eq!(next.attempt, 1);
+                assert!(injected.run(&store, next).is_none(), "last attempt");
+            }
+            assert_eq!(after(&store, &event).process_pid, Some(932));
+        }
+    }
+
+    /// A sensitive write answered from the record of a write 0.3 s before it
+    /// (the delivery-window scenario): when the event's own record is read
+    /// later than the first attempt, that answer is not final until the
+    /// session has delivered past the event, and the event's own record
+    /// then replaces it.
+    #[test]
+    fn a_fresh_record_answer_is_final_only_once_the_session_has_delivered() {
+        let store = FimEventStore::new();
+        let injected = Injected::new();
+        let event = stored(&store, Some(("first.exe", Some(4764), false)));
+        let event_ms = event_time_ms(event.timestamp);
+        injected.record(event_ms - 300, 4764, "first.exe");
+        injected.delivered.set(Some(event_ms - 1_000));
+        let answer = NotifyAnswer {
+            answered: Answered::Record(event_ms - 300),
+            ..NotifyAnswer::default()
+        };
+        let recheck = injected
+            .run(&store, work_for(&event, answer))
+            .expect("not final yet");
+        assert_eq!(recheck.attempt, 0);
+        assert_eq!(after(&store, &event).process_pid, Some(4764));
+        // Its own record arrives, and the session delivers past the event.
+        injected.record(event_ms - 20, 4716, "second.exe");
+        injected.delivered.set(Some(
+            event_ms + crate::etw_fileio_payload::EVENT_TIME_SLACK_MS,
+        ));
+        assert!(injected.run(&store, recheck).is_none());
+        let got = after(&store, &event);
+        assert_eq!(got.process_pid, Some(4716));
+        assert!(!got.writer_inferred);
+        // Found only by the deferred lookup, before the event's own record:
+        // the same.
+        let store = FimEventStore::new();
+        let injected = Injected::new();
+        let event = stored(&store, None);
+        let event_ms = event_time_ms(event.timestamp);
+        injected.record(event_ms - 300, 4764, "first.exe");
+        injected.delivered.set(Some(event_ms - 1_000));
+        let recheck = injected
+            .run(&store, work_for(&event, NotifyAnswer::default()))
+            .expect("not final yet");
+        assert_eq!(after(&store, &event).process_pid, Some(4764));
+        injected.record(event_ms - 20, 4716, "second.exe");
+        injected.delivered.set(None);
+        let last = FimAttributionWorkItem {
+            attempt: 1,
+            ..recheck
+        };
+        assert!(injected.run(&store, last).is_none());
+        assert_eq!(after(&store, &event).process_pid, Some(4716));
+        // A temp write's answer is final at the first attempt, as before.
+        let store = FimEventStore::new();
+        let injected = Injected::new();
+        let temp = r"C:\Users\u\AppData\Local\Temp\x\drop.tmp";
+        let mut event = attribution_test_event(temp, false, FimEventType::Modify);
+        event.process_name = Some("first.exe".into());
+        event.process_pid = Some(4764);
+        store.insert(event.clone());
+        let event_ms = event_time_ms(event.timestamp);
+        injected.record(event_ms - 300, 4764, "first.exe");
+        injected.delivered.set(None);
+        let answer = NotifyAnswer {
+            answered: Answered::Record(event_ms - 300),
+            ..NotifyAnswer::default()
+        };
+        assert!(injected.run(&store, work_for(&event, answer)).is_none());
+    }
+
+    /// The path cache names the process an earlier probe found holding the
+    /// file. Another process writing the file within the cache's ten seconds
+    /// (a store whose owner has held it since before the session) is named
+    /// from its own record, not from the cache; the cached name stays only
+    /// when no record explains the event.
+    #[test]
+    fn a_cached_holder_is_replaced_by_the_record_of_the_events_own_write() {
+        let cached = || NotifyAnswer {
+            answered: Answered::Cache,
+            ..NotifyAnswer::default()
+        };
+        let store = FimEventStore::new();
+        let injected = Injected::new();
+        let event = stored(&store, Some(("chrome.exe", None, false)));
+        let event_ms = event_time_ms(event.timestamp);
+        injected.record(event_ms - 30, 5884, "other.exe");
+        assert!(injected.run(&store, work_for(&event, cached())).is_none());
+        let got = after(&store, &event);
+        assert_eq!(got.process_name.as_deref(), Some("other.exe"));
+        assert_eq!(got.process_pid, Some(5884));
+        assert!(!got.writer_inferred);
+
+        // No record: the cached name stays, measured as it was, and neither
+        // a holder nor a closer the session does not vouch for is put in
+        // its place.
+        let store = FimEventStore::new();
+        let mut injected = Injected::new();
+        injected.closer = Some((7200, false));
+        let event = stored(&store, Some(("chrome.exe", None, false)));
+        let next = injected
+            .run(&store, work_for(&event, cached()))
+            .expect("looked for once more");
+        assert!(injected.run(&store, next).is_none());
+        let got = after(&store, &event);
+        assert_eq!(got.process_name.as_deref(), Some("chrome.exe"));
+        assert!(!got.writer_inferred);
+        // A closer whose close the session vouches for as the one that
+        // raised the event replaces the cached name.
+        let store = FimEventStore::new();
+        let mut injected = Injected::new();
+        injected.closer = Some((7200, true));
+        let event = stored(&store, Some(("chrome.exe", None, false)));
+        injected.run(&store, work_for(&event, cached()));
+        let got = after(&store, &event);
+        assert_eq!(got.process_name.as_deref(), Some("c7200.exe"));
+        assert_eq!(got.process_pid, Some(7200));
+        assert!(!got.writer_inferred);
+    }
+
+    /// Without a record, the holders of a sensitive write are settled once:
+    /// the one that holds the file through an object of its own, or that the
+    /// session never saw, is its measured writer, whatever the order of the
+    /// list, and is kept in the path cache.
+    #[test]
+    fn the_holders_are_settled_by_whose_object_each_went_through() {
+        let store = FimEventStore::new();
+        let injected = Injected::new();
+        let held = stored(&store, Some(("MsMpEng.exe", Some(3264), true)));
+        // The engine's image was read at the probe; the owner's was not (it
+        // is looked up when it is chosen).
+        let answer = NotifyAnswer {
+            answered: Answered::Nothing,
+            holders: vec![
+                holder(3264),
+                Holder {
+                    pid: 16844,
+                    ..Holder::default()
+                },
+            ],
+        };
+        let next = injected
+            .run(&store, work_for(&held, answer))
+            .expect("the record is looked for again");
+        assert!(next.settled, "settled once");
+        assert_eq!(next.settled_measured, Some(16844));
+        let got = after(&store, &held);
+        assert_eq!(got.process_pid, Some(16844));
+        assert_eq!(got.process_name.as_deref(), Some("p16844.exe"));
+        assert!(!got.writer_inferred);
+        assert_eq!(
+            *injected.remembered.borrow(),
+            vec![Some("p16844.exe".to_string())]
+        );
+        // A holder that exited before it was settled keeps the image read
+        // when the file was probed.
+        let store2 = FimEventStore::new();
+        let injected2 = Injected::new();
+        let held2 = stored(&store2, Some(("MsMpEng.exe", Some(3264), true)));
+        let answer = NotifyAnswer {
+            answered: Answered::Nothing,
+            holders: vec![holder(3264), holder(5512)],
+        };
+        injected2.run(&store2, work_for(&held2, answer));
+        let got = after(&store2, &held2);
+        assert_eq!(got.process_pid, Some(5512));
+        assert_eq!(got.process_name.as_deref(), Some("h5512.exe"));
+        assert!(!got.writer_inferred);
+        // The session is asked about the moment the event was handled.
+        let event_ms = event_time_ms(held.timestamp);
+        assert!(!injected.asked_at.borrow().is_empty());
+        assert!(injected.asked_at.borrow().iter().all(|at| *at == event_ms));
+        // The last attempt settles nothing again: it reads the holder named
+        // measured once more, and it still holds the file through an object
+        // of its own.
+        injected.asked_at.borrow_mut().clear();
+        assert!(injected.run(&store, next).is_none());
+        assert_eq!(*injected.asked_at.borrow(), vec![event_ms]);
+        let got = after(&store, &held);
+        assert_eq!(got.process_pid, Some(16844));
+        assert!(!got.writer_inferred);
+        assert_eq!(injected.forgotten.get(), 0);
+    }
+
+    /// Every holder holds the file through another's object and no record
+    /// explains the write: the process that closed its last handle to the
+    /// file just before the notification is named, as a guess (a store's
+    /// owner closing a handle older than the session). Without one, the
+    /// first holder stays, as a guess. Nothing is cached, and a temp event
+    /// is never settled this way.
+    #[test]
+    fn with_no_holder_of_its_own_the_last_closer_is_named_as_a_guess() {
+        let engine_only = || NotifyAnswer {
+            answered: Answered::Nothing,
+            holders: vec![holder(3264)],
+        };
+        // The closer.
+        let store = FimEventStore::new();
+        let mut injected = Injected::new();
+        injected.closer = Some((16844, false));
+        let event = stored(&store, Some(("MsMpEng.exe", Some(3264), true)));
+        injected.run(&store, work_for(&event, engine_only()));
+        let got = after(&store, &event);
+        assert_eq!(got.process_pid, Some(16844));
+        assert!(got.writer_inferred);
+        assert!(injected.remembered.borrow().is_empty());
+
+        // No closer: the first holder, still a guess.
+        let store = FimEventStore::new();
+        let injected = Injected::new();
+        let event = stored(&store, Some(("MsMpEng.exe", Some(3264), true)));
+        injected.run(&store, work_for(&event, engine_only()));
+        let got = after(&store, &event);
+        assert_eq!(got.process_pid, Some(3264));
+        assert!(got.writer_inferred);
+
+        // Nobody held the file, and the event has no writer: the closer.
+        let store = FimEventStore::new();
+        let mut injected = Injected::new();
+        injected.closer = Some((16844, false));
+        let event = stored(&store, None);
+        injected.run(&store, work_for(&event, NotifyAnswer::default()));
+        let got = after(&store, &event);
+        assert_eq!(got.process_pid, Some(16844));
+        assert!(got.writer_inferred);
+        // A record delivered by the second attempt replaces the guess.
+        let event_ms = event_time_ms(event.timestamp);
+        let next = FimAttributionWorkItem {
+            attempt: 1,
+            settled: true,
+            ..work_for(&event, NotifyAnswer::default())
+        };
+        injected.record(event_ms - 40, 1848, "w.exe");
+        assert!(injected.run(&store, next).is_none());
+        let got = after(&store, &event);
+        assert_eq!(got.process_pid, Some(1848));
+        assert!(!got.writer_inferred);
+
+        // A temp (not sensitive) write is not settled: no probe, no closer.
+        let store = FimEventStore::new();
+        let mut injected = Injected::new();
+        injected.closer = Some((16844, false));
+        let temp = r"C:\Users\u\AppData\Local\Temp\x\drop.exe";
+        let event = attribution_test_event(temp, false, FimEventType::Create);
+        store.insert(event.clone());
+        injected.run(&store, work_for(&event, NotifyAnswer::default()));
+        assert!(after(&store, &event).process_name.is_none());
+        assert!(injected.asked_at.borrow().is_empty());
+    }
+
+    /// R3-1: the holders are settled once the session has delivered past
+    /// the event. A first reading before that may miss the engine's
+    /// operations through the writer's object (read late, or before the
+    /// writer's close was read): the engine then reads as never seen, a
+    /// measured holder.
+    #[test]
+    fn the_holders_are_settled_on_what_the_session_has_delivered() {
+        const ENGINE: u32 = 3264;
+        let engine_only = || NotifyAnswer {
+            answered: Answered::Nothing,
+            holders: vec![holder(ENGINE)],
+        };
+        // Not delivered at the first attempt: nothing is settled, the event
+        // keeps its first holder as a guess, and it is looked at again
+        // within the schedule.
+        let store = FimEventStore::new();
+        let injected = Injected::new();
+        injected.through_anothers.borrow_mut().clear();
+        let event = stored(&store, Some(("MsMpEng.exe", Some(ENGINE), true)));
+        let event_ms = event_time_ms(event.timestamp);
+        injected.delivered.set(Some(event_ms));
+        let work = work_for(&event, engine_only());
+        let queued_at = work.queued_at;
+        let recheck = injected.run(&store, work).expect("looked at again");
+        assert_eq!(recheck.attempt, 0);
+        assert!(!recheck.settled);
+        assert!(
+            recheck.ready_at
+                < queued_at + std::time::Duration::from_millis(FIM_ATTRIBUTION_RETRY_DELAYS_MS[1]),
+            "before the last attempt"
+        );
+        assert!(after(&store, &event).writer_inferred);
+        // Delivered by the next look: the engine's operations through the
+        // writer's object are read, and it stays a guess.
+        injected.through_anothers.borrow_mut().push(ENGINE);
+        injected.delivered.set(Some(
+            event_ms + crate::etw_fileio_payload::EVENT_TIME_SLACK_MS,
+        ));
+        let next = injected.run(&store, recheck).expect("the last attempt");
+        assert!(next.settled && next.settled_measured.is_none());
+        let got = after(&store, &event);
+        assert_eq!(got.process_pid, Some(ENGINE));
+        assert!(got.writer_inferred);
+
+        // Never delivered: decided at the last attempt with what is there.
+        let store = FimEventStore::new();
+        let injected = Injected::new();
+        injected.delivered.set(None);
+        let event = stored(&store, Some(("MsMpEng.exe", Some(ENGINE), true)));
+        let work = FimAttributionWorkItem {
+            attempt: 1,
+            ..work_for(&event, engine_only())
+        };
+        assert!(injected.run(&store, work).is_none());
+        let got = after(&store, &event);
+        assert_eq!(got.process_pid, Some(ENGINE));
+        assert!(got.writer_inferred);
+    }
+
+    /// R3-1, the review's killing test: the session answers that the engine
+    /// never went through another's object at the first attempt, and that
+    /// it did at the second. The event ends as a guess, not as the engine
+    /// measured, whether the first attempt already settled it (the
+    /// high-water mark read as delivered) or waited.
+    #[test]
+    fn a_holder_settled_measured_too_early_becomes_a_guess_at_the_last_attempt() {
+        const ENGINE: u32 = 3264;
+        const CLOSER: u32 = 1820;
+        for (delivered_at_first, closer) in [
+            (true, None),
+            (false, None),
+            (true, Some((CLOSER, false))),
+            (true, Some((CLOSER, true))),
+        ] {
+            let label = format!("delivered {delivered_at_first}, closer {closer:?}");
+            let store = FimEventStore::new();
+            let mut injected = Injected::new();
+            injected.closer = closer;
+            injected.through_anothers.borrow_mut().clear();
+            let event = stored(&store, Some(("MsMpEng.exe", Some(ENGINE), true)));
+            if !delivered_at_first {
+                injected.delivered.set(None);
+            }
+            let answer = NotifyAnswer {
+                answered: Answered::Nothing,
+                holders: vec![holder(ENGINE)],
+            };
+            let next = injected
+                .run(&store, work_for(&event, answer))
+                .expect("looked at again");
+            if delivered_at_first {
+                let got = after(&store, &event);
+                assert_eq!(got.process_pid, Some(ENGINE), "{label}");
+                assert!(!got.writer_inferred, "{label}: measured at first");
+                assert_eq!(injected.remembered.borrow().len(), 1, "{label}");
+            }
+            injected.through_anothers.borrow_mut().push(ENGINE);
+            let last = FimAttributionWorkItem { attempt: 1, ..next };
+            assert!(injected.run(&store, last).is_none(), "{label}");
+            let got = after(&store, &event);
+            match closer {
+                Some((pid, true)) => {
+                    assert_eq!(got.process_pid, Some(pid), "{label}");
+                    assert!(!got.writer_inferred, "{label}");
+                }
+                Some((pid, false)) => {
+                    assert_eq!(got.process_pid, Some(pid), "{label}");
+                    assert!(got.writer_inferred, "{label}");
+                }
+                None => {
+                    assert_eq!(got.process_pid, Some(ENGINE), "{label}");
+                    assert!(got.writer_inferred, "{label}: a guess");
+                }
+            }
+            if delivered_at_first {
+                assert_eq!(injected.forgotten.get(), 1, "{label}: uncached");
+            }
+        }
+        // A record that named the writer since is left alone.
+        let store = FimEventStore::new();
+        let injected = Injected::new();
+        injected.through_anothers.borrow_mut().clear();
+        let event = stored(&store, Some(("MsMpEng.exe", Some(ENGINE), true)));
+        let answer = NotifyAnswer {
+            answered: Answered::Nothing,
+            holders: vec![holder(ENGINE)],
+        };
+        let next = injected
+            .run(&store, work_for(&event, answer))
+            .expect("again");
+        store.supersede_actor(&event.uid, "w.exe".into(), r"C:\w.exe".into(), 1848);
+        injected.through_anothers.borrow_mut().push(ENGINE);
+        injected.run(&store, FimAttributionWorkItem { attempt: 1, ..next });
+        assert_eq!(after(&store, &event).process_pid, Some(1848));
+    }
+
+    /// The access record of the cache scenario on the runner, around an
+    /// event at `event_us`: a process wrote the store and closed it 5.6 s
+    /// before (the record); a process holding a handle older than the
+    /// session appended through it, which left no record, and closed it
+    /// 0.3 ms before the notification; the engine queried the file through
+    /// the closed object.
+    fn cache_scenario_accesses(event_us: u64) -> crate::etw_fileio_payload::PathAccesses {
+        use crate::etw_fileio_payload::{FileOperation, ObjectUse, PathAccesses};
+        let now = std::time::Instant::now();
+        let op = |pid: u32, object: u64, kind: ObjectUse, at_us: u64| FileOperation {
+            pid,
+            object,
+            kind,
+            at_us,
+            recorded_at: now,
+        };
+        let record_us = event_us - 5_600_000;
+        let mut file = PathAccesses::default();
+        file.note(&op(3456, 0x10, ObjectUse::Open, record_us - 400));
+        file.note(&op(3456, 0x10, ObjectUse::Use, record_us));
+        file.note(&op(3456, 0x10, ObjectUse::Cleanup, record_us + 300));
+        file.note(&op(1820, 0x20, ObjectUse::Use, event_us - 9_000_000));
+        file.note(&op(1820, 0x20, ObjectUse::Cleanup, event_us - 300));
+        file.note(&op(3264, 0x20, ObjectUse::Use, event_us - 250));
+        file
+    }
+
+    /// R3-2, decided: the closer arbitrates. An event answered by a record
+    /// 5.6 s old (the previous write of the store), with another process's
+    /// close 0.3 ms before the event and after the record, the last
+    /// operation on the file: that process, measured. With a second
+    /// process's read-only close between them: a guess. The record's own
+    /// process closing it confirms the record.
+    #[test]
+    fn the_closer_arbitrates_a_record_older_than_the_delivery_window() {
+        use crate::etw_fileio_payload::{FileOperation, ObjectUse};
+        const RECORDED: u32 = 3456;
+        const CLOSER: u32 = 1820;
+        const READER: u32 = 5100;
+        // `reader_before_us`: a read-only open and close by another process,
+        // the close that long before the event.
+        let run = |reader_before_us: Option<u64>, closer_is_recorded: bool| {
+            let store = FimEventStore::new();
+            let event = stored(&store, Some(("w2ractor.exe", Some(RECORDED), false)));
+            let event_ms = event_time_ms(event.timestamp);
+            let event_us = event_ms * 1_000 + 900;
+            let mut file = cache_scenario_accesses(event_us);
+            let now = std::time::Instant::now();
+            if let Some(at_us) = reader_before_us.map(|before_us| event_us - before_us) {
+                for (kind, at) in [(ObjectUse::Open, at_us - 30), (ObjectUse::Cleanup, at_us)] {
+                    file.note(&FileOperation {
+                        pid: READER,
+                        object: 0x30,
+                        kind,
+                        at_us: at,
+                        recorded_at: now,
+                    });
+                }
+            }
+            if closer_is_recorded {
+                file.note(&FileOperation {
+                    pid: RECORDED,
+                    object: 0x40,
+                    kind: ObjectUse::Cleanup,
+                    at_us: event_us - 100,
+                    recorded_at: now,
+                });
+            }
+            let injected = Injected::with_accesses(file);
+            let record_ms = event_ms - 5_600;
+            injected.record(record_ms, RECORDED, "w2ractor.exe");
+            let answer = NotifyAnswer {
+                answered: Answered::Record(record_ms),
+                ..NotifyAnswer::default()
+            };
+            let next = injected
+                .run(&store, work_for(&event, answer))
+                .expect("read again at the last attempt");
+            assert!(next.settled);
+            injected.run(&store, next);
+            after(&store, &event)
+        };
+        let got = run(None, false);
+        assert_eq!(got.process_pid, Some(CLOSER));
+        assert_eq!(got.process_name.as_deref(), Some("c1820.exe"));
+        assert!(!got.writer_inferred, "the closer, measured");
+        // A second process's read-only close after it, or between the record
+        // and it: a guess, never the record's process measured.
+        for reader_before_us in [100, 400_000] {
+            let got = run(Some(reader_before_us), false);
+            assert!(got.writer_inferred, "a guess ({reader_before_us} us)");
+            assert_ne!(got.process_pid, Some(RECORDED));
+        }
+        // The record's own process closed the file last: the record stands.
+        let got = run(None, true);
+        assert_eq!(got.process_pid, Some(RECORDED));
+        assert!(!got.writer_inferred);
+
+        // The session has not delivered past the event: nothing is decided
+        // at the first attempt, the record stands meanwhile.
+        let store = FimEventStore::new();
+        let event = stored(&store, Some(("w2ractor.exe", Some(RECORDED), false)));
+        let event_ms = event_time_ms(event.timestamp);
+        let injected = Injected::with_accesses(cache_scenario_accesses(event_ms * 1_000 + 900));
+        injected.delivered.set(Some(event_ms - 1));
+        let record_ms = event_ms - 5_600;
+        injected.record(record_ms, RECORDED, "w2ractor.exe");
+        let answer = NotifyAnswer {
+            answered: Answered::Record(record_ms),
+            ..NotifyAnswer::default()
+        };
+        let recheck = injected
+            .run(&store, work_for(&event, answer))
+            .expect("again");
+        assert!(!recheck.settled && recheck.attempt == 0);
+        assert_eq!(after(&store, &event).process_pid, Some(RECORDED));
+        // A record within the delivery window is the event's own: no
+        // closer is asked.
+        let store = FimEventStore::new();
+        let event = stored(&store, Some(("w2ractor.exe", Some(RECORDED), false)));
+        let event_ms = event_time_ms(event.timestamp);
+        let injected = Injected::with_accesses(cache_scenario_accesses(event_ms * 1_000 + 900));
+        injected.record(event_ms - 300, RECORDED, "w2ractor.exe");
+        let answer = NotifyAnswer {
+            answered: Answered::Record(event_ms - 300),
+            ..NotifyAnswer::default()
+        };
+        assert!(injected.run(&store, work_for(&event, answer)).is_none());
+        assert_eq!(after(&store, &event).process_pid, Some(RECORDED));
+        assert!(injected.asked_at.borrow().is_empty());
+        // The same old record found only by the deferred lookup (the event
+        // had no writer): the closer still answers.
+        let store = FimEventStore::new();
+        let event = stored(&store, None);
+        let event_ms = event_time_ms(event.timestamp);
+        let injected = Injected::with_accesses(cache_scenario_accesses(event_ms * 1_000 + 900));
+        injected.record(event_ms - 5_600, RECORDED, "w2ractor.exe");
+        let next = injected
+            .run(&store, work_for(&event, NotifyAnswer::default()))
+            .expect("again");
+        assert!(next.settled);
+        let got = after(&store, &event);
+        assert_eq!(got.process_pid, Some(CLOSER));
+        assert!(!got.writer_inferred);
+    }
+
+    /// The R2-6 pairing under the same rule: no record and no holder of its
+    /// own (the engine scanning through the writer's object). The writer
+    /// whose handle predates the session closed it last: measured. A temp
+    /// write is never settled this way.
+    #[test]
+    fn the_pre_session_writers_close_is_measured_when_it_is_the_last() {
+        let store = FimEventStore::new();
+        let event = stored(&store, Some(("MsMpEng.exe", Some(3264), true)));
+        let event_ms = event_time_ms(event.timestamp);
+        let injected = Injected::with_accesses(cache_scenario_accesses(event_ms * 1_000 + 900));
+        let answer = NotifyAnswer {
+            answered: Answered::Nothing,
+            holders: vec![holder(3264)],
+        };
+        injected.run(&store, work_for(&event, answer));
+        let got = after(&store, &event);
+        assert_eq!(got.process_pid, Some(1820));
+        assert!(!got.writer_inferred);
+        assert!(
+            injected.remembered.borrow().is_empty(),
+            "a closer is not cached"
+        );
+    }
+
+    /// The store's access record as the session's bound keeps it: a writer
+    /// with a handle of its own closes the store `close_before_us` before the
+    /// event, the engine scans it through the writer's object, then `flood`
+    /// newer sensitive files are touched, `flood_after` after the store's
+    /// last operation was read.
+    fn bounded_store_accesses(
+        event_us: u64,
+        flood: u64,
+        flood_after: std::time::Duration,
+    ) -> crate::etw_fileio_payload::FileAccessTable {
+        use crate::etw_fileio_payload::{AccessClass, FileAccessTable, FileAccesses, ObjectUse};
+        let table = FileAccessTable::new("injected_bounded");
+        let mut accesses = FileAccesses::new(
+            2 * crate::etw_fileio_payload::FILE_ACCESS_MAX_PATHS,
+            std::time::Duration::from_secs(40),
+        )
+        .bounded(crate::etw_fileio_payload::FILE_ACCESS_MAX_PATHS, |_| {
+            AccessClass::Sensitive
+        });
+        let t0 = std::time::Instant::now();
+        for (pid, kind, at_us) in [
+            (1820, ObjectUse::Open, event_us - 2_000),
+            (1820, ObjectUse::Use, event_us - 1_500),
+            (1820, ObjectUse::Cleanup, event_us - 300),
+            (3264, ObjectUse::Use, event_us - 250),
+        ] {
+            accesses.observe(
+                Some(pid),
+                Some((0x20, kind)),
+                None,
+                Some(ACCESS_KEY.to_string()),
+                at_us,
+                t0,
+                &table,
+            );
+        }
+        for i in 0..flood {
+            accesses.observe(
+                Some(6000),
+                Some((0x1000 + i, ObjectUse::Open)),
+                None,
+                Some(format!("user data/f{i}")),
+                event_us + i,
+                t0 + flood_after + std::time::Duration::from_micros(i),
+                &table,
+            );
+        }
+        table
+    }
+
+    /// The bound must not forget a store before its writer is settled.
+    /// With the session's default bound, a store written and
+    /// closed by its writer, then more newer sensitive files than the bound
+    /// holds, all within the pin: the settle names the writer, measured.
+    #[test]
+    fn the_bound_keeps_a_store_whole_through_its_settle() {
+        let store = FimEventStore::new();
+        let event = stored(&store, Some(("MsMpEng.exe", Some(3264), true)));
+        let event_ms = event_time_ms(event.timestamp);
+        let flood = crate::etw_fileio_payload::FILE_ACCESS_MAX_PATHS as u64 + 4_000;
+        let table = bounded_store_accesses(
+            event_ms * 1_000 + 900,
+            flood,
+            std::time::Duration::from_millis(5),
+        );
+        assert_eq!(table.evictions(), (0, 0), "every file pinned");
+        let injected = Injected {
+            accesses: Some(table),
+            ..Injected::new()
+        };
+        let answer = NotifyAnswer {
+            answered: Answered::Nothing,
+            holders: vec![holder(3264)],
+        };
+        injected.run(&store, work_for(&event, answer));
+        let got = after(&store, &event);
+        assert_eq!(got.process_pid, Some(1820));
+        assert!(!got.writer_inferred, "the writer, measured");
+    }
+
+    /// A store the record forgot around the event (its bound,
+    /// once the pin has ended) shows no closer; an older record that
+    /// answered the event (the previous save) is then kept as a guess,
+    /// never measured.
+    #[test]
+    fn a_forgotten_store_never_leaves_an_older_record_measured() {
+        const RECORDED: u32 = 3456;
+        let run = |injected: Injected, store: &FimEventStore, event: &FimEvent| {
+            let event_ms = event_time_ms(event.timestamp);
+            let record_ms = event_ms - 5_600;
+            injected.record(record_ms, RECORDED, "w2ractor.exe");
+            let answer = NotifyAnswer {
+                answered: Answered::Record(record_ms),
+                ..NotifyAnswer::default()
+            };
+            if let Some(next) = injected.run(store, work_for(event, answer)) {
+                injected.run(store, next);
+            }
+            after(store, event)
+        };
+        // The runner's cache scenario, the file forgotten through the event.
+        let store = FimEventStore::new();
+        let event = stored(&store, Some(("w2ractor.exe", Some(RECORDED), false)));
+        let event_us = event_time_ms(event.timestamp) * 1_000 + 900;
+        let mut file = cache_scenario_accesses(event_us);
+        file.forget(event_us, std::time::Instant::now());
+        let got = run(Injected::with_accesses(file), &store, &event);
+        assert_eq!(got.process_pid, Some(RECORDED));
+        assert!(got.writer_inferred, "kept, as a guess");
+        // The same through the session's bound: a flood past the store's pin.
+        let store = FimEventStore::new();
+        let event = stored(&store, Some(("w2ractor.exe", Some(RECORDED), false)));
+        let event_us = event_time_ms(event.timestamp) * 1_000 + 900;
+        let table = bounded_store_accesses(
+            event_us,
+            crate::etw_fileio_payload::FILE_ACCESS_MAX_PATHS as u64 + 100,
+            crate::etw_fileio_payload::SENSITIVE_FILE_PIN + std::time::Duration::from_secs(1),
+        );
+        assert_eq!(table.evictions(), (1, 0), "the store forgotten");
+        let injected = Injected {
+            accesses: Some(table),
+            ..Injected::new()
+        };
+        let got = run(injected, &store, &event);
+        assert_eq!(got.process_pid, Some(RECORDED));
+        assert!(got.writer_inferred, "kept, as a guess");
+        // Not forgotten: the closer arbitrates as before (the writer's close,
+        // measured).
+        let store = FimEventStore::new();
+        let event = stored(&store, Some(("w2ractor.exe", Some(RECORDED), false)));
+        let event_us = event_time_ms(event.timestamp) * 1_000 + 900;
+        let table = bounded_store_accesses(event_us, 0, std::time::Duration::ZERO);
+        let injected = Injected {
+            accesses: Some(table),
+            ..Injected::new()
+        };
+        let got = run(injected, &store, &event);
+        assert_eq!(got.process_pid, Some(1820));
+        assert!(!got.writer_inferred);
+    }
+
+    /// R3-3: the worker's queue hands out what is due, earliest first, a
+    /// sensitive lookup before any other; a full queue of temp lookups
+    /// never takes a sensitive one's place, and what does not fit is
+    /// counted.
+    #[test]
+    fn the_deferred_queue_takes_the_earliest_due_and_a_sensitive_one_first() {
+        let base = std::time::Instant::now();
+        let at = |ms: u64| base + std::time::Duration::from_millis(ms);
+        let item = |path: &str, sensitive: bool, due_ms: u64| {
+            let event = attribution_test_event(path, sensitive, FimEventType::Modify);
+            FimAttributionWorkItem {
+                ready_at: at(due_ms),
+                sensitive,
+                ..work_for(&event, NotifyAnswer::default())
+            }
+        };
+        let temp = |i: u64| format!(r"C:\Users\u\AppData\Local\Temp\b\{i}.tmp");
+        let mut queue = DeferredQueue::new(3);
+        assert!(queue.push(item(&temp(2), false, 2_000)));
+        assert!(queue.push(item(&temp(1), false, 1_000)));
+        assert!(queue.push(item(&temp(3), false, 1_000)));
+        assert!(queue.push(item(STORE_PATH, true, 1_500)));
+        assert_eq!(queue.next_due(), Some(at(1_000)));
+        assert!(queue.pop_due(at(999)).is_none(), "nothing due yet");
+        // Equal times: the one queued first.
+        assert_eq!(queue.pop_due(at(1_000)).expect("due").path, temp(1));
+        // A sensitive lookup due goes before a temp one due earlier.
+        assert_eq!(queue.pop_due(at(1_600)).expect("due").path, STORE_PATH);
+        assert_eq!(queue.pop_due(at(1_600)).expect("due").path, temp(3));
+        assert_eq!(queue.len(), 1);
+        // Full of temp lookups: the next temp one is dropped and counted, a
+        // sensitive one still fits.
+        let drops = deferred_attribution_drops();
+        assert!(queue.push(item(&temp(4), false, 3_000)));
+        assert!(queue.push(item(&temp(5), false, 3_000)));
+        assert!(!queue.push(item(&temp(6), false, 3_000)));
+        assert!(queue.push(item(STORE_PATH, true, 3_000)));
+        assert!(deferred_attribution_drops().other > drops.other);
+        // Heavy churn: every item comes out once, in order.
+        let mut queue = DeferredQueue::new(FIM_ATTRIBUTION_PENDING_MAX);
+        for i in 0..5_000u64 {
+            assert!(queue.push(item(&temp(i), false, (i * 7_919) % 4_000)));
+        }
+        let mut last = at(0);
+        let mut taken = 0;
+        while let Some(work) = queue.pop_due(at(4_000)) {
+            assert!(work.ready_at >= last);
+            last = work.ready_at;
+            taken += 1;
+        }
+        assert_eq!(taken, 5_000);
+    }
+
+    /// The Windows drain-time backfill's selection (`sensitive_backfill_candidates`)
+    /// and the temp one's (`temp_backfill_candidate`): while the ETW session
+    /// runs, an event older than the tables' TTL is not looked up; without
+    /// the session the released, unbounded selection is kept.
+    #[test]
+    fn the_backfill_selection_is_bounded_only_while_etw_runs() {
+        let now = Utc::now();
+        let store = FimEventStore::new();
+        let path = r"C:\Users\u\AppData\Local\Google\Chrome\User Data\Local State";
+        let mut old = attribution_test_event(path, true, FimEventType::Modify);
+        old.timestamp = now - chrono::Duration::seconds(FIM_BACKFILL_MAX_EVENT_AGE_SECS + 1);
+        old.uid = FimEvent::compute_uid(path, &old.event_type, &old.timestamp);
+        let mut young = attribution_test_event(path, true, FimEventType::Modify);
+        young.timestamp = now - chrono::Duration::seconds(2);
+        young.uid = FimEvent::compute_uid(path, &young.event_type, &young.timestamp);
+        store.insert(old.clone());
+        store.insert(young.clone());
+        let uids = |etw: bool| {
+            let mut uids: Vec<String> = sensitive_backfill_candidates(&store, 64, now, etw)
+                .into_iter()
+                .map(|e| e.uid)
+                .collect();
+            uids.sort();
+            uids
+        };
+        assert_eq!(uids(true), vec![young.uid.clone()]);
+        let mut both = vec![old.uid.clone(), young.uid.clone()];
+        both.sort();
+        assert_eq!(uids(false), both);
+
+        let temp = r"C:\Users\u\AppData\Local\Temp\x\drop.exe";
+        let mut old_temp = attribution_test_event(temp, false, FimEventType::Create);
+        old_temp.timestamp = old.timestamp;
+        let mut young_temp = attribution_test_event(temp, false, FimEventType::Create);
+        young_temp.timestamp = young.timestamp;
+        let bounded = backfill_max_event_age(true);
+        let unbounded = backfill_max_event_age(false);
+        assert!(!temp_backfill_candidate(&old_temp, now, bounded, true));
+        assert!(temp_backfill_candidate(&young_temp, now, bounded, true));
+        assert!(temp_backfill_candidate(&old_temp, now, unbounded, true));
+        assert_eq!(unbounded, None);
+    }
+
+    /// The bound on timestamps seen in the field: a pass at the latest rewrite
+    /// attributes the latest event only.
+    #[test]
+    fn test_the_backfill_attributes_only_events_the_tables_can_still_explain() {
+        let at = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
+        let bound = backfill_max_event_age(true);
+        let probe = at("2026-11-23T11:00:16.000000+00:00");
+        for ts in [
+            "2026-11-23T07:30:16.374855+00:00",
+            "2026-11-23T08:31:23.002540+00:00",
+            "2026-11-23T10:30:15.138451+00:00",
+            "2026-11-23T10:31:21.927600+00:00",
+        ] {
+            assert!(!backfill_admits(at(ts), probe, bound), "{ts}");
+            assert!(backfill_admits(at(ts), probe, None), "{ts}");
+        }
+        assert!(backfill_admits(
+            at("2026-11-23T11:00:15.642943+00:00"),
+            probe,
+            bound
+        ));
+        let secs = chrono::Duration::seconds(FIM_BACKFILL_MAX_EVENT_AGE_SECS);
+        assert!(backfill_admits(probe - secs, probe, bound));
+        assert!(!backfill_admits(
+            probe - secs - chrono::Duration::milliseconds(1),
+            probe,
+            bound
+        ));
     }
 
     #[cfg(target_os = "windows")]
     #[test]
     fn test_windows_deferred_attribution_retries_on_schedule_then_stops() {
-        let (first, delay) = next_attribution_retry(0).expect("a second attempt");
+        let (first, after_ms) = next_attribution_attempt(0).expect("a second attempt");
         assert_eq!(first, 1);
-        assert_eq!(
-            delay,
-            FIM_ATTRIBUTION_RETRY_DELAYS_MS[1] - FIM_ATTRIBUTION_RETRY_DELAYS_MS[0]
-        );
-        assert!(next_attribution_retry(first).is_none());
+        assert_eq!(after_ms, FIM_ATTRIBUTION_RETRY_DELAYS_MS[1]);
+        assert!(next_attribution_attempt(first).is_none());
     }
 
     /// The handle the probe opens is this process's own, so this process is

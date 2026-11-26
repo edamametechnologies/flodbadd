@@ -50,7 +50,10 @@ pub struct FimEvent {
     /// The writer was inferred, not measured: a process holding a directory
     /// open (the event's own path when it is a directory, or a parent the
     /// Windows tier-3b probe walked up to) may only have been enumerating
-    /// it. The flag lets a consumer tell such a writer from a measured one.
+    /// it; on Windows while the ETW session measures writes, a process
+    /// holding the file itself open is a guess as well (it may only be
+    /// reading the file just changed). The flag lets a consumer tell such a
+    /// writer from a measured one.
     /// `#[serde(default)]`: same upgrade precedent as `process_pid`; an
     /// event from a helper one release behind reads as measured, which is
     /// what every event claimed before.
@@ -329,6 +332,239 @@ impl FimEventStore {
                 event.last_modified = Utc::now();
             }
         }
+    }
+
+    /// Put the actor a kernel table measured on the event `uid`: over a
+    /// missing one, or over one that was only inferred (a process holding
+    /// the file or a parent open when the event was handled). An actor
+    /// already measured stays: a later lookup has no better claim to the
+    /// event than the earlier one. `true` when the event changed; its
+    /// `last_modified` moves then, so an incremental reader sees the
+    /// correction.
+    pub fn attribute_measured_actor(
+        &self,
+        uid: &str,
+        process_name: String,
+        process_path: String,
+        process_pid: u32,
+    ) -> bool {
+        let Some(mut event) = self.events.get_mut(uid) else {
+            return false;
+        };
+        if !process_attribution_missing(&event) && !event.writer_inferred {
+            return false;
+        }
+        let name = Some(process_name).filter(|name| !name.trim().is_empty());
+        let path = Some(process_path).filter(|path| !path.trim().is_empty());
+        if name.is_none() && path.is_none() {
+            return false;
+        }
+        event.process_name = name;
+        event.process_path = path;
+        event.process_pid = Some(process_pid).filter(|pid| *pid > 0);
+        event.writer_inferred = false;
+        event.last_modified = Utc::now();
+        true
+    }
+
+    /// Replace the event's actor with a measured one, whatever it had. Only
+    /// for an actor read from a record nearer to the event than the record
+    /// its current actor was read from (the earlier one was the previous
+    /// operation of the path, the event's own not delivered yet), or than
+    /// the path cache's name. `true` when the event changed.
+    pub fn supersede_actor(
+        &self,
+        uid: &str,
+        process_name: String,
+        process_path: String,
+        process_pid: u32,
+    ) -> bool {
+        let Some(mut event) = self.events.get_mut(uid) else {
+            return false;
+        };
+        let name = Some(process_name).filter(|name| !name.trim().is_empty());
+        let path = Some(process_path).filter(|path| !path.trim().is_empty());
+        if name.is_none() && path.is_none() {
+            return false;
+        }
+        let pid = Some(process_pid).filter(|pid| *pid > 0);
+        if event.process_name == name
+            && event.process_path == path
+            && event.process_pid == pid
+            && !event.writer_inferred
+        {
+            return false;
+        }
+        event.process_name = name;
+        event.process_path = path;
+        event.process_pid = pid;
+        event.writer_inferred = false;
+        event.last_modified = Utc::now();
+        true
+    }
+
+    /// Settle the holder an event was given as a provisional guess: the
+    /// holder chosen once the kernel session's view of each holder is known,
+    /// measured or still a guess. An event whose actor has been measured
+    /// meanwhile (a record arrived) is left alone. `true` when it changed.
+    pub fn settle_holder(
+        &self,
+        uid: &str,
+        process_name: Option<String>,
+        process_path: Option<String>,
+        process_pid: u32,
+        inferred: bool,
+    ) -> bool {
+        let Some(mut event) = self.events.get_mut(uid) else {
+            return false;
+        };
+        if !event.writer_inferred {
+            return false;
+        }
+        let name = process_name.filter(|name| !name.trim().is_empty());
+        let path = process_path.filter(|path| !path.trim().is_empty());
+        if name.is_none() && path.is_none() {
+            return false;
+        }
+        let pid = Some(process_pid).filter(|pid| *pid > 0);
+        if event.process_name == name
+            && event.process_path == path
+            && event.process_pid == pid
+            && event.writer_inferred == inferred
+        {
+            return false;
+        }
+        event.process_name = name;
+        event.process_path = path;
+        event.process_pid = pid;
+        event.writer_inferred = inferred;
+        event.last_modified = Utc::now();
+        true
+    }
+
+    /// Name the process whose close of the file came nearest before the
+    /// notification, whatever the event had: measured when the kernel
+    /// session vouches for its close as the one that raised the event, a
+    /// guess otherwise. Only for the deferred lookup's closer, after a
+    /// record older than the delivery window (the previous write of the
+    /// path) or in place of a guess or a cached name. `true` when the event
+    /// changed.
+    pub fn name_closer(
+        &self,
+        uid: &str,
+        process_name: Option<String>,
+        process_path: Option<String>,
+        process_pid: u32,
+        measured: bool,
+    ) -> bool {
+        let Some(mut event) = self.events.get_mut(uid) else {
+            return false;
+        };
+        let name = process_name.filter(|name| !name.trim().is_empty());
+        let path = process_path.filter(|path| !path.trim().is_empty());
+        if name.is_none() && path.is_none() {
+            return false;
+        }
+        let pid = Some(process_pid).filter(|pid| *pid > 0);
+        if event.process_name == name
+            && event.process_path == path
+            && event.process_pid == pid
+            && event.writer_inferred == !measured
+        {
+            return false;
+        }
+        event.process_name = name;
+        event.process_path = path;
+        event.process_pid = pid;
+        event.writer_inferred = !measured;
+        event.last_modified = Utc::now();
+        true
+    }
+
+    /// Replace the holder settled earlier as the measured writer of the
+    /// event (`settled_pid`), which a later reading of the kernel session
+    /// showed holding the file only through another process's object. An
+    /// event whose writer is no longer that measured holder (a record named
+    /// another since) is left alone. `true` when the event changed.
+    pub fn revise_holder(
+        &self,
+        uid: &str,
+        settled_pid: u32,
+        process_name: Option<String>,
+        process_path: Option<String>,
+        process_pid: u32,
+        inferred: bool,
+    ) -> bool {
+        let Some(mut event) = self.events.get_mut(uid) else {
+            return false;
+        };
+        if event.writer_inferred || event.process_pid != Some(settled_pid) {
+            return false;
+        }
+        let name = process_name.filter(|name| !name.trim().is_empty());
+        let path = process_path.filter(|path| !path.trim().is_empty());
+        if name.is_none() && path.is_none() {
+            return false;
+        }
+        event.process_name = name;
+        event.process_path = path;
+        event.process_pid = Some(process_pid).filter(|pid| *pid > 0);
+        event.writer_inferred = inferred;
+        event.last_modified = Utc::now();
+        true
+    }
+
+    /// Keep the event's actor, as a guess: one read from a record older
+    /// than the delivery window (the previous write of the path), when the
+    /// kernel session forgot the file around the event, so nothing it saw
+    /// vouches for that process or any other. `true` when the event changed.
+    pub fn doubt_actor(&self, uid: &str) -> bool {
+        let Some(mut event) = self.events.get_mut(uid) else {
+            return false;
+        };
+        if event.writer_inferred || process_attribution_missing(&event) {
+            return false;
+        }
+        event.writer_inferred = true;
+        event.last_modified = Utc::now();
+        true
+    }
+
+    /// Name a process as the inferred writer of an event that has no writer
+    /// or an inferred one: a guess never replaces a measurement. `true` when
+    /// the event changed.
+    pub fn infer_writer(
+        &self,
+        uid: &str,
+        process_name: Option<String>,
+        process_path: Option<String>,
+        process_pid: u32,
+    ) -> bool {
+        let Some(mut event) = self.events.get_mut(uid) else {
+            return false;
+        };
+        if !process_attribution_missing(&event) && !event.writer_inferred {
+            return false;
+        }
+        let name = process_name.filter(|name| !name.trim().is_empty());
+        let path = process_path.filter(|path| !path.trim().is_empty());
+        if name.is_none() && path.is_none() {
+            return false;
+        }
+        let pid = Some(process_pid).filter(|pid| *pid > 0);
+        if event.process_name == name
+            && event.process_path == path
+            && event.process_pid == pid
+            && event.writer_inferred
+        {
+            return false;
+        }
+        event.process_name = name;
+        event.process_path = path;
+        event.process_pid = pid;
+        event.writer_inferred = true;
+        event.last_modified = Utc::now();
+        true
     }
 
     pub fn update_content_hash(&self, uid: &str, hash: Option<String>) {
@@ -1364,6 +1600,145 @@ mod tests {
             uid: FimEvent::compute_uid(path, &FimEventType::Modify, &ts),
             last_modified: ts,
         }
+    }
+
+    const LOCAL_STATE: &str = r"C:\Users\u\AppData\Local\Google\Chrome\User Data\Local State";
+
+    /// A browser rewrites its store by renaming a temp file over it; the
+    /// modify that follows was handled while an antivirus engine held the
+    /// file open to scan it, and the holder probe put the engine on the
+    /// event as a guess. The ETW table's record, read once the kernel event
+    /// is delivered, names the process that wrote the content: it replaces
+    /// the guess, pid included, and the event shows up again for an
+    /// incremental reader.
+    #[test]
+    fn a_measured_actor_replaces_a_guessed_writer() {
+        let store = FimEventStore::new();
+        let ts = Utc::now() - ChronoDuration::seconds(2);
+        let mut event = plain_event(LOCAL_STATE, ts, true);
+        event.process_name = Some("MsMpEng.exe".to_string());
+        event.process_path = Some(
+            r"C:\ProgramData\Microsoft\Windows Defender\Platform\4.18\MsMpEng.exe".to_string(),
+        );
+        event.process_pid = Some(3584);
+        event.writer_inferred = true;
+        let uid = event.uid.clone();
+        store.insert(event);
+        let cursor = Utc::now();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+
+        let chrome = r"C:\Program Files\Google\Chrome\Application\chrome.exe";
+        assert!(store.attribute_measured_actor(
+            &uid,
+            "chrome.exe".to_string(),
+            chrome.to_string(),
+            16844
+        ));
+        let events = store.get_events_modified_since(cursor);
+        assert_eq!(events.len(), 1, "the corrected event is read again");
+        let corrected = &events[0];
+        assert_eq!(corrected.process_name.as_deref(), Some("chrome.exe"));
+        assert_eq!(corrected.process_path.as_deref(), Some(chrome));
+        assert_eq!(corrected.process_pid, Some(16844));
+        assert!(!corrected.writer_inferred);
+    }
+
+    /// A missing writer is filled; a measured one is never replaced, by a
+    /// later record of the same path or by an empty answer.
+    #[test]
+    fn a_measured_actor_fills_a_gap_and_never_replaces_a_measurement() {
+        let store = FimEventStore::new();
+        let ts = Utc::now();
+        let event = plain_event(LOCAL_STATE, ts, true);
+        let uid = event.uid.clone();
+        store.insert(event);
+        assert!(!store.attribute_measured_actor(&uid, String::new(), " ".to_string(), 7));
+        assert!(store.attribute_measured_actor(&uid, "chrome.exe".to_string(), String::new(), 0));
+        let filled = store.get_all_events().remove(0);
+        assert_eq!(filled.process_name.as_deref(), Some("chrome.exe"));
+        assert_eq!(filled.process_path, None);
+        assert_eq!(filled.process_pid, None, "pid 0 is no pid");
+        assert!(!filled.writer_inferred);
+
+        assert!(!store.attribute_measured_actor(
+            &uid,
+            "other.exe".to_string(),
+            r"C:\other.exe".to_string(),
+            99
+        ));
+        let kept = store.get_all_events().remove(0);
+        assert_eq!(kept.process_name.as_deref(), Some("chrome.exe"));
+        assert!(!store.attribute_measured_actor(
+            "no-such-uid",
+            "x.exe".to_string(),
+            String::new(),
+            1
+        ));
+    }
+
+    /// A nearer record replaces a measured actor; a holder settles only an
+    /// event still carrying its provisional guess.
+    #[test]
+    fn a_nearer_record_supersedes_and_a_holder_settles_only_a_guess() {
+        let store = FimEventStore::new();
+        let mut event = plain_event(LOCAL_STATE, Utc::now(), true);
+        event.process_name = Some("prev.exe".to_string());
+        event.process_pid = Some(1156);
+        let uid = event.uid.clone();
+        store.insert(event);
+        assert!(store.supersede_actor(&uid, "own.exe".to_string(), String::new(), 2868));
+        assert!(!store.supersede_actor(&uid, "own.exe".to_string(), String::new(), 2868));
+        let got = store.get_all_events().remove(0);
+        assert_eq!(got.process_pid, Some(2868));
+        // Measured: a holder never settles over it.
+        assert!(!store.settle_holder(&uid, Some("x.exe".to_string()), None, 5, false));
+
+        let mut guess = plain_event(LOCAL_STATE, Utc::now(), true);
+        guess.process_name = Some("MsMpEng.exe".to_string());
+        guess.process_pid = Some(3264);
+        guess.writer_inferred = true;
+        let guess_uid = guess.uid.clone();
+        store.insert(guess);
+        assert!(store.settle_holder(
+            &guess_uid,
+            Some("chrome.exe".to_string()),
+            None,
+            16844,
+            false
+        ));
+        let settled = store
+            .get_all_events()
+            .into_iter()
+            .find(|e| e.uid == guess_uid)
+            .unwrap();
+        assert_eq!(settled.process_pid, Some(16844));
+        assert!(!settled.writer_inferred);
+        assert!(!store.settle_holder(&guess_uid, Some("y.exe".to_string()), None, 9, true));
+    }
+
+    /// A guess fills a missing writer and replaces another guess, never a
+    /// measured writer.
+    #[test]
+    fn an_inferred_writer_never_replaces_a_measured_one() {
+        let store = FimEventStore::new();
+        let missing = plain_event(LOCAL_STATE, Utc::now(), true);
+        let uid = missing.uid.clone();
+        store.insert(missing);
+        assert!(store.infer_writer(&uid, Some("chrome.exe".to_string()), None, 16844));
+        let got = store.get_all_events().remove(0);
+        assert_eq!(got.process_pid, Some(16844));
+        assert!(got.writer_inferred);
+        // The same guess again changes nothing; another guess replaces it.
+        assert!(!store.infer_writer(&uid, Some("chrome.exe".to_string()), None, 16844));
+        assert!(store.infer_writer(&uid, Some("other.exe".to_string()), None, 7));
+        // A measured writer stays.
+        assert!(store.attribute_measured_actor(&uid, "w.exe".to_string(), String::new(), 1848));
+        assert!(!store.infer_writer(&uid, Some("chrome.exe".to_string()), None, 16844));
+        let got = store.get_all_events().remove(0);
+        assert_eq!(got.process_pid, Some(1848));
+        assert!(!got.writer_inferred);
+        assert!(!store.infer_writer("no-such-uid", Some("x".to_string()), None, 1));
+        assert!(!store.infer_writer(&uid, None, None, 5));
     }
 
     /// `recent_matching` over a 1,000-event store: the newest N of the

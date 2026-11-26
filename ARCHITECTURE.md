@@ -120,7 +120,7 @@ depends on the platform:
 |---|---|---|
 | macOS | Endpoint Security (`fim_es.rs`) when its client is up; FSEvents through `notify` otherwise, handing over to Endpoint Security if the client comes up later | The ES message itself |
 | Linux | inotify through `notify` | The fanotify writer and creator tables (`fim_fanotify.rs`) |
-| Windows | `ReadDirectoryChangesW` through `notify` | The ETW FileIo tables (`l7_etw.rs`), with a deferred worker that asks again at 2 s and 8 s |
+| Windows | `ReadDirectoryChangesW` through `notify` | The ETW FileIo tables (`l7_etw.rs`), with a deferred worker that asks again at 2 s and 8 s, and settles a sensitive write's holders and closer once the session has delivered past it |
 
 The roots come in three classes (`FimWatchRoots`). Every event under an
 **operator** root is kept. Events under a **default** root (the catalog's
@@ -155,6 +155,22 @@ Attribution is a ladder, tried in order:
    file system's own list of handle holders (`FileProcessIdsUsingFileInformation`)
    on Windows, which for a sensitive event may also walk up to two parent
    directories (an inferred writer). Only four such probes run per backfill pass.
+   On Windows while the ETW session runs, the holder named is chosen by whose
+   file object each holder operated through: one that used only another
+   process's object after its last handle closed (an antivirus engine's
+   filter scanning a file just written) is a guess (an inferred writer); one
+   that opened the file, used a handle to it, or was never seen is measured.
+   When nobody holds the file through an object of its own, the process that
+   closed it last is named as a guess. The event reads the ETW tables again
+   once the session has delivered everything up to it: a record replaces a
+   guess, a cached name, or an answer read from an older operation.
+
+On Windows the ETW tables keep each operation's kernel time, and a lookup
+takes the operation nearest before the event, never a later one. While the
+session runs, the backfill that runs when a consumer reads the events
+attributes only events younger than the tables' TTL
+(`FIM_BACKFILL_MAX_EVENT_AGE_SECS`, 30 s); an older event keeps the writer it
+had.
 
 A delete or rename is attributed to its actor only where the kernel names
 that actor: the Endpoint Security event itself on macOS, the ETW namespace
