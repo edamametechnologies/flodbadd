@@ -358,9 +358,18 @@ pub struct FimWatcher {
     last_get_file_events_fetch_timestamp: Arc<CustomRwLock<DateTime<Utc>>>,
     /// The publications this watcher made when it started: its roots for
     /// the attribution sensors and its stores. [`FimWatcher::stop`]
-    /// withdraws these, never what a watcher started later published.
+    /// withdraws these, never what a watcher started later published. The
+    /// stores' publication is replaced by [`FimWatcher::replace_stores`].
     roots_generation: u64,
     stores_generation: u64,
+    /// The roots this watcher was started with, its stores as last replaced.
+    roots: FimWatchRoots,
+    recursive: bool,
+    /// The store-only roots the directory watcher carries: each that
+    /// existed when it was added, while the directory watcher is the event
+    /// source (not while Endpoint Security is).
+    notify_store_roots: Vec<PathBuf>,
+    store_roots_on_notify: bool,
     #[cfg(target_os = "windows")]
     _hash_worker: Option<std::thread::JoinHandle<()>>,
     #[cfg(target_os = "windows")]
@@ -368,6 +377,18 @@ pub struct FimWatcher {
 }
 
 pub const FIM_PROCESS_ATTRIBUTION_BACKFILL_LIMIT: usize = 128;
+
+/// What [`FimWatcher::replace_stores`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreReplacement {
+    /// The stores asked for are the ones published.
+    Unchanged,
+    /// Published again: `before` stores, now `after`.
+    Replaced { before: usize, after: usize },
+    /// A watcher started after this one replaced the publication: nothing
+    /// was changed.
+    NotPublished,
+}
 
 impl FimWatcher {
     /// Watch `paths`, every one of them an operator's choice: every event
@@ -393,6 +414,7 @@ impl FimWatcher {
             .collect();
         let store = Arc::new(FimEventStore::new());
         let running = Arc::new(AtomicBool::new(true));
+        let mut notify_store_roots: Vec<PathBuf> = Vec::new();
 
         #[cfg(target_os = "windows")]
         let (hash_tx, hash_rx) = std::sync::mpsc::sync_channel(FIM_HASH_WORK_QUEUE_CAPACITY);
@@ -595,6 +617,8 @@ impl FimWatcher {
                     }
                     if let Err(e) = batch.add(root, RecursiveMode::Recursive) {
                         warn!("FIM: failed to watch store root {}: {}", root.display(), e);
+                    } else {
+                        notify_store_roots.push(root.clone());
                     }
                 }
             }
@@ -603,6 +627,7 @@ impl FimWatcher {
                 // `watch` failed was dropped before the batch.
                 warn!("FIM: failed to start watching the roots: {}", e);
                 actual_paths.clear();
+                notify_store_roots.clear();
             }
         }
 
@@ -633,6 +658,14 @@ impl FimWatcher {
             &store_only_roots,
             config.recursive,
         );
+        // Whether the directory watcher carries the store-only roots: when
+        // it is the event source (macOS also when an earlier watcher's
+        // Endpoint Security sink sends this one back to FSEvents, below).
+        #[cfg(target_os = "macos")]
+        let mut store_roots_on_notify = !es_source;
+        #[cfg(not(target_os = "macos"))]
+        let store_roots_on_notify = !es_source;
+
         // The stores themselves, for the store-writer record the sensors
         // feed. Published with every start, also with none: a start is a new
         // instance of the record. A caller that had no home to resolve them
@@ -673,9 +706,12 @@ impl FimWatcher {
                             warn!("FIM: failed to watch {}: {}", path.display(), e);
                         }
                     }
+                    store_roots_on_notify = true;
                     for root in store_only_roots.iter().filter(|root| root.exists()) {
                         if let Err(e) = batch.add(root, RecursiveMode::Recursive) {
                             warn!("FIM: failed to watch store root {}: {}", root.display(), e);
+                        } else {
+                            notify_store_roots.push(root.clone());
                         }
                     }
                     if let Ok(probe) = &delivery {
@@ -750,6 +786,10 @@ impl FimWatcher {
             last_get_file_events_fetch_timestamp: Arc::new(CustomRwLock::new(Utc::now())),
             roots_generation,
             stores_generation,
+            roots,
+            recursive: config.recursive,
+            notify_store_roots,
+            store_roots_on_notify,
             #[cfg(target_os = "windows")]
             _hash_worker: hash_worker,
             #[cfg(target_os = "windows")]
@@ -771,6 +811,145 @@ impl FimWatcher {
         #[cfg(target_os = "macos")]
         crate::fim_es::uninstall_if(self.roots_generation);
         info!("FIM: watcher stopped");
+    }
+
+    /// The stores this watcher publishes for the record.
+    pub fn stores(&self) -> &[crate::store_writers::StoreSpec] {
+        &self.roots.stores
+    }
+
+    /// Why this watcher publishes no store, when its caller had no home for
+    /// them.
+    pub fn stores_unresolved(&self) -> Option<&str> {
+        self.roots.stores_unresolved.as_deref()
+    }
+
+    /// The publication of this watcher's roots: which watcher a caller
+    /// holds, across restarts.
+    pub fn roots_generation(&self) -> u64 {
+        self.roots_generation
+    }
+
+    /// Attach, change or detach this running watcher's stores, the watch
+    /// roots untouched: the store-writer record is published again for
+    /// `stores` (or as not resolved, with `unresolved`), the store-only roots
+    /// follow in the attribution roots, the directory watcher and (Linux)
+    /// the fanotify marks, and the events of every other root keep arriving
+    /// into the same event store. Nothing happens when the stores are the
+    /// ones published, or when a watcher started after this one replaced
+    /// the publication (this one is stale and stops soon).
+    ///
+    /// Detaching publishes no store: nothing is recorded or read for one
+    /// from then on. A fanotify mark already placed on a detached store
+    /// directory stays until the directory goes (marks are not removed
+    /// here); nothing records from it, since no store is published.
+    pub fn replace_stores(
+        &mut self,
+        stores: Vec<crate::store_writers::StoreSpec>,
+        unresolved: Option<String>,
+    ) -> StoreReplacement {
+        let unresolved = if stores.is_empty() { unresolved } else { None };
+        if stores == self.roots.stores && unresolved == self.roots.stores_unresolved {
+            return StoreReplacement::Unchanged;
+        }
+        let published = match &unresolved {
+            Some(reason) => {
+                crate::store_writers::configure_unresolved_if(self.stores_generation, reason)
+            }
+            None => crate::store_writers::configure_if(self.stores_generation, &stores),
+        };
+        let Some(stores_generation) = published else {
+            return StoreReplacement::NotPublished;
+        };
+        self.stores_generation = stores_generation;
+        let before = self.roots.stores.len();
+        let after = stores.len();
+        let old_only = self.store_only_roots();
+        self.roots.stores = stores;
+        self.roots.stores_unresolved = unresolved;
+        let new_only = self.store_only_roots();
+        crate::fim_attribution::replace_record_only_if(self.roots_generation, &new_only);
+
+        if self.store_roots_on_notify {
+            let removed: Vec<PathBuf> = self
+                .notify_store_roots
+                .iter()
+                .filter(|root| !new_only.contains(root))
+                .cloned()
+                .collect();
+            let added: Vec<PathBuf> = new_only
+                .iter()
+                .filter(|root| root.exists() && !self.notify_store_roots.contains(root))
+                .cloned()
+                .collect();
+            if !removed.is_empty() || !added.is_empty() {
+                let mut batch = self._watcher.paths_mut();
+                for root in &removed {
+                    if let Err(e) = batch.remove(root) {
+                        debug!("FIM: store root {} not unwatched: {}", root.display(), e);
+                    }
+                }
+                let mut watched = Vec::new();
+                for root in &added {
+                    match batch.add(root, RecursiveMode::Recursive) {
+                        Ok(()) => watched.push(root.clone()),
+                        Err(e) => {
+                            warn!("FIM: failed to watch store root {}: {}", root.display(), e)
+                        }
+                    }
+                }
+                match batch.commit() {
+                    Ok(()) => {
+                        self.notify_store_roots
+                            .retain(|root| !removed.contains(root));
+                        self.notify_store_roots.extend(watched);
+                    }
+                    Err(e) => warn!("FIM: failed to change the watched store roots: {}", e),
+                }
+            }
+        }
+
+        // Linux: the fanotify marks of the store roots added (a root that
+        // does not exist yet is awaited), and the store directories' masks
+        // for the stores now published.
+        #[cfg(all(target_os = "linux", feature = "ebpf"))]
+        {
+            let added: Vec<PathBuf> = new_only
+                .iter()
+                .filter(|root| !old_only.contains(root))
+                .cloned()
+                .collect();
+            let existing: Vec<PathBuf> =
+                added.iter().filter(|root| root.exists()).cloned().collect();
+            let awaited: Vec<PathBuf> = added
+                .iter()
+                .filter(|root| !root.exists())
+                .cloned()
+                .collect();
+            // A detached store's directories are masked again when a store
+            // holds them again, whatever inode they have by then.
+            crate::fim_fanotify::forget_unpublished_store_masks();
+            crate::fim_fanotify::init(&existing);
+            crate::fim_fanotify::await_roots(&awaited);
+        }
+        #[cfg(not(all(target_os = "linux", feature = "ebpf")))]
+        let _ = &old_only;
+
+        info!(
+            "FIM: stores replaced on the running watcher ({} -> {} store(s))",
+            before, after
+        );
+        StoreReplacement::Replaced { before, after }
+    }
+
+    /// The store-only roots of the stores in place: the stores' roots no
+    /// watch root covers, without those the recursive guard refuses.
+    fn store_only_roots(&self) -> Vec<PathBuf> {
+        self.roots
+            .store_only_roots()
+            .into_iter()
+            .filter(|root| !(self.recursive && is_forbidden_recursive_root(root)))
+            .collect()
     }
 
     pub fn store(&self) -> &FimEventStore {
@@ -2757,6 +2936,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(store_writers)]
     fn test_start_refuses_recursive_root_watch() {
         let config = FimConfig {
             recursive: true,
@@ -2806,6 +2986,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(store_writers)]
     fn test_fim_watcher_lifecycle() {
         let temp = tempfile::tempdir().expect("create temp dir");
         let config = FimConfig {
@@ -2838,6 +3019,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(store_writers)]
     fn test_delivery_probe_events_come_back_and_stay_out_of_the_store() {
         let temp = tempfile::tempdir().expect("create temp dir");
         let probe_dir = tempfile::tempdir().expect("create probe dir");
@@ -2887,6 +3069,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(store_writers)]
     fn test_fim_watcher_nonexistent_path() {
         let config = FimConfig::default();
         let watcher = FimWatcher::start(
@@ -2899,6 +3082,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(store_writers)]
     fn test_fim_sensitive_event_detection() {
         let temp = tempfile::tempdir().expect("create temp dir");
         let ssh_dir = temp.path().join(".ssh");
@@ -2977,6 +3161,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(store_writers)]
     fn test_fim_watcher_create_modify_delete() {
         let temp = tempfile::tempdir().expect("create temp dir");
         let config = FimConfig {
@@ -3576,6 +3761,7 @@ mod tests {
     /// AppData\Local kept every write under it (a Windows 10 host's helper:
     /// about 33,000 FIM events an hour, 2026-10-13).
     #[test]
+    #[serial_test::serial(store_writers)]
     fn test_default_roots_get_the_early_drop_operator_roots_keep_everything() {
         let dir = plain_scratch_dir("default-roots");
         let plain = dir.join("state.json");
@@ -3960,6 +4146,120 @@ mod tests {
         watcher.stop();
         assert!(!crate::store_writers::is_configured());
         assert!(!crate::fim_attribution::is_record_only(&transcript_str));
+        let _ = std::fs::remove_dir_all(&watched);
+        let _ = std::fs::remove_dir_all(&store_root);
+    }
+
+    /// The stores of a running watcher are attached, then detached, in
+    /// place: the record is published and withdrawn, the store-only roots
+    /// follow, and the watch roots keep delivering into the same event
+    /// store. A watcher a newer one replaced changes nothing.
+    #[test]
+    #[serial_test::serial(store_writers)]
+    fn test_a_running_watcher_attaches_then_detaches_its_stores_and_keeps_its_roots() {
+        let watched = plain_scratch_dir("replace-watched");
+        let store_root = plain_scratch_dir("replace-store");
+        let transcript = store_root.join("p").join("s.jsonl");
+        let transcript_str = transcript.to_string_lossy().to_string();
+        let spec = store_spec("claude_code", &[store_root.to_string_lossy().as_ref()], &[]);
+
+        let mut watcher = FimWatcher::start_with_roots(
+            FimWatchRoots::operator(vec![watched.clone()]),
+            FimConfig::default(),
+        )
+        .expect("start watcher");
+        assert!(!crate::store_writers::is_configured());
+        assert!(!crate::fim_attribution::is_record_only(&transcript_str));
+        let roots_generation = crate::fim_attribution::roots_generation();
+        assert_eq!(watcher.roots_generation(), roots_generation);
+
+        // Attached.
+        assert_eq!(
+            watcher.replace_stores(vec![spec.clone()], None),
+            StoreReplacement::Replaced {
+                before: 0,
+                after: 1
+            }
+        );
+        assert_eq!(watcher.stores(), &[spec.clone()]);
+        assert!(crate::store_writers::is_configured());
+        assert_eq!(
+            crate::store_writers::classify(&transcript_str),
+            Some((
+                "claude_code".to_string(),
+                crate::store_writers::StoreFileKind::Transcript
+            ))
+        );
+        assert!(crate::fim_attribution::is_record_only(&transcript_str));
+        assert!(crate::fim_attribution::is_attributable(&transcript_str));
+        assert_eq!(
+            crate::fim_attribution::roots_generation(),
+            roots_generation,
+            "the watch roots' publication is the same one"
+        );
+        assert_eq!(watcher.watch_paths(), &[watched.clone()]);
+        fs::write(watched.join("after-attach.txt"), "a").expect("write");
+        assert!(
+            poll_for_path(watcher.store(), "after-attach.txt", 5000).is_some(),
+            "the watch root still delivers after the stores were attached"
+        );
+        assert_eq!(
+            watcher.replace_stores(vec![spec.clone()], None),
+            StoreReplacement::Unchanged
+        );
+
+        // Detached.
+        assert_eq!(
+            watcher.replace_stores(Vec::new(), None),
+            StoreReplacement::Replaced {
+                before: 1,
+                after: 0
+            }
+        );
+        assert!(watcher.stores().is_empty());
+        assert!(!crate::store_writers::is_configured());
+        assert_eq!(crate::store_writers::classify(&transcript_str), None);
+        assert!(!crate::fim_attribution::is_record_only(&transcript_str));
+        assert!(!crate::fim_attribution::is_attributable(&transcript_str));
+        fs::write(watched.join("after-detach.txt"), "b").expect("write");
+        assert!(
+            poll_for_path(watcher.store(), "after-detach.txt", 5000).is_some(),
+            "the watch root still delivers after the stores were detached"
+        );
+        assert!(
+            watcher
+                .store()
+                .get_all_events()
+                .iter()
+                .any(|e| e.path.ends_with("after-attach.txt")),
+            "the events before the change are kept"
+        );
+
+        // Not resolved, then resolved again.
+        assert_eq!(
+            watcher.replace_stores(Vec::new(), Some("no_home".to_string())),
+            StoreReplacement::Replaced {
+                before: 0,
+                after: 0
+            }
+        );
+        assert!(crate::store_writers::stores_unresolved());
+        assert_eq!(watcher.stores_unresolved(), Some("no_home"));
+
+        // A newer watcher's publication is not this one's to change.
+        let newer = FimWatcher::start_with_roots(
+            FimWatchRoots::operator(vec![watched.clone()]),
+            FimConfig::default(),
+        )
+        .expect("start a newer watcher");
+        assert_eq!(
+            watcher.replace_stores(vec![spec.clone()], None),
+            StoreReplacement::NotPublished
+        );
+        assert!(!crate::store_writers::is_configured());
+        assert!(!crate::fim_attribution::is_record_only(&transcript_str));
+        watcher.stop();
+        newer.stop();
         let _ = std::fs::remove_dir_all(&watched);
         let _ = std::fs::remove_dir_all(&store_root);
     }

@@ -316,6 +316,7 @@ To prevent unbounded memory growth on high-activity devices:
 | port cache | `l7.rs` | 10,000 entries (`PORT_CACHE_MAX_ENTRIES`), 5 min TTL | L7 resolution cache |
 | `FimEventStore` | `fim_events.rs` | 10,000 events (`FIM_MAX_EVENTS`), 8 hours | FIM event store |
 | process-event ring | `process_events.rs` | 16,384 events (`PROCESS_EVENT_RING_MAX`) | Oldest evicted and counted |
+| live record | `process_events.rs` | 8,192 processes (`LIVE_PROCESSES_MAX`), 4 events each (`LIVE_EVENTS_PER_PROCESS`) | A process past the bound is not kept, and counted |
 | store-writer record | `store_writers.rs` | 1,024 files (`MAX_FILES`), 4 process rows each | What leaves is counted |
 | credential opens | `credential_opens.rs` | 4,096 processes (`MAX_PIDS`), 32 paths each | Least recently active dropped |
 
@@ -422,6 +423,12 @@ Properties that are load-bearing:
   process across an exec, and a reused pid is told apart.
 - **Unmeasured is `None`.** A field a platform cannot vouch for (signing
   identity outside macOS, for instance) stays `None`, never a guessed value.
+- **Runtime switches by name.** An event can say which of a given set of
+  environment variable names the process's environment defines
+  (`runtime_switches`; `process_events::set_runtime_switch_names` gives the
+  names). Names only, never a value: an environment holds secrets. Read on
+  macOS, from an exec and from the rundown; `None` on the other platforms and
+  while no name is given.
 - **Argv never enters the ring raw.** Only a SHA-256 digest and an argument
   count, because argv routinely carries secrets.
 - **A window, not a store.** At the sensors' rate the ring holds minutes; a
@@ -433,6 +440,25 @@ Properties that are load-bearing:
 Pushes come from kernel-callback threads, so the ring is taken through a
 non-blocking try-lock and a contended push is dropped and counted rather than
 blocking a sensor thread.
+
+**The live record.** A consumer in another process that starts after the
+sensor would find the ring's last minutes only, and no creation or image for
+the processes that were already running. The process that serves the stream
+to another one asks for the live record once, before any sensor runs
+(`process_events::keep_live_processes`). Beside the ring and under its lock
+(`EventStream`), it keeps for each process whose exit the stream has not
+delivered the event that began its record (its fork, its rundown row, or an
+exec whose fork was not seen) and the newest after it: at most
+`LIVE_EVENTS_PER_PROCESS` events each, for at most `LIVE_PROCESSES_MAX`
+processes (a process past the bound is not kept, and counted).
+`process_events::since_with_live` returns the ring's events at or after a
+timestamp together with the live record's events the ring evicted, whole
+processes only, both read at one point of the stream. An exec or a rundown
+row whose start differs from the record's by more than
+`LIVE_START_TOLERANCE_MS` begins a new record: the pid was handed out again.
+`process_events::forget_live_processes` drops the processes a listing showed
+gone, for an exit the stream did not deliver. A process whose consumer reads
+the ring in process does not keep the live record.
 
 ### Credential opens
 
@@ -451,8 +477,10 @@ the catalog's `open_ttl_secs`; nothing is written to disk.
 processes that operated on it: pid, kernel start, the operations as a bit mask
 (`ops::CREATE`, `WRITE`, `TRUNCATE`, `RENAME_TO`, `REMOVE`, ...), first and
 last time, and which process created it. The file monitor publishes the
-stores (`FimWatchRoots::with_stores`); the three sensors report into the
-record from their handlers. A reader takes what changed (`take_dirty`,
+stores (`FimWatchRoots::with_stores`), and a running monitor attaches, changes
+or detaches them in place (`FimWatcher::replace_stores`: the record is
+published again and the watch roots keep delivering); the three sensors
+report into the record from their handlers. A reader takes what changed (`take_dirty`,
 `rows_since`) and reads the files itself: the record holds no file content.
 It says what it can vouch for: anything that leaves the bounded record, a
 lost-event report from a sensor, or a store directory without a watch moves

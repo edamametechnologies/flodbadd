@@ -185,7 +185,8 @@ Exec argv never crosses the kernel boundary. The consumer reads
 the argument count (invariant I5). A process that is already gone yields
 `None`, which reads as unmeasured rather than empty. An exec's `ppid` is the
 `proc_parent` row when the fork was seen after attach, else the parent in
-`/proc/<pid>/stat`.
+`/proc/<pid>/stat`. No environment is read: `runtime_switches` stays `None`
+on every Linux event.
 
 Exec and fork events carry `process_start_ms`, the process's start as the
 kernel records it, in milliseconds since the Unix epoch (cd07651). The
@@ -422,8 +423,8 @@ directories are marked from the notify watcher only.
 
 Both groups also feed `src/store_writers.rs` (3f348ac, 9adb115). A store is a
 set of directories an application keeps one file per unit of work in; the
-file monitor publishes the stores when it starts and withdraws them when it
-stops. While they are published the record keeps, per store file and within
+file monitor publishes the stores when it starts, replaces them in place while
+it runs (`FimWatcher::replace_stores`) and withdraws them when it stops. While they are published the record keeps, per store file and within
 fixed bounds, the processes that operated on it (pid, kernel start, the
 operations as a bit mask, first and last time), the creation the sensor saw,
 and what each store vouches for (its gaps, its directories without a watch,
@@ -449,6 +450,11 @@ What fanotify contributes:
 - A table entry never stands for a mark. The store-file mark is added again
   on every operation (`FAN_MARK_ADD` is idempotent), and an entry is used
   only while its path still names that inode.
+- The directories already given the store mask are remembered, and a
+  directory no published store holds any more, or one that was removed, is
+  forgotten (`store_writers::store_masks_to_forget`): a store published
+  again, or a directory created again, is marked again on the inode it has
+  then.
 - A store root that does not exist yet is awaited (`await_roots()`): the
   nearest existing directory above it is marked for creations only, then each
   directory created on the way, and the root, once created, is marked with

@@ -346,6 +346,19 @@ pub(crate) fn extended_subscription_step(wanted: bool, subscribed: bool) -> Exte
     }
 }
 
+/// The order the rundown records the running processes in: oldest first by
+/// their start in milliseconds (`None`, a start not read, last), then by pid.
+/// A parent precedes its children, so their agent bindings read its record;
+/// ordered by the second, a parent and a child started in the same second
+/// went by pid, and a pid handed out again after a wrap put the child first.
+#[cfg_attr(
+    not(all(target_os = "macos", feature = "endpointsecurity")),
+    allow(dead_code)
+)]
+pub(crate) fn rundown_order<T>(rows: &mut [(u32, Option<u64>, T)]) {
+    rows.sort_by_key(|(pid, start_ms, _)| (start_ms.unwrap_or(u64::MAX), *pid));
+}
+
 /// How often the client's thread looks at the published stores when nothing
 /// woke it.
 #[cfg_attr(
@@ -353,6 +366,27 @@ pub(crate) fn extended_subscription_step(wanted: bool, subscribed: bool) -> Exte
     allow(dead_code)
 )]
 pub(crate) const EXTENDED_RECHECK: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[cfg(test)]
+mod rundown_order_tests {
+    use super::rundown_order;
+
+    /// Oldest first by the millisecond start: a parent and a child started
+    /// in the same second, the child under a smaller pid (handed out again
+    /// after a wrap), the parent first; a start not read last.
+    #[test]
+    fn the_rundown_records_a_parent_before_its_child_within_one_second() {
+        let mut rows = vec![
+            (100u32, Some(1_794_000_000_700u64), "child"),
+            (90_000, Some(1_794_000_000_200), "parent"),
+            (5, None, "unread"),
+            (7, Some(1_793_999_999_999), "older"),
+        ];
+        rundown_order(&mut rows);
+        let order: Vec<&str> = rows.iter().map(|(_, _, name)| *name).collect();
+        assert_eq!(order, vec!["older", "parent", "child", "unread"]);
+    }
+}
 
 #[cfg(test)]
 mod global_sequence_tests {
@@ -549,6 +583,7 @@ mod macos {
             net_dst: None,
             process_start_ms: None,
             creator_verified: None,
+            runtime_switches: None,
         });
     }
 
@@ -866,25 +901,46 @@ mod macos {
         /// `xpcproxy`) and its children's ancestry stopped at it (the agent
         /// ancestry of a tool the harness started before the helper did;
         /// 2026-11-04). A row the handler
-        /// already wrote (a fork or exec seen first) is left alone. The rows
-        /// written here carry no signing facts (the exit arm reads them from
-        /// the message), and their image epoch is the rundown itself, so no
-        /// L7 cache entry is re-read from them (`ImageEpoch::newer_than`). The
-        /// parent is named only when it is older than the child: a reused pid
-        /// is not the parent.
+        /// already wrote (a fork or exec seen first) is left alone. Each row
+        /// carries the signature of the code the process runs as the kernel
+        /// holds it (`l7_macos::running_code_signature`, the start read before
+        /// and after), the facts an exec message would have given; a process
+        /// whose signature could not be read that way carries none
+        /// (unmeasured, never unsigned), and which of the runtime switches
+        /// the sensor looks for its environment holds, read from the area
+        /// its exec left (`process_args::procargs2_runtime_switches`: names
+        /// only; none where the area cannot be read). Their image epoch is
+        /// the rundown itself, so no L7 cache entry is re-read from them
+        /// (`ImageEpoch::newer_than`). The parent is named only when it is
+        /// older than the child: a reused pid is not the parent. Rows are
+        /// recorded oldest first by their start in milliseconds, so a
+        /// parent's row is in the ring before its children's, a parent and a
+        /// child started in the same second included, and their agent
+        /// bindings can read it.
         fn rundown_running_processes(table: &DashMap<u32, EsProcessInfo>) -> usize {
             let now = Instant::now();
             let pids = crate::l7_macos::list_all_pids();
+            // Each process's start in milliseconds (the reading every other
+            // reader of a live process takes, seconds and microseconds; the
+            // whole seconds where it cannot be read): a parent and a child
+            // started in the same second are ordered by it.
             let mut starts: HashMap<u32, u64> = HashMap::with_capacity(pids.len());
-            let mut rows: Vec<(u32, u32, u32, u64)> = Vec::with_capacity(pids.len());
+            let mut rows: Vec<(u32, Option<u64>, (u32, u32, u64))> = Vec::with_capacity(pids.len());
             for pid in pids {
                 if let Some((ppid, uid, start)) = crate::l7_macos::process_bsd_info(pid) {
-                    starts.insert(pid, start);
-                    rows.push((pid, ppid, uid, start));
+                    let start_ms = crate::process_events::process_start_ms(pid)
+                        .or_else(|| start.checked_mul(1_000));
+                    starts.insert(pid, start_ms.unwrap_or(u64::MAX));
+                    rows.push((pid, start_ms, (ppid, uid, start)));
                 }
             }
+            super::rundown_order(&mut rows);
+            // The runtime switches looked for in each environment (names
+            // only): none until foundation hands them over, and then no
+            // environment is read.
+            let switch_names = crate::process_events::runtime_switch_names();
             let mut recorded = 0usize;
-            for (pid, ppid, uid, start_time) in rows {
+            for (pid, process_start_ms, (ppid, uid, start_time)) in rows {
                 if pid == 0 || table.contains_key(&pid) {
                     continue;
                 }
@@ -895,9 +951,11 @@ mod macos {
                 };
                 let parent_older = ppid != 0
                     && ppid != pid
-                    && starts
-                        .get(&ppid)
-                        .is_some_and(|parent_start| *parent_start <= start_time);
+                    && process_start_ms.is_some_and(|start| {
+                        starts
+                            .get(&ppid)
+                            .is_some_and(|parent_start| *parent_start <= start)
+                    });
                 let parent_path = if parent_older {
                     crate::l7_macos::process_identity(ppid)
                         .map(|(_, path)| path)
@@ -909,7 +967,16 @@ mod macos {
                 let username = uzers::get_user_by_uid(uid)
                     .map(|user| user.name().to_string_lossy().to_string())
                     .unwrap_or_default();
-                let args = crate::process_args::macos_command_line(pid).unwrap_or_default();
+                // The arguments and the environment's runtime switches, from
+                // one read of the process's area (names only).
+                let (args, runtime_switches) =
+                    crate::process_args::macos_command_line_and_runtime_switches(
+                        pid,
+                        &switch_names,
+                    );
+                let args = args.unwrap_or_default();
+                let signature = process_start_ms
+                    .and_then(|start| crate::l7_macos::running_code_signature(pid, start));
                 let info = EsProcessInfo {
                     pid,
                     ppid,
@@ -921,9 +988,17 @@ mod macos {
                     username,
                     start_time,
                     code_signing_flags: 0,
-                    is_platform_binary: false,
-                    signing_id: String::new(),
-                    team_id: String::new(),
+                    is_platform_binary: signature
+                        .as_ref()
+                        .is_some_and(|signature| signature.is_platform_binary),
+                    signing_id: signature
+                        .as_ref()
+                        .and_then(|signature| signature.signing_id.clone())
+                        .unwrap_or_default(),
+                    team_id: signature
+                        .as_ref()
+                        .and_then(|signature| signature.team_id.clone())
+                        .unwrap_or_default(),
                     parent_process_name: if parent_path.is_empty() {
                         String::new()
                     } else {
@@ -955,9 +1030,15 @@ mod macos {
                         proc_events::argv_digest(&args)
                     },
                     argv_len: (!args.is_empty()).then_some(args.len() as u32),
-                    signing_id: None,
-                    team_id: None,
-                    is_platform_binary: None,
+                    signing_id: signature
+                        .as_ref()
+                        .and_then(|signature| signature.signing_id.clone()),
+                    team_id: signature
+                        .as_ref()
+                        .and_then(|signature| signature.team_id.clone()),
+                    is_platform_binary: signature
+                        .as_ref()
+                        .map(|signature| signature.is_platform_binary),
                     platform_path_marked: false,
                     target_pid: None,
                     target_process_path: None,
@@ -966,9 +1047,9 @@ mod macos {
                     net_dst: None,
                     // The same reading as every other reader of a
                     // live process (seconds and microseconds).
-                    process_start_ms: crate::process_events::process_start_ms(pid)
-                        .or_else(|| start_time.checked_mul(1_000)),
+                    process_start_ms,
                     creator_verified: None,
+                    runtime_switches,
                 });
                 recorded += 1;
             }
@@ -1181,9 +1262,12 @@ mod macos {
                                 parent_process_path: child_parent_path,
                                 argv_sha256: None,
                                 argv_len: None,
-                                signing_id: None,
-                                team_id: None,
-                                is_platform_binary: None,
+                                // The child runs its parent's code until it
+                                // execs: the kernel's signing facts of the
+                                // child, as on an exec.
+                                signing_id: optional_identity(child.signing_id().to_string_lossy()),
+                                team_id: optional_identity(child.team_id().to_string_lossy()),
+                                is_platform_binary: Some(child.is_platform_binary()),
                                 platform_path_marked: false,
                                 target_pid: None,
                                 target_process_path: None,
@@ -1194,6 +1278,7 @@ mod macos {
                                     .start_time()
                                     .and_then(crate::process_events::system_time_ms),
                                 creator_verified: None,
+                                runtime_switches: None,
                             });
                         }
                         Some(Event::NotifyExec(exec)) => {
@@ -1210,6 +1295,14 @@ mod macos {
                                         .to_string()
                                 })
                                 .collect();
+
+                            // Which runtime switches the environment the
+                            // kernel received holds: names only, no value
+                            // is read or kept.
+                            let runtime_switches = proc_events::runtime_switches_in(
+                                exec.envs().map(|entry| entry.as_bytes()),
+                                &proc_events::runtime_switch_names(),
+                            );
 
                             let cs_flags = target.codesigning_flags();
                             let is_platform = target.is_platform_binary();
@@ -1323,6 +1416,7 @@ mod macos {
                                     .start_time()
                                     .and_then(proc_events::system_time_ms),
                                 creator_verified: None,
+                                runtime_switches,
                             });
                         }
                         Some(Event::NotifyExit(_)) => {
@@ -1406,6 +1500,7 @@ mod macos {
                                 net_dst: None,
                                 process_start_ms: None,
                                 creator_verified: None,
+                                runtime_switches: None,
                             });
                         }
                         Some(Event::NotifyGetTask(get_task)) => {

@@ -177,9 +177,24 @@ start time) and pushes a `Running` process event, as the ETW `Process/DCStart` r
 on Windows. Without it such a process had no kernel record, and the ancestry of its
 children stopped at it.
 
-- A rundown row carries no signing facts: the kernel vouched for none in a message. Its
-  `Running` event leaves `signing_id`, `team_id` and `is_platform_binary` unmeasured, and
-  the exit arm reads them from the EXIT message instead.
+- A rundown row carries the signing facts of the code the process runs, as the kernel
+  holds them for the process (`l7_macos::running_code_signature`: the status flags, the
+  signing identifier and the team identifier `csops` answers for the pid). They are the
+  facts an exec message would have given, not those of the file on disk, which can have
+  changed since the process loaded it. They are read only while the pid is still the
+  process the row describes (its start is read before and after), and code the kernel
+  does not hold valid, or that a debugger is attached to, is reported with no identifier,
+  no team and no platform mark. Where
+  the read fails, the `Running` event leaves `signing_id`, `team_id` and
+  `is_platform_binary` unmeasured, never "unsigned", and the exit arm reads them from the
+  EXIT message instead.
+- A rundown row says which runtime switches its environment holds (see "Process-event
+  monitoring stream"), read with its arguments from one read of the process's argument and
+  environment area (`process_args::macos_command_line_and_runtime_switches`); unmeasured
+  where the area cannot be read.
+- Rows are recorded oldest first by their start in milliseconds (`rundown_order`), so a
+  parent's row and event precede its children's, a parent and a child started in the same
+  second included.
 - The parent is named only when the listed parent started no later than the child. A pid
   that was handed out again is not the parent.
 - The row's image epoch is the rundown itself (`known_since` equals `image_since`), so no
@@ -395,11 +410,11 @@ The ES handler pushes into the cross-platform ring in `src/process_events.rs`:
 
 | Kind | Source event | Notes |
 |---|---|---|
-| `Exec` | `NOTIFY_EXEC` | Carries `signing_id`, `team_id`, `is_platform_binary` from the kernel message, plus `argv_sha256` and `argv_len` |
-| `Fork` | `NOTIFY_FORK` | No argv (the child has not exec'd) |
+| `Exec` | `NOTIFY_EXEC` | Carries `signing_id`, `team_id`, `is_platform_binary` from the kernel message, plus `argv_sha256` and `argv_len`, and `runtime_switches` from the environment the message carries |
+| `Fork` | `NOTIFY_FORK` | No argv (the child has not exec'd). The child's `signing_id`, `team_id` and `is_platform_binary` from the message: it runs its parent's code until it execs |
 | `Exit` | `NOTIFY_EXIT` | Name, path and parent from the removed process-table row, or from the message when the row is missing. Signing id and team id from the row when it holds them, else from the message; `is_platform_binary` from the message |
 | `TaskAccess` | `NOTIFY_GET_TASK` / `NOTIFY_GET_TASK_READ` | `target_pid` and `target_process_path` name the victim; `task_access_mode` is 2 for the control port and 1 for the read-only port. Coalesced (below) |
-| `Running` | none: the rundown | A process already running when the client subscribed: pid, image, argv digest, and its parent only when the parent started no later than it did. No signing facts |
+| `Running` | none: the rundown | A process already running when the client subscribed: pid, image, argv digest, and its parent only when the parent started no later than it did. The running code's signing facts and `runtime_switches` where they could be read (see "The rundown") |
 
 `Exec`, `Fork` and `Running` events carry `process_start_ms`, the process's start as the
 kernel records it, in milliseconds since the Unix epoch: from the message (`start_time()` of
@@ -408,6 +423,13 @@ the exec target or of the forked child) or, for the rundown, from
 on macOS). It does not depend on when the event was delivered and it stays the same across
 an exec, so two events that name the same pid and the same start describe the same process.
 `Exit` and `TaskAccess` events leave it unset.
+
+`runtime_switches` says, for each environment variable name the sensor was told to look for
+(`process_events::set_runtime_switch_names`), whether the process's environment defines it.
+Only names are compared (`process_events::runtime_switches_in`): no value is read or kept,
+since an environment holds secrets. An `Exec` reads the environment the kernel received
+with the exec; a `Running` row reads the process's own area. It is `None` on a `Fork`,
+where the area could not be read, and while no name was given: unmeasured.
 
 Invariant I5: raw argv never enters the ring. Only a SHA-256 digest over the NUL-joined argv
 and the argument count are stored. The `EsProcessInfo.args` vector in the process table is a
@@ -447,6 +469,16 @@ together with the timestamp of the oldest event the ring still holds, so the con
 tell when the ring turned over past its watermark. It returns `None` when the lock was
 contended, never an empty answer standing for "no events".
 
+A consumer in another process that starts after the sensor would find the ring's last
+minutes only. The process that serves the stream to another one keeps the live record
+beside the ring (`process_events::keep_live_processes`): for each process whose exit the
+stream has not delivered, the event that began its record and the three newest after it
+(`LIVE_EVENTS_PER_PROCESS`, 4 events each), for at most `LIVE_PROCESSES_MAX` processes (a
+process past the bound is not kept, and counted).
+`process_events::since_with_live` returns the ring's events together with the live record's
+events the ring no longer holds. See "The process-event stream" in
+[ARCHITECTURE.md](ARCHITECTURE.md).
+
 The stream is notify-only and fail-open: a backend that cannot start simply never pushes.
 
 ## Store-writer record
@@ -454,7 +486,9 @@ The stream is notify-only and fail-open: a backend that cannot start simply neve
 `src/store_writers.rs` keeps, for each file under the stores the FIM watcher publishes,
 the processes that operated on it. A store is a set of directories an application keeps one
 file per unit of work in; the watcher receives the stores as `FimWatchRoots::stores` (a
-`StoreSpec` each: roots, file suffixes, an optional path segment, pid-file roots). The
+`StoreSpec` each: roots, file suffixes, an optional path segment, pid-file roots), and a
+running watcher attaches, changes or detaches them in place (`FimWatcher::replace_stores`:
+the record is published again, the watch roots keep delivering). The
 module is cross-platform and always compiled (fanotify and the ETW FileIo session feed it
 too); this section covers what the ES handler contributes.
 

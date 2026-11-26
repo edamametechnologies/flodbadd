@@ -1404,6 +1404,7 @@ mod win {
             net_dst: None,
             process_start_ms: None,
             creator_verified: None,
+            runtime_switches: None,
         });
     }
 
@@ -2187,6 +2188,7 @@ mod win {
                     net_dst: None,
                     process_start_ms: created.and_then(proc_events::filetime_unix_ms),
                     creator_verified: None,
+                    runtime_switches: None,
                 });
                 // The attribution table was primed from a snapshot just before
                 // the session started; it already holds this process (or a
@@ -2348,6 +2350,7 @@ mod win {
                                 proc_events::start_event_tolerance_ms(),
                             ),
                             creator_verified: Some(creator_verified),
+                            runtime_switches: None,
                         });
                         table.insert(
                             pid,
@@ -2402,6 +2405,7 @@ mod win {
                                 net_dst: None,
                                 process_start_ms: None,
                                 creator_verified: None,
+                                runtime_switches: None,
                             });
                         }
                     }

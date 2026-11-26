@@ -427,6 +427,154 @@ pub fn process_start_ms(pid: u32) -> Option<u64> {
         .filter(|ms| *ms > 0)
 }
 
+// --- The code signature of a running process (<sys/codesign.h>) ---
+
+const CS_OPS_STATUS: u32 = 0;
+const CS_OPS_IDENTITY: u32 = 11;
+const CS_OPS_TEAMID: u32 = 14;
+const CS_VALID: u32 = 0x0000_0001;
+const CS_PLATFORM_BINARY: u32 = 0x0400_0000;
+const CS_DEBUGGED: u32 = 0x1000_0000;
+/// `ENOENT` (<sys/errno.h>): the kernel holds no such identity for the code.
+const ERRNO_ENOENT: i32 = 2;
+/// The blob `CS_OPS_IDENTITY` and `CS_OPS_TEAMID` write: an 8-byte header
+/// (the second word, big-endian, is the blob's whole length) and the
+/// identifier with its terminating NUL.
+const CS_IDENTITY_HEADER: usize = 8;
+const CS_IDENTITY_BUFFER: usize = 1_024;
+
+extern "C" {
+    fn csops(pid: i32, ops: u32, useraddr: *mut std::ffi::c_void, usersize: usize) -> i32;
+}
+
+/// The code signature of the code a process runs, as the kernel holds it for
+/// the process (the facts Endpoint Security reports on an exec), not the
+/// file on disk, which can have changed since the process loaded it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningCodeSignature {
+    /// The signing identifier, `None` when the signature has none or is not
+    /// valid for the running code.
+    pub signing_id: Option<String>,
+    /// The team identifier, `None` for an ad hoc, unsigned or platform
+    /// signature, or one not valid for the running code.
+    pub team_id: Option<String>,
+    pub is_platform_binary: bool,
+}
+
+/// What [`running_code_signature`] asks the kernel, behind a seam: the
+/// process's start, and `csops`' status flags and identity blobs, each
+/// answer or the error number. The tests give it the error, the changed
+/// start and the flag cases no live process offers on demand.
+trait RunningCodeReader {
+    fn start_ms(&self, pid: u32) -> Option<u64>;
+    /// `CS_OPS_STATUS`: the flags, or the error number.
+    fn status(&self, pid: u32) -> Result<u32, i32>;
+    /// `CS_OPS_IDENTITY` / `CS_OPS_TEAMID` into `buf`, or the error number.
+    fn blob(&self, pid: u32, ops: u32, buf: &mut [u8]) -> Result<(), i32>;
+}
+
+/// The kernel itself.
+struct KernelCodeReader;
+
+impl RunningCodeReader for KernelCodeReader {
+    fn start_ms(&self, pid: u32) -> Option<u64> {
+        process_start_ms(pid)
+    }
+
+    fn status(&self, pid: u32) -> Result<u32, i32> {
+        let mut flags: u32 = 0;
+        let rc = unsafe {
+            csops(
+                pid as i32,
+                CS_OPS_STATUS,
+                &mut flags as *mut u32 as *mut std::ffi::c_void,
+                mem::size_of::<u32>(),
+            )
+        };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
+        }
+        Ok(flags)
+    }
+
+    fn blob(&self, pid: u32, ops: u32, buf: &mut [u8]) -> Result<(), i32> {
+        let rc = unsafe {
+            csops(
+                pid as i32,
+                ops,
+                buf.as_mut_ptr() as *mut std::ffi::c_void,
+                buf.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
+        }
+        Ok(())
+    }
+}
+
+/// The kernel's identity blob for `ops` (`CS_OPS_IDENTITY`, `CS_OPS_TEAMID`):
+/// `Some(None)` when the code has none (`ENOENT`), `None` when it could not
+/// be read (any other error, a malformed blob): unmeasured, never "no
+/// identity".
+fn csops_identity(reader: &impl RunningCodeReader, pid: u32, ops: u32) -> Option<Option<String>> {
+    let mut buf = [0u8; CS_IDENTITY_BUFFER];
+    if let Err(errno) = reader.blob(pid, ops, &mut buf) {
+        return (errno == ERRNO_ENOENT).then_some(None);
+    }
+    let length = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
+    if length <= CS_IDENTITY_HEADER || length > buf.len() {
+        return None;
+    }
+    let text = &buf[CS_IDENTITY_HEADER..length];
+    let text = text.split(|byte| *byte == 0).next().unwrap_or_default();
+    let text = std::str::from_utf8(text).ok()?.trim();
+    Some((!text.is_empty()).then(|| text.to_string()))
+}
+
+/// The code signature of the code process `pid` runs, when the process is
+/// still the one that started at `start_ms` (milliseconds since the Unix
+/// epoch, as [`process_start_ms`] reads it): the start is read before and
+/// after the kernel is asked, and a start that differs or cannot be read on
+/// either side answers `None`, as does any error. `None` is unmeasured, never
+/// "unsigned": a code without a valid signature answers with no identifier
+/// and no team. The read operations need no privilege for another process.
+pub fn running_code_signature(pid: u32, start_ms: u64) -> Option<RunningCodeSignature> {
+    running_code_signature_with(&KernelCodeReader, pid, start_ms)
+}
+
+fn running_code_signature_with(
+    reader: &impl RunningCodeReader,
+    pid: u32,
+    start_ms: u64,
+) -> Option<RunningCodeSignature> {
+    if pid == 0 || reader.start_ms(pid)? != start_ms {
+        return None;
+    }
+    let flags = reader.status(pid).ok()?;
+    // The kernel names an identity that vouches for the running code only
+    // while it holds the code valid. A process a debugger attached to
+    // (`CS_DEBUGGED`) may run pages its signature does not cover, whatever
+    // identity it loaded with: it reads as code no identity vouches for.
+    let valid = flags & CS_VALID != 0 && flags & CS_DEBUGGED == 0;
+    let (signing_id, team_id) = if valid {
+        (
+            csops_identity(reader, pid, CS_OPS_IDENTITY)?,
+            csops_identity(reader, pid, CS_OPS_TEAMID)?,
+        )
+    } else {
+        (None, None)
+    };
+    if reader.start_ms(pid)? != start_ms {
+        return None;
+    }
+    Some(RunningCodeSignature {
+        signing_id,
+        team_id,
+        is_platform_binary: valid && flags & CS_PLATFORM_BINARY != 0,
+    })
+}
+
 /// List all PIDs on the system.
 pub fn list_all_pids() -> Vec<u32> {
     let estimated = unsafe { proc_listallpids(std::ptr::null_mut(), 0) };
@@ -657,6 +805,174 @@ mod tests {
         assert_eq!(mem::size_of::<sockbuf_info>(), 24);
         assert_eq!(mem::size_of::<socket_info>(), 768);
         assert_eq!(mem::size_of::<socket_fdinfo>(), 792);
+    }
+
+    /// A child running `/bin/sleep` runs Apple's platform signature; the
+    /// test binary is linked with an ad hoc signature (no team); a start that
+    /// is not the process's is unmeasured, never unsigned. (A process of
+    /// another user, launchd included, has no start an unprivileged reader
+    /// may take: the helper reads as root.)
+    #[test]
+    fn running_code_signature_reads_the_kernels_view() {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("5")
+            .spawn()
+            .expect("sleep starts");
+        let pid = child.id();
+        // The child execs `/bin/sleep` right after the fork.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let platform = loop {
+            let start = process_start_ms(pid).expect("the child's start");
+            if let Some(signature) = running_code_signature(pid, start) {
+                if signature.is_platform_binary || Instant::now() > deadline {
+                    break signature;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(platform.is_platform_binary, "{platform:?}");
+        assert_eq!(platform.signing_id.as_deref(), Some("com.apple.sleep"));
+        assert_eq!(platform.team_id, None);
+
+        let own = std::process::id();
+        let own_start = process_start_ms(own).expect("own start");
+        let me = running_code_signature(own, own_start).expect("own code measured");
+        assert!(!me.is_platform_binary, "{me:?}");
+        assert_eq!(me.team_id, None, "a test binary carries no team: {me:?}");
+
+        assert_eq!(running_code_signature(own, own_start + 1), None);
+        assert_eq!(running_code_signature(0, 0), None);
+    }
+
+    /// A reader that answers what the test says: the starts in order (the
+    /// last one repeated), the status flags, and per operation a blob or an
+    /// error number.
+    struct FakeReader {
+        starts: std::cell::RefCell<Vec<Option<u64>>>,
+        status: Result<u32, i32>,
+        identity: Result<&'static str, i32>,
+        team: Result<&'static str, i32>,
+    }
+
+    impl FakeReader {
+        fn new(status: Result<u32, i32>) -> Self {
+            Self {
+                starts: std::cell::RefCell::new(vec![Some(1_000)]),
+                status,
+                identity: Ok("com.anthropic.claude-code"),
+                team: Ok("Q6L2SF6YDW"),
+            }
+        }
+    }
+
+    impl RunningCodeReader for FakeReader {
+        fn start_ms(&self, _pid: u32) -> Option<u64> {
+            let mut starts = self.starts.borrow_mut();
+            if starts.len() > 1 {
+                starts.remove(0)
+            } else {
+                starts[0]
+            }
+        }
+
+        fn status(&self, _pid: u32) -> Result<u32, i32> {
+            self.status
+        }
+
+        fn blob(&self, _pid: u32, ops: u32, buf: &mut [u8]) -> Result<(), i32> {
+            let text = match ops {
+                CS_OPS_IDENTITY => self.identity?,
+                CS_OPS_TEAMID => self.team?,
+                _ => return Err(22),
+            };
+            let length = (CS_IDENTITY_HEADER + text.len() + 1) as u32;
+            buf[4..8].copy_from_slice(&length.to_be_bytes());
+            buf[CS_IDENTITY_HEADER..CS_IDENTITY_HEADER + text.len()]
+                .copy_from_slice(text.as_bytes());
+            buf[CS_IDENTITY_HEADER + text.len()] = 0;
+            Ok(())
+        }
+    }
+
+    /// The branches a live process does not offer on demand: an error other
+    /// than "no such identity" is unmeasured, never "no identity"; a start
+    /// that changes between the reads is another process (unmeasured); code
+    /// the kernel does not hold valid, or that a debugger attached to, names
+    /// no identity and no platform signature; `ENOENT` is "none".
+    #[test]
+    fn running_code_signature_reads_errors_and_flags_as_measured_or_not() {
+        const EPERM: i32 = 1;
+        let valid = Ok(CS_VALID);
+        // The genuine answer.
+        let genuine = running_code_signature_with(&FakeReader::new(valid), 7, 1_000).unwrap();
+        assert_eq!(genuine.team_id.as_deref(), Some("Q6L2SF6YDW"));
+        assert_eq!(
+            genuine.signing_id.as_deref(),
+            Some("com.anthropic.claude-code")
+        );
+        assert!(!genuine.is_platform_binary);
+        // ENOENT for the team: measured, no team (ad hoc).
+        let mut adhoc = FakeReader::new(valid);
+        adhoc.team = Err(ERRNO_ENOENT);
+        let adhoc = running_code_signature_with(&adhoc, 7, 1_000).unwrap();
+        assert_eq!(adhoc.team_id, None);
+        assert_eq!(
+            adhoc.signing_id.as_deref(),
+            Some("com.anthropic.claude-code")
+        );
+        // Any other error on either identity: unmeasured.
+        let mut team_error = FakeReader::new(valid);
+        team_error.team = Err(EPERM);
+        assert_eq!(running_code_signature_with(&team_error, 7, 1_000), None);
+        let mut identity_error = FakeReader::new(valid);
+        identity_error.identity = Err(EPERM);
+        assert_eq!(running_code_signature_with(&identity_error, 7, 1_000), None);
+        assert_eq!(
+            running_code_signature_with(&FakeReader::new(Err(EPERM)), 7, 1_000),
+            None
+        );
+        // The start read after the kernel answered is another process's.
+        let reused = FakeReader::new(valid);
+        *reused.starts.borrow_mut() = vec![Some(1_000), Some(2_000)];
+        assert_eq!(running_code_signature_with(&reused, 7, 1_000), None);
+        let gone = FakeReader::new(valid);
+        *gone.starts.borrow_mut() = vec![Some(1_000), None];
+        assert_eq!(running_code_signature_with(&gone, 7, 1_000), None);
+        // Not valid: no identity, no platform signature, whatever the
+        // identity blobs would say.
+        let invalid =
+            running_code_signature_with(&FakeReader::new(Ok(CS_PLATFORM_BINARY)), 7, 1_000)
+                .unwrap();
+        assert_eq!(
+            invalid,
+            RunningCodeSignature {
+                signing_id: None,
+                team_id: None,
+                is_platform_binary: false,
+            }
+        );
+        // Debugged: the same, valid flag or not.
+        for flags in [
+            CS_VALID | CS_DEBUGGED,
+            CS_DEBUGGED,
+            CS_VALID | CS_DEBUGGED | CS_PLATFORM_BINARY,
+        ] {
+            let debugged =
+                running_code_signature_with(&FakeReader::new(Ok(flags)), 7, 1_000).unwrap();
+            assert_eq!(debugged.team_id, None, "{flags:#x}");
+            assert_eq!(debugged.signing_id, None, "{flags:#x}");
+            assert!(!debugged.is_platform_binary, "{flags:#x}");
+        }
+        // A platform binary held valid.
+        let platform = running_code_signature_with(
+            &FakeReader::new(Ok(CS_VALID | CS_PLATFORM_BINARY)),
+            7,
+            1_000,
+        )
+        .unwrap();
+        assert!(platform.is_platform_binary);
     }
 
     #[test]

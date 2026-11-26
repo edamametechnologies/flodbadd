@@ -501,6 +501,29 @@ pub fn forget_directory(dir: &Path) {
         table
             .creators
             .retain(|created, _| created != &key && !created.starts_with(&prefix));
+        forget_store_masks(table, Some(&key));
+    }
+}
+
+/// Forget the store masks of the directories no published store holds any
+/// more (a detached store), so a store published again is masked again on
+/// the inode its directory has then. No-op before `init`.
+pub fn forget_unpublished_store_masks() {
+    if let Some(table) = TABLE.get() {
+        forget_store_masks(table, None);
+    }
+}
+
+fn forget_store_masks(table: &FanotifyTable, removed: Option<&str>) {
+    let masked: Vec<String> = table
+        .store_masked
+        .iter()
+        .map(|entry| entry.key().clone())
+        .collect();
+    for entry in
+        crate::store_writers::store_masks_to_forget(masked.iter().map(String::as_str), removed)
+    {
+        let _ = table.store_masked.remove(&entry);
     }
 }
 
@@ -1872,6 +1895,7 @@ mod tests {
             net_dst: None,
             process_start_ms: None,
             creator_verified: None,
+            runtime_switches: None,
         };
         // The push and the lookup take a try-lock that can lose to a
         // concurrent reader: retry.

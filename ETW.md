@@ -226,8 +226,8 @@ and lock-dropped events):
 | `TaskAccess` | Session B, PsOpenProcess | `target_pid`, `target_process_path`, `task_access_mode`, `task_access_mask` (the raw `DesiredAccess`), `platform_path_marked` |
 
 `Fork` and `NetConnect` have no Windows producer. `signing_id`, `team_id`,
-`uid`, `argv_len` and `is_platform_binary` stay `None` on every Windows event:
-unmeasured, never fabricated.
+`uid`, `argv_len`, `is_platform_binary` and `runtime_switches` (no environment
+is read) stay `None` on every Windows event: unmeasured, never fabricated.
 
 Two fields identify the process rather than the event (cd07651, 2026-11-11):
 
@@ -287,7 +287,8 @@ unit of work. `src/store_writers.rs` keeps, per store file, the processes that
 operated on it, and it is fed by the kernel-time sensor of each platform; on
 Windows that is the FileIo stream of Session A (3f348ac, 2026-11-10, and the
 commits that followed through 2026-11-14). The file monitor publishes the
-stores when it starts and withdraws its own publication when it stops; nothing
+stores when it starts, replaces them in place while it runs
+(`FimWatcher::replace_stores`) and withdraws its own publication when it stops; nothing
 is recorded while none is published. The module opens no file.
 
 A store root that no FIM watch root covers is published to the sensors as a

@@ -320,6 +320,7 @@ mod linux {
                     net_dst: None,
                     process_start_ms: pe::process_start_ms(pid),
                     creator_verified: None,
+                    runtime_switches: None,
                 }
             }
             2 | 3 => pe::ProcessEvent {
@@ -349,6 +350,7 @@ mod linux {
                 net_dst: None,
                 process_start_ms: (raw_kind == 2).then(|| pe::process_start_ms(pid)).flatten(),
                 creator_verified: None,
+                runtime_switches: None,
             },
             4 => {
                 // ptrace_may_access(target, mode): ppid slot = target tgid,
@@ -388,6 +390,7 @@ mod linux {
                     net_dst: None,
                     process_start_ms: None,
                     creator_verified: None,
+                    runtime_switches: None,
                 }
             }
             5 => {
@@ -441,6 +444,7 @@ mod linux {
                     }),
                     process_start_ms: None,
                     creator_verified: None,
+                    runtime_switches: None,
                 }
             }
             _ => return,

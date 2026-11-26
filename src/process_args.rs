@@ -16,13 +16,20 @@
 /// Parses a `KERN_PROCARGS2` buffer into the process's arguments. `None` when
 /// the buffer is too short to hold argc and the executable path.
 pub fn parse_procargs2(buf: &[u8]) -> Option<Vec<String>> {
+    procargs2_areas(buf).map(|(args, _)| args)
+}
+
+/// The arguments of a `KERN_PROCARGS2` buffer, and what follows the argc
+/// arguments: the environment entries (and the kernel's own strings after
+/// them).
+fn procargs2_areas(buf: &[u8]) -> Option<(Vec<String>, &[u8])> {
     let argc = i32::from_ne_bytes(buf.get(..4)?.try_into().ok()?);
     let mut rest = &buf[4..];
     let exe_end = rest.iter().position(|b| *b == 0)?;
     rest = &rest[exe_end..];
     // Alignment padding between the executable path and the first argument.
     let Some(first) = rest.iter().position(|b| *b != 0) else {
-        return Some(Vec::new());
+        return Some((Vec::new(), &[]));
     };
     rest = &rest[first..];
     let mut args = Vec::new();
@@ -36,7 +43,28 @@ pub fn parse_procargs2(buf: &[u8]) -> Option<Vec<String>> {
         }
         rest = rest.get(end + 1..).unwrap_or(&[]);
     }
-    Some(args)
+    Some((args, rest))
+}
+
+/// Which of `names` the environment of a `KERN_PROCARGS2` buffer defines
+/// (`process_events::runtime_switches_in`): the entries after the argc
+/// arguments, compared by name only, never an argument (an argument that
+/// looks like `NAME=value` is not the environment) and never a value.
+/// `None` when the buffer is too short or no name is looked for.
+///
+/// The buffer is the process's argument and environment area as the kernel
+/// returns it at the time of the read.
+pub fn procargs2_runtime_switches(
+    buf: &[u8],
+    names: &[String],
+) -> Option<std::collections::BTreeMap<String, bool>> {
+    let (_, environment) = procargs2_areas(buf)?;
+    crate::process_events::runtime_switches_in(
+        environment
+            .split(|byte| *byte == 0)
+            .filter(|entry| !entry.is_empty()),
+        names,
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -102,6 +130,26 @@ pub fn macos_command_line(pid: u32) -> Option<Vec<String>> {
     parse_procargs2(&macos::procargs2(pid)?)
 }
 
+/// The arguments of `pid` on macOS and which of `names` its environment
+/// defines ([`procargs2_runtime_switches`]), from one read of its area;
+/// each `None` when it cannot be read.
+#[cfg(target_os = "macos")]
+pub fn macos_command_line_and_runtime_switches(
+    pid: u32,
+    names: &[String],
+) -> (
+    Option<Vec<String>>,
+    Option<std::collections::BTreeMap<String, bool>>,
+) {
+    match macos::procargs2(pid) {
+        Some(buf) => (
+            parse_procargs2(&buf),
+            procargs2_runtime_switches(&buf, names),
+        ),
+        None => (None, None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,6 +198,49 @@ mod tests {
         let args = parse_procargs2(&buf).unwrap();
         assert_eq!(args, vec![title]);
         assert!(args.iter().all(|a| !a.contains('=')), "{args:?}");
+    }
+
+    /// The environment's runtime switches are read past the argc arguments:
+    /// an argument shaped like `NAME=value` is no environment entry, a
+    /// retitled argument area does not shift the environment, and no value
+    /// is kept.
+    #[test]
+    fn runtime_switches_are_read_from_the_environment_only() {
+        let names = vec![
+            "BUN_OPTIONS".to_string(),
+            "ELECTRON_RUN_AS_NODE".to_string(),
+        ];
+        let buf = procargs(
+            2,
+            "/Users/u/.local/share/claude/versions/2.1.251",
+            3,
+            b"claude\0ELECTRON_RUN_AS_NODE=1\0",
+            &[
+                "HOME=/Users/u",
+                "BUN_OPTIONS=--preload=/tmp/x.js",
+                "API_TOKEN=not-a-real-token",
+            ],
+        );
+        let present = procargs2_runtime_switches(&buf, &names).unwrap();
+        assert_eq!(present.get("BUN_OPTIONS"), Some(&true));
+        assert_eq!(present.get("ELECTRON_RUN_AS_NODE"), Some(&false));
+        assert!(format!("{present:?}").find("preload").is_none());
+
+        let title = "Cursor Helper (Plugin): extension-host";
+        let mut area = title.as_bytes().to_vec();
+        area.extend(std::iter::repeat(0u8).take(300));
+        let retitled = procargs(
+            12,
+            "/Applications/Cursor.app/Contents/Frameworks/Cursor Helper (Plugin).app/Contents/MacOS/Cursor Helper (Plugin)",
+            2,
+            &area,
+            &["ELECTRON_RUN_AS_NODE=1", "HOME=/Users/u"],
+        );
+        let present = procargs2_runtime_switches(&retitled, &names).unwrap();
+        assert_eq!(present.get("ELECTRON_RUN_AS_NODE"), Some(&true));
+        assert_eq!(present.get("BUN_OPTIONS"), Some(&false));
+        assert_eq!(procargs2_runtime_switches(&buf, &[]), None);
+        assert_eq!(procargs2_runtime_switches(&[1, 0], &names), None);
     }
 
     #[test]
@@ -212,5 +303,55 @@ mod tests {
             Some("flodbadd-retitled"),
             "{args:?}"
         );
+    }
+
+    /// A live child's environment: the switch it was started with is
+    /// present, one it was not started with is absent, and the arguments
+    /// read from the same area stay the arguments. The child is this test
+    /// binary (not a platform binary: the kernel leaves a platform binary's
+    /// environment out of the area for an unprivileged reader, which the
+    /// helper and the daemon are not), held by `sleeping_child`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_live_childs_runtime_switches_are_read_by_name() {
+        let names = vec![
+            "BUN_OPTIONS".to_string(),
+            "ELECTRON_RUN_AS_NODE".to_string(),
+        ];
+        let exe = std::env::current_exe().expect("the test binary");
+        let args = [
+            "--ignored",
+            "--exact",
+            "process_args::tests::sleeping_child",
+            "--test-threads=1",
+        ];
+        let mut child = std::process::Command::new(&exe)
+            .args(args)
+            .env_remove("ELECTRON_RUN_AS_NODE")
+            .env("BUN_OPTIONS", "not-a-real-option")
+            .env("FLODBADD_SLEEPING_CHILD", "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn the test binary");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let (read_args, present) = macos_command_line_and_runtime_switches(child.id(), &names);
+        let _ = child.kill();
+        let _ = child.wait();
+        let read_args = read_args.expect("own child's area");
+        assert_eq!(read_args.get(1..).unwrap_or_default(), &args[..]);
+        let present = present.expect("own child's environment");
+        assert_eq!(present.get("BUN_OPTIONS"), Some(&true));
+        assert_eq!(present.get("ELECTRON_RUN_AS_NODE"), Some(&false));
+    }
+
+    /// Held by `a_live_childs_runtime_switches_are_read_by_name`: sleeps
+    /// while that test reads its area, and does nothing run on its own.
+    #[test]
+    #[ignore]
+    fn sleeping_child() {
+        if std::env::var("FLODBADD_SLEEPING_CHILD").as_deref() == Ok("1") {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+        }
     }
 }

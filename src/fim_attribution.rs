@@ -152,6 +152,25 @@ pub fn set_roots_with_record_only(
     generation
 }
 
+/// Replace the roots published for the sensors only (`record_only`) of the
+/// publication `generation` names, its watch roots and generation kept: the
+/// store-only roots of a running watcher whose stores changed. `false` when
+/// another publication replaced it.
+pub fn replace_record_only_if(generation: u64, record_only: &[PathBuf]) -> bool {
+    let current = ROOTS.load_full();
+    if generation == 0 || current.generation != generation {
+        return false;
+    }
+    let replaced = std::sync::Arc::new(Roots {
+        roots: current.roots.clone(),
+        recursive: current.recursive,
+        record_only: spellings(record_only),
+        generation,
+    });
+    let previous = ROOTS.compare_and_swap(&current, replaced);
+    std::sync::Arc::ptr_eq(&*previous, &current)
+}
+
 /// Forget the roots, whoever published them. After this nothing is
 /// attributable until a watcher publishes again.
 pub fn clear_roots() {

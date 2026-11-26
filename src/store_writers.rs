@@ -1671,19 +1671,39 @@ fn stores_changed() {
 fn publish(mut matcher: StoreMatcher) -> u64 {
     let generation = GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
     matcher.generation = generation;
-    let stores = matcher.stores.len();
-    let unresolved = matcher.unresolved.is_some();
     let previous = MATCHER.swap(Arc::new(matcher));
+    published(&previous);
+    generation
+}
+
+/// [`publish`] in place of the publication `current_generation` names, and
+/// only of it: `None` when another publication replaced it.
+fn publish_over(current_generation: u64, mut matcher: StoreMatcher) -> Option<u64> {
+    let current = MATCHER.load_full();
+    if current_generation == 0 || current.generation != current_generation {
+        return None;
+    }
+    let generation = GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
+    matcher.generation = generation;
+    let previous = MATCHER.compare_and_swap(&current, Arc::new(matcher));
+    if !Arc::ptr_eq(&*previous, &current) {
+        return None;
+    }
+    published(&current);
+    Some(generation)
+}
+
+fn published(previous: &StoreMatcher) {
+    let current = MATCHER.load();
     restart_instance();
     stores_changed();
-    if unresolved {
+    if current.unresolved.is_some() {
         tracing::info!("store writers: no store published, no home was given for the stores");
-    } else if stores > 0 {
-        tracing::info!("store writers: {} store(s) published", stores);
+    } else if !current.stores.is_empty() {
+        tracing::info!("store writers: {} store(s) published", current.stores.len());
     } else if !previous.stores.is_empty() || previous.unresolved.is_some() {
         tracing::info!("store writers: stores withdrawn");
     }
-    generation
 }
 
 /// Publish the stores. Replaces any previous set and starts a new instance
@@ -1703,6 +1723,52 @@ pub fn configure_unresolved(reason: &str) -> u64 {
         unresolved: Some(reason.to_string()),
         ..StoreMatcher::default()
     })
+}
+
+/// Publish `specs` in place of the publication `generation` names (a running
+/// file monitor whose stores change), and only of it: `None` when a file
+/// monitor started since replaced it. Starts a new instance of the record,
+/// as [`configure`].
+pub fn configure_if(generation: u64, specs: &[StoreSpec]) -> Option<u64> {
+    publish_over(generation, StoreMatcher::from_specs(specs))
+}
+
+/// [`configure_unresolved`] in place of the publication `generation` names,
+/// as [`configure_if`].
+pub fn configure_unresolved_if(generation: u64, reason: &str) -> Option<u64> {
+    publish_over(
+        generation,
+        StoreMatcher {
+            unresolved: Some(reason.to_string()),
+            ..StoreMatcher::default()
+        },
+    )
+}
+
+/// Which entries of the set of directories a sensor gave the store mask to
+/// it must forget, so that a store directory published again is masked
+/// again, on the inode it has then (Linux's fanotify sensor keeps that set
+/// and skips a directory in it when it masks the store directories again):
+/// the directories no published store holds any more (a detached store),
+/// and those at or below `removed` (a directory that went). An entry may
+/// name a directory's parent mark (`<dir>#parent`): it is read as `<dir>`.
+pub fn store_masks_to_forget<'a>(
+    masked: impl IntoIterator<Item = &'a str>,
+    removed: Option<&str>,
+) -> Vec<String> {
+    let removed = removed.map(|dir| normalize(dir).trim_end_matches('/').to_string());
+    masked
+        .into_iter()
+        .filter(|entry| {
+            let dir = entry.strip_suffix("#parent").unwrap_or(entry);
+            let normalized = normalize(dir);
+            let gone = removed.as_deref().is_some_and(|removed| {
+                normalized == removed || path_under_root(&normalized, removed, true)
+            });
+            gone || !is_store_directory(dir)
+        })
+        .map(str::to_string)
+        .collect()
 }
 
 /// Withdraw the stores, whoever published them. Nothing is recorded until
@@ -3981,6 +4047,43 @@ mod tests {
             ),
         );
         assert_eq!(table.files.len(), 2);
+    }
+
+    /// The store masks a detach or a removal makes the sensor forget, so a
+    /// store directory detached, removed and created again (another inode),
+    /// then attached again, is masked again: the bookkeeping of the Linux
+    /// sensor, decided here (the sensor itself runs on Linux only).
+    #[test]
+    #[serial_test::serial(store_writers)]
+    fn a_detached_or_removed_store_directory_is_masked_again_when_published_again() {
+        let root = "/tmp/sw-mask-test/.claude/projects";
+        let below = "/tmp/sw-mask-test/.claude/projects/p";
+        let parent = "/tmp/sw-mask-test/.claude#parent";
+        let elsewhere = "/tmp/sw-mask-test/other";
+        let generation = configure(&[spec("/tmp/sw-mask-test/.claude")]);
+        // Attached: the store's directories stay masked, a directory no
+        // store holds is forgotten.
+        assert!(is_store_directory(root) && is_store_directory(below));
+        assert_eq!(
+            store_masks_to_forget([root, below, elsewhere], None),
+            vec![elsewhere.to_string()]
+        );
+        // The root removed: it and what was below it are forgotten.
+        assert_eq!(
+            store_masks_to_forget([root, below, parent], Some(root)),
+            vec![root.to_string(), below.to_string(), parent.to_string()]
+        );
+        // Detached: every store mask is forgotten, so the next attach masks
+        // the directories again.
+        assert!(clear_if(generation));
+        assert_eq!(
+            store_masks_to_forget([root, below, parent], None),
+            vec![root.to_string(), below.to_string(), parent.to_string()]
+        );
+        // Attached again: nothing of the store is forgotten any more.
+        let generation = configure(&[spec("/tmp/sw-mask-test/.claude")]);
+        assert!(store_masks_to_forget([root, below], None).is_empty());
+        assert!(clear_if(generation));
     }
 
     /// A publication is withdrawn by the generation it was given: the one a
