@@ -199,6 +199,31 @@ and eliminates wasted I/O on Linux/macOS. `FimEvent.hash` is therefore
 `None` for a non-sensitive file: a consumer that tracks content changes does
 so for sensitive files only.
 
+**The layout hash scope (Windows).** One exception, given by the caller as
+data (`FimConfig::layout_hash_scope`, a `FimLayoutHashScope`): an executable
+an installer writes into an engine directory of its own staging layout,
+`<temp root>\{GUID}\<engine directory>\...`, the temp root a Windows path
+(a drive letter or a UNC prefix first). For such a write the hash
+worker also hashes the writer's own image, so a consumer can tell the
+installer copying itself from another program. Both files live a few
+seconds, so the worker measures them itself: it looks at the write after a
+short delay and then at the scope's interval, hashes the write once its size
+has settled and the writer's image once the writer is attributed, and stops
+at the scope's budget, which always outlasts the attribution retries. Every
+read is streamed and bounded by the scope's `max_bytes`; a file larger, gone
+or unreadable stays unmeasured. The event says where the measurement stands
+(`FimEvent::layout_hash`: the writer image hash, and `pending_until` while
+the worker may still be measuring), so a reader can wait for it instead of
+reading a missing hash too early. The scope is used on Windows only: on
+macOS and Linux the monitor does not take it and hashes nothing for it.
+
+`FimEvent`s cross a process boundary in a positional encoding when a
+privileged helper runs the monitor for an application: both sides must be
+the same build, and a field added to the event changes the layout for both.
+The application's helper channel puts a version tag before the payload,
+which a field added to the event changes too, so a mismatch is refused
+rather than misread.
+
 ## Data Flow
 
 ```

@@ -28,6 +28,32 @@ impl fmt::Display for FimEventType {
     }
 }
 
+/// What the monitor measured of a write in its layout hash scope
+/// (`fim::FimLayoutHashScope`: an executable an installer writes into the
+/// engine directories of its own staging layout), beside the write's own
+/// `hash`. Both files are short-lived, so the monitor measures them itself,
+/// in the seconds after the event.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayoutHashMeasurement {
+    /// The content hash (blake3, as `hash`) of the writer's own image. With
+    /// `hash`, it tells a copy of the writer from another program. `None`:
+    /// not measured (the image gone, larger than the scope's bound,
+    /// unreadable, or the writer unknown).
+    pub writer_image_hash: Option<String>,
+    /// While set, the monitor may still be taking the two hashes, until
+    /// this time at the latest: a reader that grades the write by them waits
+    /// for it. `None`: the measurement is over, and a hash still missing is
+    /// unmeasured.
+    pub pending_until: Option<DateTime<Utc>>,
+}
+
+/// One file event. The helper ships these to the app in a positional
+/// encoding (the file-events payload): the helper and the app must be the
+/// same build, and a field added here changes the layout for both. The
+/// payload names its layout with a version tag (`edamame_foundation`'s
+/// `FIM_EVENTS_PAYLOAD_TAG`), which a field added here changes too. The
+/// `#[serde(default)]` attributes below only serve named-field encodings
+/// (JSON); they do not make a payload of another build readable.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FimEvent {
     pub path: String,
@@ -42,9 +68,9 @@ pub struct FimEvent {
     /// (cache hits, parent-directory open-handle probes). Lets a consumer
     /// join the writer to its kernel exec record by pid instead of by image
     /// path.
-    /// `#[serde(default)]`: the helper ships events to an app that may be one
-    /// release behind during an upgrade (same precedent as `last_modified`);
-    /// a missing pid reads as unmeasured, never as a fabricated value.
+    /// `#[serde(default)]`: in a named-field encoding a missing pid reads as
+    /// unmeasured, never as a fabricated value (see the struct's note on the
+    /// helper boundary).
     #[serde(default)]
     pub process_pid: Option<u32>,
     /// The writer was inferred, not measured: a process holding a directory
@@ -54,9 +80,8 @@ pub struct FimEvent {
     /// holding the file itself open is a guess as well (it may only be
     /// reading the file just changed). The flag lets a consumer tell such a
     /// writer from a measured one.
-    /// `#[serde(default)]`: same upgrade precedent as `process_pid`; an
-    /// event from a helper one release behind reads as measured, which is
-    /// what every event claimed before.
+    /// `#[serde(default)]`: in a named-field encoding an event without the
+    /// field reads as measured, which is what every event claimed before.
     #[serde(default)]
     pub writer_inferred: bool,
     /// No writer was attributed because the kernel source that names writers
@@ -65,10 +90,13 @@ pub struct FimEvent {
     /// 2026-10-16). Not "nobody wrote it": the measurement was missing, and a
     /// consumer should read it as degraded evidence, never as an absent
     /// writer.
-    /// `#[serde(default)]`: same upgrade precedent as `process_pid`; an
-    /// older helper's events read as measured, as they were graded before.
+    /// `#[serde(default)]`: in a named-field encoding an event without the
+    /// field reads as measured, as it was graded before.
     #[serde(default)]
     pub writer_unmeasured: bool,
+    /// The monitor put this write in its layout hash scope
+    /// ([`LayoutHashMeasurement`]). `None`: not in scope.
+    pub layout_hash: Option<LayoutHashMeasurement>,
     /// Parent process name when attribution is available (ES, lsof).
     pub parent_process_name: Option<String>,
     /// Parent process path when attribution is available (ES, lsof).
@@ -82,6 +110,7 @@ pub struct FimEvent {
     /// later attribution / content-hash pass. Used by the helper-to-app
     /// incremental fetch pipeline so the app cache only needs to ship
     /// events whose state has actually changed since the last tick.
+    /// `#[serde(default = "Utc::now")]`: for a named-field encoding only.
     #[serde(default = "Utc::now")]
     pub last_modified: DateTime<Utc>,
 }
@@ -186,6 +215,22 @@ impl FimEventStore {
         self.events
             .iter()
             .map(|e| (e.key().clone(), e.value().last_modified))
+            .collect()
+    }
+
+    /// `(uid, measurement)` of the events with these uids that the monitor
+    /// put in its layout hash scope ([`FimEvent::layout_hash`]), without
+    /// copying the events.
+    pub fn layout_hash_measurements(
+        &self,
+        uids: &[String],
+    ) -> Vec<(String, LayoutHashMeasurement)> {
+        uids.iter()
+            .filter_map(|uid| {
+                let event = self.events.get(uid)?;
+                let measurement = event.value().layout_hash.clone()?;
+                Some((uid.clone(), measurement))
+            })
             .collect()
     }
 
@@ -329,6 +374,43 @@ impl FimEventStore {
             }
 
             if changed {
+                event.last_modified = Utc::now();
+            }
+        }
+    }
+
+    /// The writer's image path as the event holds it now (attribution may
+    /// have been backfilled since it was inserted).
+    pub fn writer_image_path(&self, uid: &str) -> Option<String> {
+        self.events
+            .get(uid)
+            .and_then(|event| event.process_path.clone())
+            .filter(|path| !path.trim().is_empty())
+    }
+
+    /// Record the hash of the writer's image on an event in the layout hash
+    /// scope ([`LayoutHashMeasurement::writer_image_hash`]).
+    pub fn record_writer_image_hash(&self, uid: &str, hash: String) {
+        if let Some(mut event) = self.events.get_mut(uid) {
+            let Some(measurement) = event.layout_hash.as_mut() else {
+                return;
+            };
+            if measurement.writer_image_hash.is_none() {
+                measurement.writer_image_hash = Some(hash);
+                event.last_modified = Utc::now();
+            }
+        }
+    }
+
+    /// The monitor is done measuring this write
+    /// ([`LayoutHashMeasurement::pending_until`]): what it could not hash
+    /// stays unmeasured.
+    pub fn finish_layout_hash(&self, uid: &str) {
+        if let Some(mut event) = self.events.get_mut(uid) {
+            let Some(measurement) = event.layout_hash.as_mut() else {
+                return;
+            };
+            if measurement.pending_until.take().is_some() {
                 event.last_modified = Utc::now();
             }
         }
@@ -710,6 +792,7 @@ mod tests {
             is_sensitive: false,
             labels: vec![],
             uid: FimEvent::compute_uid("/test/file.txt", &FimEventType::Create, &ts),
+            layout_hash: None,
             last_modified: ts,
         };
         store.insert(event.clone());
@@ -740,6 +823,7 @@ mod tests {
             is_sensitive: false,
             labels: vec![],
             uid: FimEvent::compute_uid(path, &FimEventType::Modify, &ts),
+            layout_hash: None,
             last_modified,
         };
         let recent = make("/w/recent", ts);
@@ -784,6 +868,7 @@ mod tests {
             is_sensitive: true,
             labels: vec!["ssh".to_string()],
             uid: FimEvent::compute_uid("/home/user/.ssh/id_rsa", &FimEventType::Modify, &ts),
+            layout_hash: None,
             last_modified: ts,
         };
 
@@ -807,6 +892,7 @@ mod tests {
                 &FimEventType::Create,
                 &(ts + ChronoDuration::seconds(1)),
             ),
+            layout_hash: None,
             last_modified: ts + ChronoDuration::seconds(1),
         };
 
@@ -839,6 +925,7 @@ mod tests {
             is_sensitive: false,
             labels: vec![],
             uid: FimEvent::compute_uid("/tmp/with-process.txt", &FimEventType::Modify, &older_ts),
+            layout_hash: None,
             last_modified: older_ts,
         });
         store.insert(FimEvent {
@@ -857,6 +944,7 @@ mod tests {
             is_sensitive: false,
             labels: vec![],
             uid: FimEvent::compute_uid("/tmp/missing-older.txt", &FimEventType::Modify, &older_ts),
+            layout_hash: None,
             last_modified: older_ts,
         });
         let newest_uid =
@@ -877,6 +965,7 @@ mod tests {
             is_sensitive: false,
             labels: vec![],
             uid: newest_uid.clone(),
+            layout_hash: None,
             last_modified: newer_ts,
         });
 
@@ -908,6 +997,7 @@ mod tests {
             is_sensitive: false,
             labels: vec![],
             uid: FimEvent::compute_uid("/tmp/churn.bin", &FimEventType::Modify, &now),
+            layout_hash: None,
             last_modified: now,
         });
 
@@ -928,6 +1018,7 @@ mod tests {
             is_sensitive: true,
             labels: vec![],
             uid: FimEvent::compute_uid("/Users/test/.ssh/id_rsa", &FimEventType::Delete, &now),
+            layout_hash: None,
             last_modified: now,
         });
 
@@ -952,6 +1043,7 @@ mod tests {
             is_sensitive: true,
             labels: vec![],
             uid: keychain_uid.clone(),
+            layout_hash: None,
             last_modified: older,
         });
 
@@ -984,6 +1076,7 @@ mod tests {
             is_sensitive: false,
             labels: vec![],
             uid: uid.clone(),
+            layout_hash: None,
             last_modified: ts,
         });
 
@@ -1025,6 +1118,7 @@ mod tests {
             is_sensitive: false,
             labels: vec![],
             uid: uid.clone(),
+            layout_hash: None,
             last_modified: ts,
         });
 
@@ -1056,6 +1150,7 @@ mod tests {
             is_sensitive: false,
             labels: vec![],
             uid: uid.clone(),
+            layout_hash: None,
             last_modified: ts,
         });
 
@@ -1086,6 +1181,7 @@ mod tests {
             is_sensitive: false,
             labels: vec![],
             uid: FimEvent::compute_uid("/test", &FimEventType::Create, &ts),
+            layout_hash: None,
             last_modified: ts,
         });
         assert_eq!(store.event_count(), 1);
@@ -1116,6 +1212,7 @@ mod tests {
                 is_sensitive: false,
                 labels: vec![],
                 uid: FimEvent::compute_uid(&path, &FimEventType::Create, &ts),
+                layout_hash: None,
                 last_modified: ts,
             });
         }
@@ -1141,6 +1238,7 @@ mod tests {
             is_sensitive: false,
             labels: vec![],
             uid: FimEvent::compute_uid(&path, &FimEventType::Create, &ts),
+            layout_hash: None,
             last_modified: ts,
         }
     }
@@ -1225,6 +1323,7 @@ mod tests {
                         is_sensitive: false,
                         labels: vec![],
                         uid: FimEvent::compute_uid(&path, &FimEventType::Create, &ts),
+                        layout_hash: None,
                         last_modified: ts,
                     });
                 }
@@ -1256,6 +1355,7 @@ mod tests {
             is_sensitive: true,
             labels: vec!["ssh".to_string()],
             uid: FimEvent::compute_uid("/home/user/.ssh/id_rsa", &FimEventType::Modify, &ts),
+            layout_hash: None,
             last_modified: ts,
         });
         assert!(store.has_suspicious_events());
@@ -1299,6 +1399,7 @@ mod tests {
             is_sensitive: false,
             labels: vec!["env".to_string()],
             uid: FimEvent::compute_uid("/test/file.txt", &FimEventType::Create, &ts),
+            layout_hash: None,
             last_modified: ts,
         };
         let json = serde_json::to_string(&event).expect("serialize");
@@ -1329,6 +1430,7 @@ mod tests {
             is_sensitive: false,
             labels: vec![],
             uid: FimEvent::compute_uid("/tmp/x", &FimEventType::Create, &ts),
+            layout_hash: None,
             last_modified: ts,
         })
         .expect("serialize");
@@ -1338,6 +1440,71 @@ mod tests {
             .remove("writer_unmeasured");
         let older: FimEvent = serde_json::from_value(value).expect("deserialize");
         assert!(!older.writer_unmeasured);
+    }
+
+    /// The layout hash measurement on an event: recorded and ended through
+    /// the store, each change stamped for the incremental fetch, and listed
+    /// only for the events the monitor put in its scope.
+    #[test]
+    fn test_layout_hash_measurement_is_recorded_and_ended() {
+        let store = FimEventStore::new();
+        let ts = Utc::now() - ChronoDuration::seconds(5);
+        let event = |path: &str, layout_hash: Option<LayoutHashMeasurement>| FimEvent {
+            path: path.to_string(),
+            event_type: FimEventType::Create,
+            timestamp: ts,
+            size: Some(10),
+            hash: None,
+            process_name: None,
+            process_path: None,
+            process_pid: None,
+            writer_inferred: false,
+            writer_unmeasured: false,
+            layout_hash,
+            parent_process_name: None,
+            parent_process_path: None,
+            is_sensitive: false,
+            labels: vec![],
+            uid: FimEvent::compute_uid(path, &FimEventType::Create, &ts),
+            last_modified: ts,
+        };
+        let pending = LayoutHashMeasurement {
+            writer_image_hash: None,
+            pending_until: Some(ts + ChronoDuration::seconds(10)),
+        };
+        let measured = event("/t/a.exe", Some(pending.clone()));
+        let plain = event("/t/b.txt", None);
+        let (uid, plain_uid) = (measured.uid.clone(), plain.uid.clone());
+        store.insert(measured);
+        store.insert(plain);
+        let uids = vec![uid.clone(), plain_uid.clone(), "gone".to_string()];
+        assert_eq!(
+            store.layout_hash_measurements(&uids),
+            vec![(uid.clone(), pending.clone())]
+        );
+
+        store.record_writer_image_hash(&uid, "aa".to_string());
+        // An event outside the scope takes no measurement.
+        store.record_writer_image_hash(&plain_uid, "aa".to_string());
+        store.finish_layout_hash(&plain_uid);
+        let recorded = store.layout_hash_measurements(&uids);
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].1.writer_image_hash.as_deref(), Some("aa"));
+        assert_eq!(recorded[0].1.pending_until, pending.pending_until);
+        let after_hash = store.events_by_uids(std::slice::from_ref(&uid))[0].last_modified;
+        assert!(
+            after_hash > ts,
+            "a recorded hash is a new version of the event"
+        );
+
+        store.finish_layout_hash(&uid);
+        let ended = store.layout_hash_measurements(&uids);
+        assert_eq!(ended[0].1.pending_until, None);
+        assert_eq!(ended[0].1.writer_image_hash.as_deref(), Some("aa"));
+        assert_eq!(
+            store.events_by_uids(std::slice::from_ref(&plain_uid))[0].last_modified,
+            ts
+        );
     }
 
     #[test]
@@ -1363,6 +1530,7 @@ mod tests {
             is_sensitive: false,
             labels: vec![],
             uid: FimEvent::compute_uid("/old", &FimEventType::Create, &old_ts),
+            layout_hash: None,
             last_modified: old_ts,
         });
         store.insert(FimEvent {
@@ -1381,6 +1549,7 @@ mod tests {
             is_sensitive: false,
             labels: vec![],
             uid: FimEvent::compute_uid("/new", &FimEventType::Modify, &new_ts),
+            layout_hash: None,
             last_modified: new_ts,
         });
 
@@ -1416,6 +1585,7 @@ mod tests {
             is_sensitive: false,
             labels: vec![],
             uid: FimEvent::compute_uid("/before", &FimEventType::Create, &pre_ts),
+            layout_hash: None,
             last_modified: pre_ts,
         });
         store.insert(FimEvent {
@@ -1434,6 +1604,7 @@ mod tests {
             is_sensitive: false,
             labels: vec![],
             uid: FimEvent::compute_uid("/after", &FimEventType::Modify, &post_ts),
+            layout_hash: None,
             last_modified: post_ts,
         });
 
@@ -1469,6 +1640,7 @@ mod tests {
             is_sensitive: false,
             labels: vec![],
             uid: uid.clone(),
+            layout_hash: None,
             last_modified: insert_ts,
         });
 
@@ -1523,6 +1695,7 @@ mod tests {
             is_sensitive: false,
             labels: vec![],
             uid: uid.clone(),
+            layout_hash: None,
             last_modified: insert_ts,
         });
 
@@ -1569,6 +1742,7 @@ mod tests {
                 is_sensitive: false,
                 labels: vec![],
                 uid: FimEvent::compute_uid(&path, &FimEventType::Create, &ts),
+                layout_hash: None,
                 last_modified: ts,
             });
         }
@@ -1598,6 +1772,7 @@ mod tests {
             is_sensitive,
             labels: vec![],
             uid: FimEvent::compute_uid(path, &FimEventType::Modify, &ts),
+            layout_hash: None,
             last_modified: ts,
         }
     }

@@ -42,15 +42,16 @@ const FIM_ATTRIBUTION_CACHE_PRUNE_INTERVAL: u64 = 500;
 pub const FIM_BACKFILL_TIER3_PROBE_LIMIT: usize = 4;
 #[cfg(target_os = "windows")]
 const FIM_HASH_WORK_QUEUE_CAPACITY: usize = 2_048;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 const FIM_HASH_QUIET_DELAY_MS: u64 = 250;
 /// The capacity of each channel of deferred lookups (sensitive events, the
 /// rest) between the notify thread and the attribution worker.
 #[cfg(target_os = "windows")]
 const FIM_ATTRIBUTION_WORK_QUEUE_CAPACITY: usize = 2_048;
-/// When an event re-reads the ETW tables: the kernel event of a fresh write
-/// is usually delivered after the file monitor's notification, and a table
-/// entry lives `l7_etw::ETW_FILE_TABLE_TTL_SECS` (30 s).
+/// When an event re-reads the ETW tables, in milliseconds after the event:
+/// the kernel event of a fresh write is usually delivered after the file
+/// monitor's notification, and a table entry lives
+/// `l7_etw::ETW_FILE_TABLE_TTL_SECS` (30 s).
 #[cfg(any(target_os = "windows", test))]
 const FIM_ATTRIBUTION_RETRY_DELAYS_MS: [u64; 2] = [2_000, 8_000];
 // The access record keeps a sensitive file whole until its writer is
@@ -244,6 +245,11 @@ pub enum FimMode {
 #[derive(Debug, Clone)]
 pub struct FimConfig {
     pub hash_size_threshold: u64,
+    /// Writes outside the sensitive set whose content is hashed anyway, with
+    /// their writer's image ([`FimLayoutHashScope`]). Used on Windows only:
+    /// the layout it describes exists there alone, and elsewhere the monitor
+    /// hashes nothing for it. `None`: none.
+    pub layout_hash_scope: Option<FimLayoutHashScope>,
     pub recursive: bool,
     /// A directory of the process's own, watched next to the roots, where
     /// the delivery probe creates its files ([`crate::fim_delivery`]). Not a
@@ -256,10 +262,231 @@ impl Default for FimConfig {
     fn default() -> Self {
         Self {
             hash_size_threshold: FIM_HASH_SIZE_THRESHOLD,
+            layout_hash_scope: None,
             recursive: true,
             delivery_probe_dir: None,
         }
     }
+}
+
+/// Writes outside the sensitive set whose content the monitor hashes
+/// anyway: an executable an installer writes into an engine directory of its
+/// own staging layout,
+/// `<temp root>/<folder_prefix><GUID><folder_suffix>/<engine directory>/.../<name><executable extension>`,
+/// the folder directly in a temp root named by `temp_root_markers`.
+/// The shape is the caller's data (the WiX Burn layout of the detector
+/// params, lowercased, with the Windows temp roots). For such a write the
+/// monitor also hashes the writer's own image, and reports both on the event
+/// ([`crate::fim_events::LayoutHashMeasurement`]): a reader takes an
+/// executable whose content equals its writer's image as the installer
+/// copying itself, which brings no new payload.
+///
+/// Both files are short-lived (a Burn bundle removes its layout when it
+/// exits, about 20 s after it started), so the monitor measures them itself:
+/// it looks at the write after a short delay, then every `look_interval_ms`,
+/// `looks` times, until the write's size has settled and its writer is
+/// known ([`layout_hash_budget`]). A read is bounded by `max_bytes`; a file
+/// larger than that, gone, or unreadable stays unmeasured (`None`), never a
+/// hash of part of it.
+///
+/// Windows only: the layout exists there alone. On another platform the
+/// monitor does not take the scope and hashes nothing for it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FimLayoutHashScope {
+    pub folder_prefix: String,
+    pub folder_suffix: String,
+    pub engine_directories: Vec<String>,
+    pub executable_extensions: Vec<String>,
+    /// The temp roots a layout folder lies directly in, as path fragments
+    /// (lowercase, `/`): `/appdata/local/temp/`, `/windows/temp/`.
+    pub temp_root_markers: Vec<String>,
+    pub max_bytes: u64,
+    pub looks: u32,
+    pub look_interval_ms: u64,
+}
+
+impl FimLayoutHashScope {
+    /// Whether `path` is an executable in an engine directory of a layout
+    /// folder that lies directly in one of the temp roots. Case-insensitive,
+    /// either separator. An incomplete scope (an empty list or wrapping, a
+    /// zero bound or budget) matches nothing.
+    pub fn matches(&self, path: &str) -> bool {
+        if self.max_bytes == 0
+            || self.looks == 0
+            || self.look_interval_ms == 0
+            || self.folder_prefix.is_empty()
+            || self.folder_suffix.is_empty()
+            || self.engine_directories.is_empty()
+            || self.executable_extensions.is_empty()
+            || self.temp_root_markers.is_empty()
+        {
+            return false;
+        }
+        let normalized = path.replace('\\', "/").to_ascii_lowercase();
+        let segments: Vec<&str> = normalized.split('/').collect();
+        let Some(file) = segments.last() else {
+            return false;
+        };
+        let executable = self.executable_extensions.iter().any(|extension| {
+            !extension.is_empty()
+                && file.len() > extension.len()
+                && file.ends_with(extension.as_str())
+        });
+        if !executable {
+            return false;
+        }
+        // folder, engine directory, then at least the file below it.
+        (0..segments.len().saturating_sub(2)).any(|index| {
+            self.is_folder_name(segments[index])
+                && self
+                    .engine_directories
+                    .iter()
+                    .any(|directory| directory == segments[index + 1])
+                && self.is_temp_root(&segments[..index].join("/"))
+        })
+    }
+
+    fn is_folder_name(&self, segment: &str) -> bool {
+        segment
+            .strip_prefix(self.folder_prefix.as_str())
+            .and_then(|rest| rest.strip_suffix(self.folder_suffix.as_str()))
+            .is_some_and(is_guid_text)
+    }
+
+    /// `directory` (lowercase, `/`, no trailing separator) is one of the
+    /// temp roots itself, not a directory below one. The markers are
+    /// Windows path fragments, so the directory must have a Windows root: a
+    /// drive letter (`c:/`) or a UNC or device prefix (`//server/`,
+    /// `//?/c:/`). A POSIX path can end with the same fragments
+    /// (`/tmp/x/appdata/local/temp`) and is no Windows temp root.
+    fn is_temp_root(&self, directory: &str) -> bool {
+        has_windows_path_root(directory)
+            && self.temp_root_markers.iter().any(|marker| {
+                let root = marker.trim_end_matches('/');
+                !root.is_empty() && directory.ends_with(root)
+            })
+    }
+}
+
+/// `path` (lowercase, `/` separators) starts with a drive letter and its
+/// separator (`c:/`) or with a UNC or device prefix (`//server/`,
+/// `//?/c:/`, `//./`). In this crate's tests, a directory the layout hash
+/// tests created on disk and declared a Windows root counts too, so the hash
+/// worker can be exercised on real files off Windows.
+fn has_windows_path_root(path: &str) -> bool {
+    #[cfg(test)]
+    if layout_hash_tests::is_declared_windows_root(path) {
+        return true;
+    }
+    let bytes = path.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/' {
+        return true;
+    }
+    path.strip_prefix("//")
+        .and_then(|rest| rest.split('/').next())
+        .is_some_and(|server| !server.is_empty())
+}
+
+/// A GUID in its registry text form: 8-4-4-4-12 hex digits (RFC 4122).
+fn is_guid_text(text: &str) -> bool {
+    let groups: Vec<&str> = text.split('-').collect();
+    let widths = [8usize, 4, 4, 4, 12];
+    groups.len() == widths.len()
+        && groups.iter().zip(widths.iter()).all(|(group, width)| {
+            group.len() == *width && group.chars().all(|c| c.is_ascii_hexdigit())
+        })
+}
+
+/// How long the monitor measures a write in the layout hash scope, from the
+/// moment it handled the event: the scope's own looks, and never less than
+/// two look intervals past the last attribution retry, so a writer that
+/// only that retry names is still there for a look to hash its image.
+#[cfg(any(target_os = "windows", test))]
+fn layout_hash_budget(scope: &FimLayoutHashScope) -> std::time::Duration {
+    let interval = scope.look_interval_ms;
+    let own = FIM_HASH_QUIET_DELAY_MS + u64::from(scope.looks) * interval;
+    let last_attribution_retry = FIM_ATTRIBUTION_RETRY_DELAYS_MS
+        .iter()
+        .copied()
+        .max()
+        .unwrap_or(0);
+    std::time::Duration::from_millis(own.max(last_attribution_retry + 2 * interval))
+}
+
+/// The scope of the running watcher, replaced whole when a watcher starts
+/// (Windows only: see [`FimLayoutHashScope`]).
+#[cfg(any(target_os = "windows", test))]
+static LAYOUT_HASH_SCOPE: arc_swap::ArcSwapOption<FimLayoutHashScope> =
+    arc_swap::ArcSwapOption::const_empty();
+
+/// blake3 of `path` (the digest of the sensitive-file hash), read in chunks
+/// and bounded by `max_bytes`: `None` when the file is missing, unreadable,
+/// larger than the bound, or changed size while it was read.
+#[cfg(any(target_os = "windows", test))]
+fn hash_file_bounded(path: &Path, max_bytes: u64) -> Option<String> {
+    use std::io::Read;
+
+    let size = get_file_size_metadata(path)?;
+    if size > max_bytes {
+        return None;
+    }
+    let file = open_file_for_layout_hash(path).ok()?;
+    let mut reader = file.take(max_bytes.saturating_add(1));
+    let mut hasher = blake3::Hasher::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut read: u64 = 0;
+    loop {
+        let n = reader.read(&mut buffer).ok()?;
+        if n == 0 {
+            break;
+        }
+        read += n as u64;
+        hasher.update(&buffer[..n]);
+    }
+    (read == size && read <= max_bytes).then(|| hasher.finalize().to_hex().to_string())
+}
+
+#[cfg(target_os = "windows")]
+fn open_file_for_layout_hash(path: &Path) -> std::io::Result<std::fs::File> {
+    open_file_for_fim_hash(path)
+}
+
+#[cfg(all(test, not(target_os = "windows")))]
+fn open_file_for_layout_hash(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(path)
+}
+
+/// The writer images hashed for the layout scope: path to (size, modified,
+/// hash), so an image is read once while it is unchanged.
+#[cfg(any(target_os = "windows", test))]
+static WRITER_IMAGE_HASHES: once_cell::sync::Lazy<
+    undeadlock::CustomDashMap<String, (u64, Option<std::time::SystemTime>, String)>,
+> = once_cell::sync::Lazy::new(|| undeadlock::CustomDashMap::new("fim_writer_image_hashes"));
+#[cfg(any(target_os = "windows", test))]
+const WRITER_IMAGE_HASHES_MAX: usize = 256;
+
+/// The hash of a writer's image, bounded like the write's own hash; `None`
+/// when it cannot be measured. The image is read at its path: a file put
+/// there after the process started is what gets hashed.
+#[cfg(any(target_os = "windows", test))]
+fn writer_image_hash(image: &str, max_bytes: u64) -> Option<String> {
+    let path = Path::new(image);
+    let metadata = std::fs::metadata(path).ok()?;
+    let (size, modified) = (metadata.len(), metadata.modified().ok());
+    if size > max_bytes {
+        return None;
+    }
+    if let Some(known) = WRITER_IMAGE_HASHES.get(image) {
+        if known.0 == size && known.1 == modified {
+            return Some(known.2.clone());
+        }
+    }
+    let hash = hash_file_bounded(path, max_bytes)?;
+    if WRITER_IMAGE_HASHES.len() >= WRITER_IMAGE_HASHES_MAX {
+        WRITER_IMAGE_HASHES.clear();
+    }
+    WRITER_IMAGE_HASHES.insert(image.to_string(), (size, modified, hash.clone()));
+    Some(hash)
 }
 
 /// The roots a [`FimWatcher`] watches, by who chose them.
@@ -456,6 +683,9 @@ impl FimWatcher {
     /// roots' events get the early drop of [`should_keep_fim_event`].
     pub fn start_with_roots(roots: FimWatchRoots, config: FimConfig) -> Result<Self> {
         crate::l7_es::init_and_log_status();
+        // The layout hash scope describes a Windows layout: taken there only.
+        #[cfg(target_os = "windows")]
+        LAYOUT_HASH_SCOPE.store(config.layout_hash_scope.clone().map(Arc::new));
 
         let paths = roots.all();
         // The store roots no watch root covers: given to the sensors and to
@@ -568,6 +798,8 @@ impl FimWatcher {
                         translate_notify_event(&event, hash_threshold, explicit_clone.as_ref())
                     {
                         for fim_event in fim_events {
+                            #[cfg(target_os = "windows")]
+                            let mut fim_event = fim_event;
                             // Only queue deferred content hashing for
                             // sensitive paths. Non-sensitive events (temp-staging
                             // and explicit-watch-root churn) bypass the hash
@@ -576,12 +808,27 @@ impl FimWatcher {
                             // build-tool exclusive opens on transient artifacts
                             // (Dart pub temp, MSBuild tlog, .vcxproj, target/,
                             // MSIX intermediate files, ...).
+                            // An executable in an installer's own staging
+                            // layout is hashed too, with its writer's image
+                            // (FimLayoutHashScope), scoped by the caller's data:
+                            // the event says the measurement is under way.
                             #[cfg(target_os = "windows")]
                             let hash_work = if fim_event.is_sensitive {
                                 fim_hash_work_item_for_event(&fim_event, hash_threshold)
                             } else {
-                                None
+                                LAYOUT_HASH_SCOPE.load_full().and_then(|scope| {
+                                    fim_layout_hash_work_item_for_event(
+                                        &mut fim_event,
+                                        &scope,
+                                        std::time::Instant::now(),
+                                    )
+                                })
                             };
+                            #[cfg(target_os = "windows")]
+                            let measured_uid = fim_event
+                                .layout_hash
+                                .is_some()
+                                .then(|| fim_event.uid.clone());
                             #[cfg(target_os = "windows")]
                             let attribution_work = fim_attribution_work_item_for_event(
                                 &fim_event,
@@ -590,7 +837,12 @@ impl FimWatcher {
                             store_clone.insert(fim_event);
                             #[cfg(target_os = "windows")]
                             if let Some(hash_work) = hash_work {
-                                queue_fim_hash_work(&hash_tx_clone, hash_work);
+                                let queued = queue_fim_hash_work(&hash_tx_clone, hash_work);
+                                // A measurement the worker will not take is
+                                // over: its reader does not wait for it.
+                                if let (false, Some(uid)) = (queued, measured_uid.as_deref()) {
+                                    store_clone.finish_layout_hash(uid);
+                                }
                             }
                             #[cfg(target_os = "windows")]
                             if let Some(attribution_work) = attribution_work {
@@ -1398,6 +1650,7 @@ fn translate_notify_event_with_attribution(
             is_sensitive: sensitive,
             labels,
             uid,
+            layout_hash: None,
             last_modified: ts,
         });
     }
@@ -1409,14 +1662,120 @@ fn translate_notify_event_with_attribution(
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 #[derive(Debug)]
 struct FimHashWorkItem {
     uid: String,
     path: PathBuf,
     size: u64,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     hash_threshold: u64,
     ready_at: std::time::Instant,
+    /// A write in the layout hash scope ([`FimLayoutHashScope`]): hashed once
+    /// its size settles, with its writer's image. `None`: a sensitive file.
+    layout: Option<LayoutHashStage>,
+}
+
+/// Where a layout write's measurement stands (see
+/// [`process_fim_layout_hash_work_item`]).
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy)]
+struct LayoutHashStage {
+    max_bytes: u64,
+    look_interval: std::time::Duration,
+    /// No look is scheduled past this ([`layout_hash_budget`]).
+    deadline: std::time::Instant,
+    /// The write's own content is hashed.
+    content_done: bool,
+    /// Its writer's image is hashed.
+    image_done: bool,
+}
+
+/// The layout hash work for a write in `scope`, whatever its size at event
+/// time (the copy is often empty when its create is reported). The event is
+/// marked as being measured, until the budget's end at the latest
+/// ([`crate::fim_events::LayoutHashMeasurement::pending_until`]).
+#[cfg(any(target_os = "windows", test))]
+fn fim_layout_hash_work_item_for_event(
+    event: &mut FimEvent,
+    scope: &FimLayoutHashScope,
+    now: std::time::Instant,
+) -> Option<FimHashWorkItem> {
+    if event.is_sensitive || event.event_type == FimEventType::Delete || !scope.matches(&event.path)
+    {
+        return None;
+    }
+    let budget = layout_hash_budget(scope);
+    event.layout_hash = Some(crate::fim_events::LayoutHashMeasurement {
+        writer_image_hash: None,
+        pending_until: Some(
+            event.timestamp + chrono::Duration::from_std(budget).unwrap_or_default(),
+        ),
+    });
+    Some(FimHashWorkItem {
+        uid: event.uid.clone(),
+        path: PathBuf::from(&event.path),
+        size: event.size.unwrap_or(0),
+        hash_threshold: scope.max_bytes,
+        ready_at: now + std::time::Duration::from_millis(FIM_HASH_QUIET_DELAY_MS),
+        layout: Some(LayoutHashStage {
+            max_bytes: scope.max_bytes,
+            look_interval: std::time::Duration::from_millis(scope.look_interval_ms),
+            deadline: now + budget,
+            content_done: false,
+            image_done: false,
+        }),
+    })
+}
+
+/// One look at a layout write, at `now`: hash it once two looks see the
+/// same size, and hash its writer's image once the writer is known (the
+/// attribution may name it seconds after the write). Returns the item to
+/// look at again; `None` when both hashes are taken, when the write is gone
+/// or over the bound, or when the budget is spent. The event is then marked
+/// as measured: what was not hashed stays unmeasured.
+#[cfg(any(target_os = "windows", test))]
+fn process_fim_layout_hash_work_item(
+    store: &FimEventStore,
+    mut work: FimHashWorkItem,
+    now: std::time::Instant,
+) -> Option<FimHashWorkItem> {
+    let mut stage = work.layout?;
+    if !stage.content_done {
+        match get_file_size_metadata(&work.path) {
+            Some(current) if current <= stage.max_bytes => {
+                if current == work.size && current > 0 {
+                    if let Some(hash) = hash_file_bounded(&work.path, stage.max_bytes) {
+                        store.update_content_hash(&work.uid, Some(hash));
+                        stage.content_done = true;
+                    }
+                } else {
+                    work.size = current;
+                }
+            }
+            // Gone, or over the bound: nothing to compare an image with.
+            _ => {
+                store.finish_layout_hash(&work.uid);
+                return None;
+            }
+        }
+    }
+    if !stage.image_done {
+        if let Some(hash) = store
+            .writer_image_path(&work.uid)
+            .and_then(|image| writer_image_hash(&image, stage.max_bytes))
+        {
+            store.record_writer_image_hash(&work.uid, hash);
+            stage.image_done = true;
+        }
+    }
+    if (stage.content_done && stage.image_done) || now + stage.look_interval > stage.deadline {
+        store.finish_layout_hash(&work.uid);
+        return None;
+    }
+    work.layout = Some(stage);
+    work.ready_at = now + stage.look_interval;
+    Some(work)
 }
 
 #[cfg(target_os = "windows")]
@@ -1437,6 +1796,7 @@ fn fim_hash_work_item_for_event(event: &FimEvent, hash_threshold: u64) -> Option
         hash_threshold,
         ready_at: std::time::Instant::now()
             + std::time::Duration::from_millis(FIM_HASH_QUIET_DELAY_MS),
+        layout: None,
     })
 }
 
@@ -1444,14 +1804,16 @@ fn fim_hash_work_item_for_event(event: &FimEvent, hash_threshold: u64) -> Option
 fn queue_fim_hash_work(
     hash_tx: &std::sync::mpsc::SyncSender<FimHashWorkItem>,
     hash_work: FimHashWorkItem,
-) {
+) -> bool {
     match hash_tx.try_send(hash_work) {
-        Ok(()) => {}
+        Ok(()) => true,
         Err(std::sync::mpsc::TrySendError::Full(_)) => {
             debug!("FIM: dropping content-hash work item because queue is full");
+            false
         }
         Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
             debug!("FIM: dropping content-hash work item because worker stopped");
+            false
         }
     }
 }
@@ -1471,7 +1833,14 @@ fn spawn_fim_hash_worker(
                     pending.push_back(hash_work);
                 }
 
-                if let Some(hash_work) = pending.pop_front() {
+                // The item that is ready first: a layout write looked at
+                // again later does not hold back the items queued after it.
+                let next = pending
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, work)| work.ready_at)
+                    .map(|(index, _)| index);
+                if let Some(hash_work) = next.and_then(|index| pending.remove(index)) {
                     let now = std::time::Instant::now();
                     if hash_work.ready_at > now {
                         let wait = hash_work
@@ -1483,6 +1852,12 @@ fn spawn_fim_hash_worker(
                             Ok(new_work) => pending.push_back(new_work),
                             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    } else if hash_work.layout.is_some() {
+                        if let Some(again) =
+                            process_fim_layout_hash_work_item(&store, hash_work, now)
+                        {
+                            pending.push_back(again);
                         }
                     } else {
                         process_fim_hash_work_item(&store, hash_work);
@@ -4386,6 +4761,7 @@ mod tests {
             is_sensitive: false,
             labels: vec![],
             uid: uid.clone(),
+            layout_hash: None,
             last_modified: ts,
         });
 
@@ -4400,6 +4776,7 @@ mod tests {
             size: content.len() as u64,
             hash_threshold: FIM_HASH_SIZE_THRESHOLD,
             ready_at: std::time::Instant::now(),
+            layout: None,
         })
         .expect("send hash work");
 
@@ -4455,6 +4832,7 @@ mod tests {
             is_sensitive: false,
             labels: vec![],
             uid: uid.clone(),
+            layout_hash: None,
             last_modified: ts,
         });
 
@@ -4473,6 +4851,7 @@ mod tests {
                 size: content.len() as u64,
                 hash_threshold: FIM_HASH_SIZE_THRESHOLD,
                 ready_at: std::time::Instant::now(),
+                layout: None,
             },
         );
 
@@ -4501,6 +4880,7 @@ mod tests {
             is_sensitive: sensitive,
             labels: Vec::new(),
             uid: FimEvent::compute_uid(path, &event_type, &ts),
+            layout_hash: None,
             last_modified: ts,
         }
     }
@@ -6725,6 +7105,7 @@ mod tests {
                 is_sensitive: false,
                 labels: vec![],
                 uid: FimEvent::compute_uid(path, &event_type, &ts),
+                layout_hash: None,
                 last_modified: ts,
             }
         }
@@ -6771,6 +7152,7 @@ mod tests {
                 is_sensitive,
                 labels: vec![],
                 uid: FimEvent::compute_uid(path, &event_type, &ts),
+                layout_hash: None,
                 last_modified: ts,
             }
         }
@@ -6905,6 +7287,7 @@ mod tests {
                 is_sensitive: true,
                 labels: vec![],
                 uid: FimEvent::compute_uid(path, &FimEventType::Modify, &ts),
+                layout_hash: None,
                 last_modified: ts,
             }
         }
@@ -6924,5 +7307,444 @@ mod tests {
         assert_eq!(uids_by_path.get(keychain).map(|v| v.len()), Some(3));
         assert_eq!(uids_by_path.get(ssh).map(|v| v.len()), Some(1));
         assert_eq!(FIM_BACKFILL_TIER3_PROBE_LIMIT, 4);
+    }
+}
+
+/// The layout hash scope: which writes outside the sensitive set the monitor
+/// hashes with their writer's image ([`FimLayoutHashScope`]), and how the
+/// measurement runs.
+#[cfg(test)]
+mod layout_hash_tests {
+    use super::*;
+    use std::fs;
+    use std::time::{Duration, Instant};
+
+    thread_local! {
+        /// Directories a test on this thread created on disk and takes as
+        /// Windows roots (lowercase, `/` separators): the scope's temp root
+        /// needs one, and off Windows no real file has a drive or UNC root.
+        static DECLARED_WINDOWS_ROOTS: std::cell::RefCell<Vec<String>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// `path` lies in a directory a test on this thread declared a Windows
+    /// root ([`has_windows_path_root`]).
+    pub(super) fn is_declared_windows_root(path: &str) -> bool {
+        DECLARED_WINDOWS_ROOTS.with(|roots| {
+            roots
+                .borrow()
+                .iter()
+                .any(|root| path == root || path.starts_with(&format!("{root}/")))
+        })
+    }
+
+    /// The WiX Burn layout as the detector params describe it.
+    fn burn_scope(max_bytes: u64) -> FimLayoutHashScope {
+        FimLayoutHashScope {
+            folder_prefix: "{".to_string(),
+            folder_suffix: "}".to_string(),
+            engine_directories: vec![".be".to_string(), ".cr".to_string()],
+            executable_extensions: vec![".exe".to_string(), ".ps1".to_string()],
+            temp_root_markers: vec![
+                "/appdata/local/temp/".to_string(),
+                "/windows/temp/".to_string(),
+            ],
+            max_bytes,
+            looks: 12,
+            look_interval_ms: 800,
+        }
+    }
+
+    const GUID: &str = "{76826394-CFF1-43D4-BFEE-E57D554D4E7A}";
+
+    #[test]
+    fn the_scope_names_an_executable_in_an_engine_directory_of_a_windows_temp_layout() {
+        let scope = burn_scope(1 << 20);
+        for path in [
+            format!("C:\\Users\\u\\AppData\\Local\\Temp\\{GUID}\\.cr\\python-3.12.7-amd64.exe"),
+            format!("C:\\Users\\u\\AppData/Local\\Temp\\{GUID}\\.be\\setup.EXE"),
+            format!("C:\\Windows\\Temp\\{GUID}\\.cr\\sub\\setup.exe"),
+            // A profile on a share, and the long-path form.
+            format!("\\\\server\\profiles\\u\\AppData\\Local\\Temp\\{GUID}\\.cr\\setup.exe"),
+            format!("\\\\?\\C:\\Users\\u\\AppData\\Local\\Temp\\{GUID}\\.cr\\setup.exe"),
+        ] {
+            assert!(scope.matches(&path), "{path}");
+        }
+        for path in [
+            // No such layout off Windows: a temp root of another platform.
+            format!("/tmp/{GUID}/.cr/setup.exe"),
+            format!("/private/var/folders/ab/cdef/T/{GUID}/.cr/setup.exe"),
+            format!("/var/tmp/{GUID}/.be/setup.exe"),
+            // Nor below a POSIX directory that ends like a Windows temp root.
+            format!("/tmp/x/AppData/Local/Temp/{GUID}/.cr/setup.exe"),
+            format!("/private/tmp/x/AppData/Local/Temp/{GUID}/.cr/setup.exe"),
+            format!("/home/u/AppData/Local/Temp/{GUID}/.be/setup.exe"),
+            format!("/tmp/x/Windows/Temp/{GUID}/.cr/setup.exe"),
+            format!("/private/var/folders/ab/cdef/T/x/AppData/Local/Temp/{GUID}/.cr/setup.exe"),
+            format!("AppData\\Local\\Temp\\{GUID}\\.cr\\setup.exe"),
+            // The folder is not directly in the temp root.
+            format!("C:\\Users\\u\\AppData\\Local\\Temp\\stage\\{GUID}\\.cr\\a.exe"),
+            // The bootstrapper application directory is not an engine directory.
+            format!("C:\\Users\\u\\AppData\\Local\\Temp\\{GUID}\\.ba\\wixstdba.exe"),
+            // Not an executable.
+            format!("C:\\Users\\u\\AppData\\Local\\Temp\\{GUID}\\.cr\\version.dll"),
+            // Not a layout folder: no braces, not a GUID.
+            "C:\\Users\\u\\AppData\\Local\\Temp\\76826394-CFF1-43D4-BFEE-E57D554D4E7A\\.cr\\a.exe"
+                .to_string(),
+            "C:\\Users\\u\\AppData\\Local\\Temp\\{evil}\\.cr\\a.exe".to_string(),
+            // Not under a temp root.
+            format!("C:\\Users\\u\\Downloads\\{GUID}\\.cr\\a.exe"),
+            // The engine directory itself, and a file directly in the folder.
+            format!("C:\\Users\\u\\AppData\\Local\\Temp\\{GUID}\\.cr"),
+            format!("C:\\Users\\u\\AppData\\Local\\Temp\\{GUID}\\setup.exe"),
+            // An extension alone is not a file name.
+            format!("C:\\Users\\u\\AppData\\Local\\Temp\\{GUID}\\.cr\\.exe"),
+        ] {
+            assert!(!scope.matches(&path), "{path}");
+        }
+        // An incomplete scope matches nothing.
+        let path = format!("C:\\Windows\\Temp\\{GUID}\\.cr\\setup.exe");
+        assert!(scope.matches(&path));
+        assert!(!burn_scope(0).matches(&path));
+        assert!(!FimLayoutHashScope::default().matches(&path));
+        for incomplete in [
+            FimLayoutHashScope {
+                temp_root_markers: Vec::new(),
+                ..burn_scope(1 << 20)
+            },
+            FimLayoutHashScope {
+                looks: 0,
+                ..burn_scope(1 << 20)
+            },
+            FimLayoutHashScope {
+                look_interval_ms: 0,
+                ..burn_scope(1 << 20)
+            },
+        ] {
+            assert!(!incomplete.matches(&path), "{incomplete:?}");
+        }
+    }
+
+    #[test]
+    fn a_bounded_hash_is_the_file_hash_or_unmeasured() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let file = dir.path().join("image.exe");
+        let content = vec![7u8; 200_000];
+        fs::write(&file, &content).expect("write");
+        let expected = blake3::hash(&content).to_hex().to_string();
+        assert_eq!(
+            hash_file_bounded(&file, 200_000).as_deref(),
+            Some(expected.as_str())
+        );
+        // Over the bound: unmeasured, never a hash of part of it.
+        assert_eq!(hash_file_bounded(&file, 199_999), None);
+        assert_eq!(
+            hash_file_bounded(&dir.path().join("gone.exe"), 1 << 20),
+            None
+        );
+    }
+
+    /// The writer's image is read once while it is unchanged, and read again
+    /// when its size or its modification time changes.
+    #[test]
+    fn a_changed_writer_image_is_hashed_again() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let image = dir.path().join("bundle.exe");
+        let path = image.to_string_lossy().to_string();
+        let hash_of = |content: &[u8]| blake3::hash(content).to_hex().to_string();
+
+        fs::write(&image, b"MZ the first image").expect("write");
+        assert_eq!(
+            writer_image_hash(&path, 1 << 20),
+            Some(hash_of(b"MZ the first image"))
+        );
+        // Another size.
+        fs::write(&image, b"MZ another, longer image").expect("write");
+        assert_eq!(
+            writer_image_hash(&path, 1 << 20),
+            Some(hash_of(b"MZ another, longer image"))
+        );
+        // The same size, modified later.
+        fs::write(&image, b"MZ another, longEr image").expect("write");
+        let later = std::time::SystemTime::now() + Duration::from_secs(120);
+        fs::File::options()
+            .write(true)
+            .open(&image)
+            .and_then(|file| file.set_modified(later))
+            .expect("set the modification time");
+        assert_eq!(
+            writer_image_hash(&path, 1 << 20),
+            Some(hash_of(b"MZ another, longEr image"))
+        );
+        // Over the bound, and gone: unmeasured, whatever was read before.
+        assert_eq!(writer_image_hash(&path, 4), None);
+        fs::remove_file(&image).expect("remove");
+        assert_eq!(writer_image_hash(&path, 1 << 20), None);
+    }
+
+    /// The measurement lasts the scope's own looks, and at least two look
+    /// intervals past the last attribution retry.
+    #[test]
+    fn the_budget_outlasts_the_attribution_schedule() {
+        let last_retry = FIM_ATTRIBUTION_RETRY_DELAYS_MS
+            .iter()
+            .copied()
+            .max()
+            .unwrap();
+        let scope = burn_scope(1 << 20);
+        assert_eq!(
+            layout_hash_budget(&scope),
+            Duration::from_millis(FIM_HASH_QUIET_DELAY_MS + 12 * 800)
+        );
+        let short = FimLayoutHashScope {
+            looks: 1,
+            ..burn_scope(1 << 20)
+        };
+        assert_eq!(
+            layout_hash_budget(&short),
+            Duration::from_millis(last_retry + 2 * 800)
+        );
+        for scope in [scope, short] {
+            assert!(
+                layout_hash_budget(&scope)
+                    >= Duration::from_millis(last_retry + 2 * scope.look_interval_ms)
+            );
+        }
+    }
+
+    /// A layout on disk whose paths have the scope's shape: the copy in a
+    /// clean room and the image it was copied from, with the same content.
+    struct Layout {
+        _dir: tempfile::TempDir,
+        copy: PathBuf,
+        image: PathBuf,
+        content_hash: String,
+    }
+
+    fn layout_on_disk() -> Layout {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().canonicalize().expect("canonical temp dir");
+        // The layout's root stands for a drive: the scope reads a temp root
+        // only on a Windows path.
+        let declared = root
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        DECLARED_WINDOWS_ROOTS.with(|roots| roots.borrow_mut().push(declared));
+        let temp = root.join("AppData").join("Local").join("Temp");
+        let content = b"MZ the bundle's own image".to_vec();
+        let image = temp.join("download").join("bundle.exe");
+        fs::create_dir_all(image.parent().unwrap()).expect("download directory");
+        fs::write(&image, &content).expect("write image");
+        let copy = temp.join(GUID).join(".cr").join("bundle.exe");
+        fs::create_dir_all(copy.parent().unwrap()).expect("layout");
+        fs::write(&copy, &content).expect("write copy");
+        Layout {
+            _dir: dir,
+            copy,
+            image,
+            content_hash: blake3::hash(&content).to_hex().to_string(),
+        }
+    }
+
+    fn create_event(path: &Path) -> FimEvent {
+        let ts = Utc::now();
+        let path = path.to_string_lossy().to_string();
+        FimEvent {
+            uid: FimEvent::compute_uid(&path, &FimEventType::Create, &ts),
+            path,
+            event_type: FimEventType::Create,
+            timestamp: ts,
+            size: Some(0),
+            hash: None,
+            process_name: None,
+            process_path: None,
+            process_pid: None,
+            writer_inferred: false,
+            writer_unmeasured: false,
+            layout_hash: None,
+            parent_process_name: None,
+            parent_process_path: None,
+            is_sensitive: false,
+            labels: vec![],
+            last_modified: ts,
+        }
+    }
+
+    /// Runs the looks of one layout write as the worker schedules them, with
+    /// `before_look` called before each one. Returns the times of the looks,
+    /// from the moment the event was handled.
+    fn run_looks(
+        store: &FimEventStore,
+        mut work: FimHashWorkItem,
+        handled_at: Instant,
+        mut before_look: impl FnMut(Duration),
+    ) -> Vec<Duration> {
+        let mut looks = Vec::new();
+        loop {
+            let now = work.ready_at;
+            let since = now.duration_since(handled_at);
+            before_look(since);
+            looks.push(since);
+            match process_fim_layout_hash_work_item(store, work, now) {
+                Some(again) => work = again,
+                None => return looks,
+            }
+            assert!(looks.len() < 1_000, "the looks never end");
+        }
+    }
+
+    /// The writer of a layout write is often named seconds after the write.
+    /// A writer that only the last attribution retry names is still hashed:
+    /// the looks go on past that retry, whatever the scope's own budget.
+    #[test]
+    fn a_writer_named_by_the_last_attribution_retry_is_still_hashed() {
+        let layout = layout_on_disk();
+        // A scope whose own looks end long before the attribution schedule.
+        let scope = FimLayoutHashScope {
+            looks: 1,
+            ..burn_scope(1 << 20)
+        };
+        let last_retry = Duration::from_millis(
+            FIM_ATTRIBUTION_RETRY_DELAYS_MS
+                .iter()
+                .copied()
+                .max()
+                .unwrap(),
+        );
+        let store = FimEventStore::new();
+        let mut event = create_event(&layout.copy);
+        let handled_at = Instant::now();
+        let work =
+            fim_layout_hash_work_item_for_event(&mut event, &scope, handled_at).expect("in scope");
+        let uid = event.uid.clone();
+        let pending_until = event
+            .layout_hash
+            .as_ref()
+            .and_then(|measurement| measurement.pending_until)
+            .expect("marked as being measured");
+        assert_eq!(
+            pending_until,
+            event.timestamp + chrono::Duration::from_std(layout_hash_budget(&scope)).unwrap()
+        );
+        store.insert(event);
+
+        let image = layout.image.to_string_lossy().to_string();
+        let mut named = false;
+        let looks = run_looks(&store, work, handled_at, |since| {
+            if !named && since >= last_retry {
+                // What the attribution worker's last retry does.
+                store.update_process_attribution(
+                    &uid,
+                    Some("bundle.exe".to_string()),
+                    Some(image.clone()),
+                    Some(4242),
+                    false,
+                );
+                named = true;
+            }
+        });
+        assert!(named, "no look came after the last retry: {looks:?}");
+        let measured = store.events_by_uids(std::slice::from_ref(&uid)).remove(0);
+        let measurement = measured.layout_hash.expect("in scope");
+        assert_eq!(measured.hash.as_deref(), Some(layout.content_hash.as_str()));
+        assert_eq!(
+            measurement.writer_image_hash.as_deref(),
+            Some(layout.content_hash.as_str())
+        );
+        assert_eq!(measurement.pending_until, None, "the measurement is over");
+        assert!(*looks.last().unwrap() <= layout_hash_budget(&scope));
+    }
+
+    /// A writer never named, and a copy gone before a look: the measurement
+    /// ends, and what was not hashed is unmeasured.
+    #[test]
+    fn a_measurement_ends_unmeasured_when_the_writer_or_the_copy_is_missing() {
+        let scope = burn_scope(1 << 20);
+
+        // The writer is never named: the content hash alone, at the budget's end.
+        let layout = layout_on_disk();
+        let store = FimEventStore::new();
+        let mut event = create_event(&layout.copy);
+        let handled_at = Instant::now();
+        let work =
+            fim_layout_hash_work_item_for_event(&mut event, &scope, handled_at).expect("in scope");
+        let uid = event.uid.clone();
+        store.insert(event);
+        let looks = run_looks(&store, work, handled_at, |_| {});
+        let measured = store.events_by_uids(std::slice::from_ref(&uid)).remove(0);
+        let measurement = measured.layout_hash.expect("in scope");
+        assert_eq!(measured.hash.as_deref(), Some(layout.content_hash.as_str()));
+        assert_eq!(measurement.writer_image_hash, None);
+        assert_eq!(measurement.pending_until, None);
+        assert!(looks.len() > 2 && *looks.last().unwrap() <= layout_hash_budget(&scope));
+
+        // The copy is gone at the first look: over at once, nothing hashed.
+        let layout = layout_on_disk();
+        let store = FimEventStore::new();
+        let mut event = create_event(&layout.copy);
+        event.process_path = Some(layout.image.to_string_lossy().to_string());
+        let handled_at = Instant::now();
+        let work =
+            fim_layout_hash_work_item_for_event(&mut event, &scope, handled_at).expect("in scope");
+        let uid = event.uid.clone();
+        store.insert(event);
+        fs::remove_file(&layout.copy).expect("remove the copy");
+        let looks = run_looks(&store, work, handled_at, |_| {});
+        let measured = store.events_by_uids(std::slice::from_ref(&uid)).remove(0);
+        let measurement = measured.layout_hash.expect("in scope");
+        assert_eq!(looks.len(), 1);
+        assert!(measured.hash.is_none() && measurement.writer_image_hash.is_none());
+        assert_eq!(measurement.pending_until, None);
+
+        // Out of scope, sensitive, or a delete: no measurement at all.
+        let layout = layout_on_disk();
+        let mut outside = create_event(&layout.image);
+        assert!(fim_layout_hash_work_item_for_event(&mut outside, &scope, handled_at).is_none());
+        assert!(outside.layout_hash.is_none());
+        let mut sensitive = create_event(&layout.copy);
+        sensitive.is_sensitive = true;
+        assert!(fim_layout_hash_work_item_for_event(&mut sensitive, &scope, handled_at).is_none());
+        let mut delete = create_event(&layout.copy);
+        delete.event_type = FimEventType::Delete;
+        assert!(fim_layout_hash_work_item_for_event(&mut delete, &scope, handled_at).is_none());
+        assert!(sensitive.layout_hash.is_none() && delete.layout_hash.is_none());
+    }
+
+    /// Off Windows the monitor takes no layout hash scope: a watcher started
+    /// with one keeps none, and a write of the scope's shape is neither
+    /// hashed nor marked as measured when it is handled.
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn nothing_of_the_layout_scope_is_hashed_off_windows() {
+        let layout = layout_on_disk();
+        let scope = burn_scope(1 << 20);
+        assert!(scope.matches(&layout.copy.to_string_lossy()));
+
+        let watched = tempfile::tempdir().expect("watch root");
+        let config = FimConfig {
+            layout_hash_scope: Some(scope),
+            ..FimConfig::default()
+        };
+        let watcher = FimWatcher::start(vec![watched.path().to_path_buf()], config).expect("start");
+        assert!(LAYOUT_HASH_SCOPE.load().is_none());
+
+        let image = layout.image.to_string_lossy().to_string();
+        let event = Event {
+            kind: EventKind::Create(notify::event::CreateKind::File),
+            paths: vec![layout.copy.clone()],
+            attrs: Default::default(),
+        };
+        let handled = translate_notify_event_with_attribution(
+            &event,
+            FIM_HASH_SIZE_THRESHOLD,
+            &[],
+            Some((4242, "bundle.exe", image.as_str())),
+        )
+        .expect("kept")
+        .remove(0);
+        watcher.stop();
+        assert!(handled.hash.is_none(), "hashed off Windows");
+        assert!(handled.layout_hash.is_none(), "measured off Windows");
     }
 }
