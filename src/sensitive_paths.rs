@@ -1,5 +1,5 @@
 use crate::sensitive_paths_db::*;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use arc_swap::ArcSwap;
 use lazy_static::lazy_static;
 use serde::{Deserialize, Serialize};
@@ -17,9 +17,13 @@ const SENSITIVE_PATHS_NAME: &str = "sensitive-paths-db.json";
 /// resolves it against the calling user's home.
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct WatchRootsJSON {
+    #[serde(deserialize_with = "tolerant::inherit")]
     pub common_home_relative: Vec<String>,
+    #[serde(deserialize_with = "tolerant::inherit")]
     pub linux_home_relative: Vec<String>,
+    #[serde(deserialize_with = "tolerant::inherit")]
     pub macos_home_relative: Vec<String>,
+    #[serde(deserialize_with = "tolerant::inherit")]
     pub windows_home_relative: Vec<String>,
 }
 
@@ -49,8 +53,11 @@ pub struct LabelHomeRootJSON {
 /// `credential_opens.label_home_roots`, per platform.
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct LabelHomeRootsJSON {
+    #[serde(deserialize_with = "tolerant::detection")]
     pub macos: Vec<LabelHomeRootJSON>,
+    #[serde(deserialize_with = "tolerant::detection")]
     pub linux: Vec<LabelHomeRootJSON>,
+    #[serde(deserialize_with = "tolerant::detection")]
     pub windows: Vec<LabelHomeRootJSON>,
 }
 
@@ -62,12 +69,14 @@ pub struct LabelHomeRootsJSON {
 /// home, and the user-profile segment the ETW backend prefilters on.
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct CredentialOpensJSON {
+    #[serde(deserialize_with = "tolerant::detection")]
     pub cold_labels: Vec<String>,
     /// Single token files of labels that are not cold (their directories are
     /// too busy to watch whole), home-relative and lowercase: recorded like
     /// the cold set. A read of one counts toward the breadth of a
     /// multi-credential read; it is never egress material by itself (the
     /// detector tells them apart by `cold_labels`).
+    #[serde(deserialize_with = "tolerant::detection")]
     pub cold_files: Vec<String>,
     pub hot_subpaths: Vec<String>,
     pub open_ttl_secs: u64,
@@ -82,6 +91,7 @@ pub struct SensitivePathsJSON {
     pub common_patterns: Vec<String>,
     pub platform_patterns: HashMap<String, Vec<String>>,
     pub labels: HashMap<String, Vec<String>>,
+    #[serde(deserialize_with = "tolerant::detection_fields")]
     pub watch_roots: WatchRootsJSON,
     /// The watch roots whose FIM events are kept only when sensitive, temp or
     /// catalog-labelled (the generic per-user application-data trees, 2.0.8);
@@ -107,6 +117,11 @@ pub struct SensitivePathsDB {
     pub fim_excluded_path_patterns: Vec<String>,
     pub fim_forbidden_watch_roots: FimForbiddenWatchRootsJSON,
     pub credential_opens: CredentialOpensJSON,
+    /// The entries of the published lists this catalog was parsed from that
+    /// this build could not read, and skipped ([`catalog_from_published_json`],
+    /// `threatmodels_rs::tolerant`). Empty for the embedded catalog (a test
+    /// holds it to that) and for a catalog built with `new_from_json`.
+    pub skipped_entries: Vec<tolerant::SkippedEntry>,
 }
 
 impl CloudSignature for SensitivePathsDB {
@@ -158,6 +173,7 @@ impl SensitivePathsDB {
             fim_excluded_path_patterns: json.fim_excluded_path_patterns.clone(),
             fim_forbidden_watch_roots: json.fim_forbidden_watch_roots.clone(),
             credential_opens: json.credential_opens.clone(),
+            skipped_entries: Vec::new(),
         }
     }
 
@@ -225,16 +241,26 @@ impl SensitivePathsDB {
     }
 }
 
+/// Parses a published `sensitive-paths-db.json` the way every client path
+/// does (the embedded catalog at start, a download): an entry of a tolerant
+/// list this build cannot read is skipped and recorded in the catalog
+/// (`skipped_entries`, one WARN line naming them); a missing field, or an
+/// unreadable entry of a strict list (the forbidden watch roots), refuses the
+/// file.
+pub fn catalog_from_published_json(data: &str) -> Result<SensitivePathsDB> {
+    let (json, skipped): (SensitivePathsJSON, _) =
+        tolerant::parse_model(SENSITIVE_PATHS_NAME, data)?;
+    let mut catalog = SensitivePathsDB::new_from_json(&json);
+    catalog.skipped_entries = skipped;
+    Ok(catalog)
+}
+
 lazy_static! {
     pub static ref SENSITIVE_PATHS: CloudModel<SensitivePathsDB> = {
         let model = CloudModel::initialize(
             SENSITIVE_PATHS_NAME.to_string(),
             &sensitive_paths_json(),
-            |data| {
-                let json: SensitivePathsJSON = serde_json::from_str(data)
-                    .with_context(|| "Failed to parse sensitive paths JSON")?;
-                Ok(SensitivePathsDB::new_from_json(&json))
-            },
+            catalog_from_published_json,
         );
         match model {
             Ok(m) => m,
@@ -252,45 +278,58 @@ lazy_static! {
     };
 }
 
+/// The embedded catalog read as every client path reads it
+/// ([`catalog_from_published_json`]), for the sync snapshots before the
+/// model is first put in force: the snapshots and the model cannot read the
+/// same file differently. `None` when it does not parse, which the
+/// embedded-snapshot test rules out (the snapshots then start empty, as
+/// before).
+fn embedded_catalog() -> Option<SensitivePathsDB> {
+    catalog_from_published_json(&sensitive_paths_json()).ok()
+}
+
 fn build_fallback_labels() -> HashMap<String, Vec<String>> {
-    match serde_json::from_str::<SensitivePathsJSON>(&sensitive_paths_json()) {
-        Ok(json) => json.labels,
-        Err(_) => HashMap::new(),
-    }
+    embedded_catalog().map(|db| db.labels).unwrap_or_default()
 }
 
 fn build_fallback_watch_roots() -> WatchRootsJSON {
-    serde_json::from_str::<SensitivePathsJSON>(&sensitive_paths_json())
-        .map(|json| json.watch_roots)
+    embedded_catalog()
+        .map(|db| db.watch_roots)
         .unwrap_or_default()
 }
 
 fn build_fallback_watch_roots_early_drop() -> WatchRootsJSON {
-    serde_json::from_str::<SensitivePathsJSON>(&sensitive_paths_json())
-        .map(|json| json.watch_roots_early_drop)
+    embedded_catalog()
+        .map(|db| db.watch_roots_early_drop)
         .unwrap_or_default()
 }
 
 fn build_fallback_fim_forbidden_watch_roots() -> FimForbiddenWatchRootsJSON {
-    serde_json::from_str::<SensitivePathsJSON>(&sensitive_paths_json())
-        .map(|json| json.fim_forbidden_watch_roots)
+    embedded_catalog()
+        .map(|db| db.fim_forbidden_watch_roots)
         .unwrap_or_default()
 }
 
 fn build_fallback_credential_opens() -> CredentialOpensJSON {
-    serde_json::from_str::<SensitivePathsJSON>(&sensitive_paths_json())
-        .map(|json| json.credential_opens)
+    embedded_catalog()
+        .map(|db| db.credential_opens)
         .unwrap_or_default()
 }
 
 fn build_fallback_fim_excluded_patterns() -> Vec<String> {
-    serde_json::from_str::<SensitivePathsJSON>(&sensitive_paths_json())
-        .map(|json| {
-            json.fim_excluded_path_patterns
+    embedded_catalog()
+        .map(|db| {
+            db.fim_excluded_path_patterns
                 .into_iter()
                 .map(|p| p.to_lowercase())
                 .collect()
         })
+        .unwrap_or_default()
+}
+
+fn build_fallback_skipped_entries() -> Vec<tolerant::SkippedEntry> {
+    embedded_catalog()
+        .map(|db| db.skipped_entries)
         .unwrap_or_default()
 }
 
@@ -307,6 +346,11 @@ lazy_static! {
         ArcSwap::from_pointee(build_fallback_fim_forbidden_watch_roots());
     static ref CREDENTIAL_OPENS_SNAPSHOT: ArcSwap<CredentialOpensJSON> =
         ArcSwap::from_pointee(build_fallback_credential_opens());
+    /// The catalog in force's skipped entries, from the same read of the
+    /// embedded catalog as the snapshots above until the model is first put
+    /// in force (none: a test holds the embedded catalog to that).
+    static ref SKIPPED_ENTRIES_SNAPSHOT: ArcSwap<Vec<tolerant::SkippedEntry>> =
+        ArcSwap::from_pointee(build_fallback_skipped_entries());
 }
 
 pub async fn refresh_labels_snapshot() {
@@ -322,6 +366,19 @@ pub async fn refresh_labels_snapshot() {
     FIM_EXCLUDED_PATTERNS_SNAPSHOT.store(Arc::new(exclusions));
     FIM_FORBIDDEN_WATCH_ROOTS_SNAPSHOT.store(Arc::new(db.fim_forbidden_watch_roots.clone()));
     CREDENTIAL_OPENS_SNAPSHOT.store(Arc::new(db.credential_opens.clone()));
+    SKIPPED_ENTRIES_SNAPSHOT.store(Arc::new(db.skipped_entries.clone()));
+}
+
+/// The entries of the published catalog in force that this build could not
+/// read and skipped, as of the last refresh of the sync snapshots
+/// ([`refresh_catalog_snapshots`]).
+pub fn skipped_entries() -> Vec<tolerant::SkippedEntry> {
+    Vec::clone(&SKIPPED_ENTRIES_SNAPSHOT.load())
+}
+
+/// [`skipped_entries`] counted per list, under this model's file name.
+pub fn skip_counts() -> Vec<tolerant::ListSkipCount> {
+    tolerant::skip_counts(SENSITIVE_PATHS_NAME, &SKIPPED_ENTRIES_SNAPSHOT.load())
 }
 
 /// Synchronous label classifier backed by the cloud model snapshot.
@@ -383,10 +440,7 @@ pub async fn update(branch: &str, force: bool) -> Result<UpdateStatus> {
     info!("Starting sensitive paths update from backend");
 
     let result = SENSITIVE_PATHS
-        .update(branch, force, |data| {
-            let json: SensitivePathsJSON = serde_json::from_str(data)?;
-            Ok(SensitivePathsDB::new_from_json(&json))
-        })
+        .update(branch, force, catalog_from_published_json)
         .await;
 
     // Refresh whatever the outcome, a failed download included. The model
@@ -558,6 +612,127 @@ mod tests {
     fn test_embedded_sensitive_paths_snapshot_parses() {
         serde_json::from_str::<SensitivePathsJSON>(&sensitive_paths_json())
             .expect("embedded sensitive paths snapshot must parse as SensitivePathsJSON");
+        // The embedded catalog is the build's own file: the client parse
+        // skips none of its entries.
+        let catalog =
+            catalog_from_published_json(&sensitive_paths_json()).expect("embedded catalog parses");
+        assert!(
+            catalog.skipped_entries.is_empty(),
+            "{}",
+            tolerant::describe(&catalog.skipped_entries)
+        );
+    }
+
+    fn embedded_catalog_value() -> serde_json::Value {
+        serde_json::from_str(&sensitive_paths_json()).expect("embedded catalog is valid JSON")
+    }
+
+    /// The catalog's observation scope (the FIM watch roots, the
+    /// credential-open sets and where their labels live under a home) is
+    /// read entry by entry: an unreadable entry is skipped and counted as a
+    /// detection entry lost; the others apply. The watch roots are a struct
+    /// the catalog holds twice: under `watch_roots` they take its class.
+    #[test]
+    fn test_an_unreadable_catalog_entry_is_skipped() {
+        let published = catalog_from_published_json(&sensitive_paths_json()).expect("parses");
+        let mut value = embedded_catalog_value();
+        value["watch_roots"]["common_home_relative"][0] = serde_json::json!(1);
+        value["credential_opens"]["cold_files"][0] = serde_json::json!({"path": "/.kube/config"});
+        value["credential_opens"]["label_home_roots"]["macos"][0]
+            .as_object_mut()
+            .expect("an entry")
+            .remove("home_prefix");
+        let catalog = catalog_from_published_json(&value.to_string()).expect("the file is taken");
+        assert_eq!(
+            catalog.watch_roots.common_home_relative.len(),
+            published.watch_roots.common_home_relative.len() - 1
+        );
+        assert_eq!(
+            catalog.credential_opens.cold_files.len(),
+            published.credential_opens.cold_files.len() - 1
+        );
+        // The rest of the catalog applies.
+        assert_eq!(catalog.common_patterns, published.common_patterns);
+        assert_eq!(catalog.labels, published.labels);
+        let counts: Vec<(String, tolerant::ListClass, usize)> =
+            tolerant::skip_counts(SENSITIVE_PATHS_NAME, &catalog.skipped_entries)
+                .into_iter()
+                .map(|c| (c.list, c.class, c.skipped))
+                .collect();
+        assert_eq!(
+            counts,
+            vec![
+                (
+                    "credential_opens.cold_files".to_string(),
+                    tolerant::ListClass::Detection,
+                    1
+                ),
+                (
+                    "credential_opens.label_home_roots.macos".to_string(),
+                    tolerant::ListClass::Detection,
+                    1
+                ),
+                (
+                    "watch_roots.common_home_relative".to_string(),
+                    tolerant::ListClass::Detection,
+                    1
+                ),
+            ]
+        );
+    }
+
+    /// What decides a grade or bounds the host stays strict: the sensitive
+    /// patterns and the labels (`is_sensitive` vetoes reliefs, the labels
+    /// decide credential material and the evidence floor), the FIM
+    /// exclusions and early-drop roots (event volume), the forbidden watch
+    /// roots (never watched recursively). An entry this build cannot read
+    /// refuses the file, as a missing field does.
+    #[test]
+    fn test_a_strict_catalog_entry_or_a_missing_field_refuses_the_file() {
+        let mut accepted = Vec::new();
+        for pointer in [
+            "/common_patterns/0",
+            "/platform_patterns/macos/0",
+            "/labels/aws/0",
+            "/fim_excluded_path_patterns/0",
+            "/watch_roots_early_drop/linux_home_relative/0",
+            "/fim_forbidden_watch_roots/unix/0",
+            "/credential_opens/hot_subpaths/0",
+        ] {
+            let mut value = embedded_catalog_value();
+            *value.pointer_mut(pointer).expect(pointer) = serde_json::json!(null);
+            if catalog_from_published_json(&value.to_string()).is_ok() {
+                accepted.push(pointer);
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "an unreadable entry of these must refuse the file: {accepted:?}"
+        );
+        let mut value = embedded_catalog_value();
+        value
+            .as_object_mut()
+            .expect("an object")
+            .remove("common_patterns")
+            .expect("the field exists");
+        assert!(catalog_from_published_json(&value.to_string()).is_err());
+    }
+
+    /// The sync snapshots start from the same read of the embedded catalog
+    /// as the model.
+    #[test]
+    fn test_the_start_snapshots_read_the_catalog_as_the_model_does() {
+        let catalog = embedded_catalog().expect("the embedded catalog parses");
+        assert_eq!(build_fallback_labels(), catalog.labels);
+        assert_eq!(
+            build_fallback_watch_roots().common_home_relative,
+            catalog.watch_roots.common_home_relative
+        );
+        assert_eq!(
+            build_fallback_fim_forbidden_watch_roots().unix,
+            catalog.fim_forbidden_watch_roots.unix
+        );
+        assert!(build_fallback_skipped_entries().is_empty());
     }
 
     /// The early-drop roots are watch roots, cover the generic per-user
