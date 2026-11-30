@@ -72,6 +72,10 @@ pub mod l7_etw;
 #[cfg(target_os = "macos")]
 pub mod l7_macos;
 pub mod l7_trait;
+/// The processes holding the client end of a loopback connection, and the
+/// live parent chain of a process. Always compiled: the resolvers are gated
+/// inside, and a build without one answers unmeasured.
+pub mod local_peer;
 pub mod mdns;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub mod neighbors;

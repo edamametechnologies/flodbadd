@@ -506,6 +506,18 @@ Two fields identify the process rather than the event (cd07651, 2026-11-11):
   event header names the process that raised the event. The field is `true`
   when the two are the same process (`etw_process_payload::creator_is_parent`;
   a header pid of 0, the all-ones value or the child itself verifies nothing).
+- `creator_pid` and `creator_start_ms` are set on `Exec` only: the process
+  the header names when it is a process other than the child
+  (`etw_process_payload::event_creator`), whatever parent the payload names
+  (an elevated process is created by the AppInfo service for the shell that
+  asked; a process created with another parent attribute names that parent),
+  and its start, read when the event is handled and kept only when the
+  process holding the creator's pid then was created no later than the
+  event itself (`EventHeader.TimeStamp`, the child's creation as the kernel
+  logged it; `etw_process_payload::creator_start_if_older`).
+- Every event the session reads moves the process-event delivery mark
+  (`process_events::note_delivered_through`) to its time less
+  `SESSION_DELIVERY_SLACK_MS`, as it moves the session's own mark.
 
 The ring is a window for the consumer's cadence, not a store: a full ring
 evicts its oldest entry and counts it. `process_events::since(since_ms, limit)`

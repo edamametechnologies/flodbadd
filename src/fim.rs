@@ -8480,6 +8480,8 @@ mod own_check_file_tests {
             net_dst: None,
             process_start_ms: Some(start),
             creator_verified: Some(true),
+            creator_pid: None,
+            creator_start_ms: None,
             runtime_switches: None,
         });
         let adoption = crate::own_checks::adopt_reported_with(&[report], &shell(), |_| false);

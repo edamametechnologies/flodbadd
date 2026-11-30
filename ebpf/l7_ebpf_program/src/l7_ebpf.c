@@ -112,13 +112,26 @@ struct {
 
 /* Helper map to track socket to process mappings: the connecting process,
  * captured in its own context at tcp_v{4,6}_connect, keyed by the socket
- * pointer until the socket closes. */
+ * pointer until the socket closes, or until the connect call fails before
+ * the handshake (the return probes below). */
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, MAX_ENTRIES);
     __type(key, __u64);  /* socket pointer */
     __type(value, struct process_info);
 } socket_to_process SEC(".maps");
+
+/* The socket of a connect call in progress, per thread, for its return
+ * probe: a call that fails (a route error, an address in use) never reaches
+ * TCP_CLOSE through tcp_set_state, so its socket_to_process entry is
+ * dropped there. LRU: a return probe that did not attach leaves nothing
+ * that grows without bound. */
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 16384);
+    __type(key, __u64);  /* pid_tgid */
+    __type(value, __u64); /* socket pointer */
+} connect_in_progress SEC(".maps");
 
 /*
  * Process-event monitoring stream (monitoring role only). A ringbuf of
@@ -346,7 +359,10 @@ static __always_inline void get_process_info(struct process_info *info) {
     /* Get process name */
     bpf_get_current_comm(info->process_name, sizeof(info->process_name));
     
-    /* Start time - set to 0, userspace can get from /proc/<pid>/stat */
+    /* `start_time` is 0 here: a connect probe sets it to the time of the
+     * connect call (bpf_ktime_get_ns, CLOCK_MONOTONIC), so a row filed from
+     * any other context (the task that ran the handshake) carries 0, and
+     * userspace never reads it as the connector. */
     info->start_time = 0;
     
     /* Process path - use comm as placeholder, userspace resolves via /proc/<pid>/exe */
@@ -462,10 +478,14 @@ int track_connect_v4(struct pt_regs *ctx) {
     __u64 sock_ptr = (__u64)sk;
     struct process_info info = {0};
     get_process_info(&info);
+    /* The time of the connect call: nonzero marks a row as the connector's */
+    info.start_time = bpf_ktime_get_ns();
     
     /* Only store if we have a valid PID (not kernel context) */
     if (info.pid > 0) {
         bpf_map_update_elem(&socket_to_process, &sock_ptr, &info, BPF_ANY);
+        __u64 id = bpf_get_current_pid_tgid();
+        bpf_map_update_elem(&connect_in_progress, &id, &sock_ptr, BPF_ANY);
     }
     
     return 0;
@@ -487,13 +507,45 @@ int track_connect_v6(struct pt_regs *ctx) {
     __u64 sock_ptr = (__u64)sk;
     struct process_info info = {0};
     get_process_info(&info);
+    /* The time of the connect call: nonzero marks a row as the connector's */
+    info.start_time = bpf_ktime_get_ns();
     
     /* Only store if we have a valid PID (not kernel context) */
     if (info.pid > 0) {
         bpf_map_update_elem(&socket_to_process, &sock_ptr, &info, BPF_ANY);
+        __u64 id = bpf_get_current_pid_tgid();
+        bpf_map_update_elem(&connect_in_progress, &id, &sock_ptr, BPF_ANY);
     }
     
     return 0;
+}
+
+/*
+ * Return probes of tcp_v4_connect / tcp_v6_connect: a call that failed
+ * before the handshake leaves a socket_to_process entry that no state change
+ * retires; drop it. A call that succeeded keeps its entry for tcp_set_state.
+ */
+static __always_inline int connect_returned(struct pt_regs *ctx) {
+    __u64 id = bpf_get_current_pid_tgid();
+    __u64 *sock_ptr = bpf_map_lookup_elem(&connect_in_progress, &id);
+    if (!sock_ptr) return 0;
+    long ret = (long)PT_REGS_RC(ctx);
+    if (ret != 0) {
+        __u64 failed = *sock_ptr;
+        bpf_map_delete_elem(&socket_to_process, &failed);
+    }
+    bpf_map_delete_elem(&connect_in_progress, &id);
+    return 0;
+}
+
+SEC("kretprobe/tcp_v4_connect")
+int track_connect_v4_ret(struct pt_regs *ctx) {
+    return connect_returned(ctx);
+}
+
+SEC("kretprobe/tcp_v6_connect")
+int track_connect_v6_ret(struct pt_regs *ctx) {
+    return connect_returned(ctx);
 }
 
 /*

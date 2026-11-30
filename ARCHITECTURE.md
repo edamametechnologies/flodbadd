@@ -71,6 +71,7 @@ src/
 ├── etw_process_payload.rs# Pure decoder for ETW Process events (tested on every host)
 ├── win_path_normalize.rs # One canonical spelling for a Windows path
 ├── process_events.rs     # The cross-platform process-event ring
+├── local_peer.rs         # Who holds the client end of a loopback connection; live parent chains
 ├── credential_opens.rs   # Which process opened a cold credential file
 ├── store_writers.rs      # Per file of a published store: the processes that operated on it
 │
@@ -444,7 +445,7 @@ What each sensor feeds:
 |---|---|---|---|
 | Session to process | `tcp_v4_connect` / `tcp_v6_connect` / `tcp_set_state` kprobes into the `l7_connections` map | libproc names the pid; the ES process table adds identity and lineage | TcpIp events (netstat2 resolves first in practice) |
 | File writer | fanotify writer group, plus a creation group in FID mode | The ES file events themselves | FileIo initiation events |
-| Process events | `sched_process_exec` / `fork` / `exit` tracepoints | `NOTIFY_EXEC` / `FORK` / `EXIT`, a rundown of running processes at subscribe time | Process Start / End, and the DCStart rundown |
+| Process events | `sched_process_exec` / `fork` / `exit` tracepoints, a `/proc` rundown of running processes at attach | `NOTIFY_EXEC` / `FORK` / `EXIT`, a rundown of running processes at subscribe time | Process Start / End (with the creating process), and the DCStart rundown |
 | Cross-process memory access | `ptrace_may_access` kprobe (`lsm/ptrace_access_check` as fallback) | `NOTIFY_GET_TASK`, `NOTIFY_GET_TASK_READ` | `PsOpenProcess` from the Kernel-Audit-API-Calls provider |
 | Egress intent | cgroup `connect4/6`, `sendmsg4/6` hooks | -- | -- |
 | Credential opens | fanotify open marks on the credential directories | A second ES client with target-path muting | FileIo opens, filtered |
@@ -465,8 +466,14 @@ than as an error. `capture.rs` starts all of them when capture starts, and
 (`PROCESS_EVENT_RING_MAX`) with atomic counters. The kinds are `Exec`, `Fork`,
 `Exit`, `TaskAccess` (another process asked for this one's memory),
 `NetConnect` (Linux egress intent) and `Running` (a process that was already
-running when the sensor started, from the macOS rundown or the Windows DCStart
-rundown, so the ancestry of its children does not stop one step short).
+running when the sensor started, from the macOS rundown, the Windows DCStart
+rundown or the Linux `/proc` rundown, so the ancestry of its children does not
+stop one step short). The Linux rundown reads `/proc` right after the process
+tracepoints attach, on a thread of its own (`process_events::push_retrying`
+waits out a contended lock rather than dropping a row), and records each
+process with its real start (start ticks and boot time), its image, uid and
+argv digest, parent first (`process_events::parent_first_order`); a parent
+is named only when it is listed and no younger than the child.
 Properties that are load-bearing:
 
 - **One vocabulary.** Task access is graded in PTRACE_MODE terms on every
@@ -480,6 +487,24 @@ Properties that are load-bearing:
   process across an exec, and a reused pid is told apart.
 - **Unmeasured is `None`.** A field a platform cannot vouch for (signing
   identity outside macOS, for instance) stays `None`, never a guessed value.
+- **The creator, apart from the parent (Windows).** A start event names its
+  parent itself, and the process that wrote it can be another one: the
+  service that elevates a process for the shell that asked, or a creator
+  that named another parent. `creator_verified` says whether they are the
+  same; `creator_pid` and `creator_start_ms` record the creator (its start
+  only when the process holding its pid was created no later than the
+  event).
+- **A delivery mark.** `process_events::delivered_through_ms` is the time up
+  to which the sensor has pushed every event: Endpoint Security delivers in
+  order (the message time less a slack), the ETW session flushes per
+  processor (the session's mark), the eBPF consumer drains its ring to
+  empty (the start of the pass less a slack). A reader that needs the events
+  of a moment waits for the mark to pass it. While a sensor's rundown has
+  not pushed all its rows the mark is withheld (`process_events::rundown_started`,
+  `rundown_finished`): a process older than the sensor is in the stream only
+  once its row is. `process_events::sensor_active` says whether a sensor
+  feeds the stream at all (it has delivered once), whether or not its
+  rundown is in.
 - **Runtime switches by name.** An event can say which of a given set of
   environment variable names the process's environment defines
   (`runtime_switches`; `process_events::set_runtime_switch_names` gives the
@@ -543,6 +568,67 @@ It says what it can vouch for: anything that leaves the bounded record, a
 lost-event report from a sensor, or a store directory without a watch moves
 the file's completeness forward (`complete_since_ms`) or records a gap
 (`store_coverage`).
+
+## Local peers
+
+`src/local_peer.rs` answers, for a loopback TCP connection a local server
+accepted, which processes hold its client end, and walks a process's live
+parent chain. It observes only.
+
+- `local_peer::resolve_loopback_peer` takes the accepted socket's local and
+  remote addresses. Linux reads the client end's inode in `/proc/net/tcp*`
+  and every process with a descriptor on it (a socket handed to a child
+  lists both); macOS sweeps libproc's socket descriptors (as root it sees
+  every process); Windows reads the TCP table's owner, the process that
+  created the socket, from both address families' tables (an owner that
+  exited is listed without a start: its pid stays the dead owner's while the
+  connection lives; a connection the System process holds has no holder).
+  The server's accepted socket has the endpoints reversed and is never a
+  holder; a server that called itself is. On macOS a socket is made
+  close-on-exec just after it is created, so a child started meanwhile can
+  hold it too. The answer is `Found` (possibly no holder), `NotFound`, or
+  `Unmeasured`: without `packetcapture`, on another platform, off the
+  loopback, or with an unreadable table.
+- A read of the holders is a snapshot, and a client can stay out of every
+  snapshot: right after `connect` it passes its socket to another process
+  and closes its copy, takes it back to write, passes it on again. The
+  kernel's own record of the client end still names it, and
+  `local_peer::kernel_client_record` reads it (`KernelRecord`): on macOS the
+  socket's last-I/O and effective processes (`so_last_pid`, `so_e_pid` in the
+  `net.inet.tcp.pcblist_n` table, as `netstat -anv` reads them; `connect`
+  sets the last owner; each socket block must name its protocol block and be
+  a TCP socket of an Internet family; the layout is checked once per process
+  against a connection of its own, and reads `Unmeasured("layout unknown")`
+  for the process's life if it does not check; a table that serves the
+  reader's own sockets alone while its header counts more reads
+  `Unmeasured("table not served")`); on Linux the process that called `connect`, as the
+  L7 eBPF program filed it with the time of the call (`l7_ebpf::tcp_connector`,
+  read only from a program something else loaded; a connection established
+  before the program attached, or filed without its connect call, has none;
+  a process that started after the call reads as gone); on Windows the TCP
+  table's owner.
+  `local_peer::read_peer` reads both.
+- Holders change during a connection's life: a client can write its call,
+  hand its socket to another process and close its own copy.
+  `local_peer::AcceptedPeer` reads the connection when the server accepts it
+  (`read_at_accept`, before the client can complete the handshake that lets
+  it send a call) and keeps every holder and every process the kernel named
+  in any later read (`read_again`); none is dropped. It counts the reads
+  that could not settle the caller (no holder: the end's descriptors in
+  flight; no kernel record; a read that could not look), and
+  `AcceptedPeer::unresolved` says why a connection stays unsettled: those
+  reads, a process named that holds no pid now, or one that started after
+  the accept (a freed pid taken by another process).
+- `local_peer::walk_live_chain` climbs from a process through the parent
+  each one names, checking every parent started no later than its child,
+  and says why it stops (`ChainEnd`): the root, a parent gone (on macOS only
+  when its pid is free: a parent of another user it may not read is
+  `Unreadable`), a younger
+  holder of the parent's pid, a start it cannot compare, its bound
+  (`LIVE_CHAIN_MAX_DEPTH`). The start it is asked to find must match within
+  a second on Linux (starts read to the second) and a millisecond elsewhere
+  (`EXPECTED_START_TOLERANCE_MS`). On Windows it reads the parent each
+  process names, never its creator.
 
 ## L7 Process Attribution
 

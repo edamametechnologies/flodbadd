@@ -1647,6 +1647,8 @@ mod win {
             net_dst: None,
             process_start_ms: None,
             creator_verified: None,
+            creator_pid: None,
+            creator_start_ms: None,
             runtime_switches: None,
         });
     }
@@ -2135,6 +2137,10 @@ mod win {
             .and_then(super::filetime_to_unix_ms)
         {
             SESSION_DELIVERY.note(at_ms);
+            // The process events ride the same session.
+            proc_events::note_delivered_through(
+                at_ms.saturating_sub(crate::etw_fileio_payload::SESSION_DELIVERY_SLACK_MS),
+            );
             if crate::store_writers::is_configured() {
                 crate::store_writers::note_delivered_through(
                     at_ms.saturating_sub(crate::etw_fileio_payload::SESSION_DELIVERY_SLACK_MS),
@@ -2441,6 +2447,8 @@ mod win {
                     net_dst: None,
                     process_start_ms: created.and_then(proc_events::filetime_unix_ms),
                     creator_verified: None,
+                    creator_pid: None,
+                    creator_start_ms: None,
                     runtime_switches: None,
                 });
                 // The attribution table was primed from a snapshot just before
@@ -2534,6 +2542,24 @@ mod win {
                         .ok()
                         .filter(|t| *t > 0)
                 });
+                // The writer of the event created the child, whatever parent
+                // the payload names: recorded with its start when the
+                // process holding its pid now was created no later than the
+                // event itself (the child's creation as the kernel logged
+                // it, not a reading taken now, which a pid handed out again
+                // since would answer).
+                let creator_pid =
+                    crate::etw_process_payload::event_creator(event.EventHeader.ProcessId, pid);
+                let creator_start_ms = creator_pid
+                    .and_then(|creator| {
+                        crate::etw_process_payload::creator_start_if_older(
+                            process_creation_filetime(creator),
+                            u64::try_from(event.EventHeader.TimeStamp)
+                                .ok()
+                                .filter(|t| *t > 0),
+                        )
+                    })
+                    .and_then(proc_events::filetime_unix_ms);
                 THREAD_PROCESS_TABLE.with(|t| {
                     if let Some(table) = t.borrow().as_ref() {
                         // The table is a pid -> image cache, and Windows
@@ -2603,6 +2629,8 @@ mod win {
                                 proc_events::start_event_tolerance_ms(),
                             ),
                             creator_verified: Some(creator_verified),
+                            creator_pid,
+                            creator_start_ms,
                             runtime_switches: None,
                         });
                         table.insert(
@@ -2659,6 +2687,8 @@ mod win {
                                 net_dst: None,
                                 process_start_ms: None,
                                 creator_verified: None,
+                                creator_pid: None,
+                                creator_start_ms: None,
                                 runtime_switches: None,
                             });
                         }

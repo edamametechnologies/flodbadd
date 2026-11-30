@@ -243,17 +243,162 @@ mod linux {
         if let Err(e) = std::thread::Builder::new()
             .name("proc-events-ebpf".into())
             .spawn(move || loop {
+                // Every event the kernel committed before the pass began is
+                // read once the pass has drained the ring to empty: the
+                // stream is delivered up to then, less the slack of a record
+                // reserved before and committed after.
+                let pass_started_ms = crate::process_events::now_ms();
                 let mut drained = false;
                 while let Some(item) = ring.next() {
                     drained = true;
                     handle_proc_event_bytes(&item);
                 }
+                crate::process_events::note_delivered_through(
+                    pass_started_ms.saturating_sub(EBPF_DELIVERY_SLACK_MS),
+                );
                 if !drained {
                     std::thread::sleep(std::time::Duration::from_millis(25));
                 }
             })
         {
             warn!("proc-events consumer thread spawn failed: {}", e);
+        }
+    }
+
+    /// How far behind the start of a drain pass the stream is taken to be
+    /// delivered: a program commits the record it reserved within its own
+    /// run, microseconds.
+    const EBPF_DELIVERY_SLACK_MS: u64 = 50;
+
+    /// The processes already running when the process tracepoints attach,
+    /// recorded as the Endpoint Security and ETW rundowns record them: a
+    /// `Running` event per process, read from `/proc` after the attach (so
+    /// no process falls between the two: one started meanwhile has its fork
+    /// in the stream as well, and the consumer reads both by pid and start).
+    /// Without it a process older than the sensor had no kernel record: a
+    /// CI step's shell under the runner, a terminal opened before the
+    /// capture, the desktop session after a daemon restart, and every
+    /// ancestry stopped short of them. Each row carries the process's real
+    /// start (its start ticks with the boot time, the reading every other
+    /// reader takes), its image, its uid and its argv's digest and count
+    /// (never the argv); no signing facts (unmeasured). The parent is named
+    /// only when it is listed and started no later than the child (a pid
+    /// handed out again names a younger process). Rows go parent first, so
+    /// a consumer binds a running agent's existing children through it.
+    /// A process whose image cannot be read (a kernel thread) is left out.
+    fn rundown_running_processes() -> usize {
+        use crate::process_events as pe;
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return 0;
+        };
+        let mut rows: Vec<(u32, Option<u32>, Option<u64>)> = Vec::new();
+        let mut images: Vec<String> = Vec::new();
+        for entry in entries.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if pid == 0 {
+                continue;
+            }
+            // One read of `stat` (parent and start), the image, then the
+            // start again: a process that exited or whose pid was handed out
+            // again in between gives no row.
+            let Some((ppid, start)) = pe::linux_parent_and_start(pid) else {
+                continue;
+            };
+            let Some(image) = proc_exe(pid).filter(|path| !path.is_empty()) else {
+                continue;
+            };
+            if !pe::rundown_row_holds(start, pe::process_start_ms(pid)) {
+                continue;
+            }
+            rows.push((pid, ppid, start));
+            images.push(image);
+        }
+        let starts: std::collections::HashMap<u32, Option<u64>> =
+            rows.iter().map(|(pid, _, start)| (*pid, *start)).collect();
+        let basename = |path: &str| {
+            std::path::Path::new(path)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| path.to_string())
+        };
+        let mut recorded = 0usize;
+        for index in pe::parent_first_order(&rows) {
+            let (pid, ppid, process_start_ms) = rows[index];
+            let image = images[index].clone();
+            // The same rule as the order: a listed parent no younger.
+            let ppid = ppid.filter(|ppid| {
+                *ppid != pid
+                    && matches!(
+                        (starts.get(ppid).copied().flatten(), process_start_ms),
+                        (Some(parent), Some(child)) if parent <= child
+                    )
+            });
+            let parent_index = ppid.and_then(|ppid| rows.iter().position(|row| row.0 == ppid));
+            let argv: Option<Vec<String>> = std::fs::read(format!("/proc/{pid}/cmdline"))
+                .ok()
+                .map(|raw| {
+                    raw.split(|b| *b == 0)
+                        .filter(|part| !part.is_empty())
+                        .map(|part| String::from_utf8_lossy(part).to_string())
+                        .collect()
+                })
+                .filter(|argv: &Vec<String>| !argv.is_empty());
+            pe::push_retrying(pe::ProcessEvent {
+                timestamp_ms: pe::now_ms(),
+                kind: pe::ProcessEventKind::Running,
+                pid,
+                ppid,
+                uid: proc_uid(pid),
+                process_name: basename(&image),
+                process_path: image,
+                parent_process_path: parent_index.map(|parent| images[parent].clone()),
+                argv_sha256: argv.as_deref().and_then(pe::argv_digest),
+                argv_len: argv.as_ref().map(|argv| argv.len() as u32),
+                signing_id: None,
+                team_id: None,
+                is_platform_binary: None,
+                platform_path_marked: false,
+                target_pid: None,
+                target_process_path: None,
+                task_access_mode: None,
+                task_access_mask: None,
+                net_dst: None,
+                process_start_ms,
+                creator_verified: None,
+                creator_pid: None,
+                creator_start_ms: None,
+                runtime_switches: None,
+            });
+            recorded += 1;
+        }
+        recorded
+    }
+
+    /// The rundown on a thread of its own, after the consumer started: the
+    /// ring fills while `/proc` is read, and the consumer keeps draining it.
+    /// The process delivery mark is withheld from before the consumer's
+    /// first pass until the rundown has pushed its rows (the caller calls
+    /// `process_events::rundown_started`).
+    fn spawn_proc_rundown() {
+        if let Err(e) = std::thread::Builder::new()
+            .name("proc-rundown-ebpf".into())
+            .spawn(|| {
+                let recorded = rundown_running_processes();
+                crate::process_events::rundown_finished();
+                info!(
+                    "eBPF process rundown: {} running process(es) recorded",
+                    recorded
+                );
+            })
+        {
+            crate::process_events::rundown_finished();
+            warn!("proc-events rundown thread spawn failed: {}", e);
         }
     }
 
@@ -320,6 +465,8 @@ mod linux {
                     net_dst: None,
                     process_start_ms: pe::process_start_ms(pid),
                     creator_verified: None,
+                    creator_pid: None,
+                    creator_start_ms: None,
                     runtime_switches: None,
                 }
             }
@@ -350,6 +497,8 @@ mod linux {
                 net_dst: None,
                 process_start_ms: (raw_kind == 2).then(|| pe::process_start_ms(pid)).flatten(),
                 creator_verified: None,
+                creator_pid: None,
+                creator_start_ms: None,
                 runtime_switches: None,
             },
             4 => {
@@ -390,6 +539,8 @@ mod linux {
                     net_dst: None,
                     process_start_ms: None,
                     creator_verified: None,
+                    creator_pid: None,
+                    creator_start_ms: None,
                     runtime_switches: None,
                 }
             }
@@ -444,6 +595,8 @@ mod linux {
                     }),
                     process_start_ms: None,
                     creator_verified: None,
+                    creator_pid: None,
+                    creator_start_ms: None,
                     runtime_switches: None,
                 }
             }
@@ -472,6 +625,10 @@ mod linux {
         /// after its socket closed still finds its process. `None` only if
         /// the embedded object lacks the map (fail-open: live lookups only).
         closed_map: Option<AyaHashMap<MapData, SessionKey, ProcessInfo>>,
+        /// Whether the connect probes attached (IPv4, IPv6): without one, a
+        /// connection of that family is filed under the process the kernel
+        /// ran when it was established, which is not always its connector.
+        connect_probes: [bool; 2],
     }
 
     impl Inner {
@@ -691,6 +848,7 @@ mod linux {
             }
 
             // Attach kprobe for tcp_v4_connect (captures process info in user context for IPv4)
+            let mut connect_probes = [false; 2];
             if let Some(prog_any) = bpf.program_mut("track_connect_v4") {
                 use aya::programs::KProbe;
                 if let Ok(kp) = TryInto::<&mut KProbe>::try_into(prog_any) {
@@ -698,9 +856,33 @@ mod linux {
                         if let Err(e) = kp.attach("tcp_v4_connect", 0) {
                             debug!("Could not attach to tcp_v4_connect: {} (non-critical)", e);
                         } else {
+                            connect_probes[0] = true;
                             debug!(
                                 "Attached track_connect_v4 to tcp_v4_connect for IPv4 process info"
                             );
+                        }
+                    }
+                }
+            }
+
+            // The connect probes' return probes: a connect that fails before
+            // the handshake drops its pending connector entry (non-critical:
+            // without them a failed connect leaves an entry until the map's
+            // own bound).
+            for (prog_name, function) in [
+                ("track_connect_v4_ret", "tcp_v4_connect"),
+                ("track_connect_v6_ret", "tcp_v6_connect"),
+            ] {
+                if let Some(prog_any) = bpf.program_mut(prog_name) {
+                    use aya::programs::KProbe;
+                    if let Ok(kp) = TryInto::<&mut KProbe>::try_into(prog_any) {
+                        if kp.load().is_ok() {
+                            if let Err(e) = kp.attach(function, 0) {
+                                debug!(
+                                    "Could not attach the return probe of {}: {} (non-critical)",
+                                    function, e
+                                );
+                            }
                         }
                     }
                 }
@@ -714,6 +896,7 @@ mod linux {
                         if let Err(e) = kp.attach("tcp_v6_connect", 0) {
                             debug!("Could not attach to tcp_v6_connect: {} (non-critical)", e);
                         } else {
+                            connect_probes[1] = true;
                             debug!(
                                 "Attached track_connect_v6 to tcp_v6_connect for IPv6 process info"
                             );
@@ -879,7 +1062,11 @@ mod linux {
 
             if let Some(map) = bpf.take_map("proc_events") {
                 match aya::maps::RingBuf::try_from(map) {
-                    Ok(ring) => spawn_proc_event_thread(ring),
+                    Ok(ring) => {
+                        crate::process_events::rundown_started();
+                        spawn_proc_event_thread(ring);
+                        spawn_proc_rundown();
+                    }
                     Err(e) => {
                         debug!("proc_events ringbuf unavailable: {} (non-critical)", e)
                     }
@@ -961,6 +1148,7 @@ mod linux {
                     _bpf: bpf,
                     map,
                     closed_map,
+                    connect_probes,
                 }),
                 msg,
             )
@@ -982,6 +1170,61 @@ mod linux {
             Some(session_l7_from_info(&info))
         }
 
+        /// The connecting process of the established TCP connection whose
+        /// local end is `local` and remote end `remote` (this host's view of
+        /// one end), from the live map: the kernel files it at
+        /// ESTABLISHED under the process the connect probe saw call
+        /// `connect`. An IPv4 end is also looked up under its IPv4-mapped
+        /// IPv6 form (a dual-stack socket's).
+        fn tcp_connector(
+            &self,
+            local: std::net::SocketAddr,
+            remote: std::net::SocketAddr,
+        ) -> super::ConnectorLookup {
+            use std::net::{IpAddr, SocketAddr};
+            let mapped = |address: SocketAddr| match address.ip() {
+                IpAddr::V4(v4) => Some(SocketAddr::new(
+                    IpAddr::V6(v4.to_ipv6_mapped()),
+                    address.port(),
+                )),
+                IpAddr::V6(_) => None,
+            };
+            let mut candidates = vec![(local, remote)];
+            if let (Some(local6), Some(remote6)) = (mapped(local), mapped(remote)) {
+                candidates.push((local6, remote6));
+            }
+            let mut probed = false;
+            for (local, remote) in candidates {
+                let family = usize::from(local.is_ipv6());
+                if !self.connect_probes[family] {
+                    continue;
+                }
+                probed = true;
+                let key = session_to_key(&Session {
+                    protocol: crate::sessions::Protocol::TCP,
+                    src_ip: local.ip(),
+                    src_port: local.port(),
+                    dst_ip: remote.ip(),
+                    dst_port: remote.port(),
+                });
+                if let Ok(info) = self.map.get(&key, 0) {
+                    // A row the connect probe did not file (no connect time:
+                    // the task that ran the handshake) names no connector.
+                    if info.pid > 0 && info.start_time > 0 {
+                        return super::ConnectorLookup::Found {
+                            pid: info.pid,
+                            connected_at_ms: monotonic_ns_to_unix_ms(info.start_time),
+                        };
+                    }
+                }
+            }
+            if probed {
+                super::ConnectorLookup::NotFound
+            } else {
+                super::ConnectorLookup::Unmeasured("connect probe not attached")
+            }
+        }
+
         #[cfg(test)]
         fn live_contains(&self, session: &Session) -> bool {
             self.map.get(&session_to_key(session), 0).is_ok()
@@ -993,6 +1236,28 @@ mod linux {
                 .as_ref()
                 .is_some_and(|m| m.get(&session_to_key(session), 0).is_ok())
         }
+    }
+
+    /// The Unix time (milliseconds) of a `CLOCK_MONOTONIC` instant the
+    /// program recorded (`bpf_ktime_get_ns`), from the two clocks now.
+    fn monotonic_ns_to_unix_ms(instant_ns: u64) -> Option<u64> {
+        let mut now = nix::libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: a valid out pointer for the call's duration.
+        if unsafe { nix::libc::clock_gettime(nix::libc::CLOCK_MONOTONIC, &mut now) } != 0 {
+            return None;
+        }
+        let now_ns = (now.tv_sec as u64)
+            .checked_mul(1_000_000_000)?
+            .checked_add(now.tv_nsec as u64)?;
+        let ago_ms = now_ns.checked_sub(instant_ns)? / 1_000_000;
+        let unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_millis() as u64;
+        unix_ms.checked_sub(ago_ms)
     }
 
     fn session_l7_from_info(info: &ProcessInfo) -> SessionL7 {
@@ -1063,12 +1328,30 @@ mod linux {
         pub fn init_status(&self) -> &str {
             &self.init_status
         }
+
+        pub fn tcp_connector(
+            &self,
+            local: std::net::SocketAddr,
+            remote: std::net::SocketAddr,
+        ) -> super::ConnectorLookup {
+            match self.inner.as_ref() {
+                Some(inner) => inner.tcp_connector(local, remote),
+                None => super::ConnectorLookup::Unmeasured("eBPF not loaded"),
+            }
+        }
     }
+
+    static INSTANCE: OnceCell<FlodbaddL7Ebpf> = OnceCell::new();
 
     // Global accessor – lazily initialises on first use
     pub fn global() -> &'static FlodbaddL7Ebpf {
-        static INSTANCE: OnceCell<FlodbaddL7Ebpf> = OnceCell::new();
         INSTANCE.get_or_init(|| FlodbaddL7Ebpf::init())
+    }
+
+    /// The instance, if something initialised it already; never loads the
+    /// program.
+    pub fn initialized() -> Option<&'static FlodbaddL7Ebpf> {
+        INSTANCE.get()
     }
 
     /// Get the detailed initialization status message
@@ -1215,6 +1498,55 @@ mod linux {
     /// Stub for non-Linux platforms
     pub fn get_init_status() -> &'static str {
         global().init_status()
+    }
+}
+
+/// What the eBPF program recorded of a TCP connection's connector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectorLookup {
+    /// The process that called `connect` for this end, and when (Unix
+    /// milliseconds; `None` when the clocks could not be read).
+    Found {
+        pid: u32,
+        connected_at_ms: Option<u64>,
+    },
+    /// The program runs with its connect probe and holds no connector of
+    /// this end: the connection was established before the program
+    /// attached, it is not this host's, or its row was filed from another
+    /// context than the connect call.
+    NotFound,
+    /// No record can be read: the program is not loaded (or not built), or
+    /// the connect probe of this family did not attach.
+    Unmeasured(&'static str),
+}
+
+/// The connector of the established TCP connection whose local end is
+/// `local` and remote end `remote`, as the eBPF program recorded it. Reads
+/// only a program something else loaded: it never loads one.
+pub fn tcp_connector(local: std::net::SocketAddr, remote: std::net::SocketAddr) -> ConnectorLookup {
+    #[cfg(all(target_os = "linux", feature = "ebpf"))]
+    {
+        match linux::initialized() {
+            Some(ebpf) => ebpf.tcp_connector(local, remote),
+            None => ConnectorLookup::Unmeasured("eBPF not loaded"),
+        }
+    }
+    #[cfg(not(all(target_os = "linux", feature = "ebpf")))]
+    {
+        let _ = (local, remote);
+        ConnectorLookup::Unmeasured("eBPF not built")
+    }
+}
+
+/// Whether something loaded the program already (never loads it).
+pub fn is_loaded() -> bool {
+    #[cfg(all(target_os = "linux", feature = "ebpf"))]
+    {
+        linux::initialized().is_some_and(|ebpf| ebpf.is_available())
+    }
+    #[cfg(not(all(target_os = "linux", feature = "ebpf")))]
+    {
+        false
     }
 }
 

@@ -1895,6 +1895,8 @@ mod tests {
             net_dst: None,
             process_start_ms: None,
             creator_verified: None,
+            creator_pid: None,
+            creator_start_ms: None,
             runtime_switches: None,
         };
         // The push and the lookup take a try-lock that can lose to a

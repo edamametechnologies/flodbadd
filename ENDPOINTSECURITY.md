@@ -202,6 +202,14 @@ children stopped at it.
 
 The thread logs the count: `ES rundown: N process(es) already running recorded`.
 
+The process-event delivery mark is withheld from the client's start until
+the rundown has pushed its rows (`process_events::rundown_started`,
+`rundown_finished`). Every message the main client receives moves the
+process-event delivery mark
+(`process_events::note_delivered_through`) to its time less
+`ES_DELIVERY_SLACK_MS`: the client's messages come in the order their events
+happened, so every process event up to then has been pushed.
+
 ## L7 network attribution
 
 Three entry points, all of which answer nothing when ES is unavailable:

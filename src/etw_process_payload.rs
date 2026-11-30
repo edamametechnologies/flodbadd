@@ -295,9 +295,57 @@ pub fn creator_is_parent(header_process_id: u32, parent_id: u32, pid: u32) -> bo
         && header_process_id == parent_id
 }
 
+/// The process that created a process, from its start event's own process
+/// id: the creator when that id is a process (not 0, not the all-ones
+/// value) other than the child. Recorded whether or not it is the parent
+/// the payload names: an elevated process is created by the service that
+/// elevates it, a process can be given another parent than its creator.
+pub fn event_creator(header_process_id: u32, pid: u32) -> Option<u32> {
+    (header_process_id != 0 && header_process_id != u32::MAX && header_process_id != pid)
+        .then_some(header_process_id)
+}
+
+/// The creation time (FILETIME) of the process holding the creator's pid
+/// when the event was handled, kept only when it is no later than the
+/// child's creation as the start event logged it: a creator exits, and a
+/// pid handed out again after names a younger process, whose start is not
+/// the creator's. `None` when either time is unknown (unmeasured, never a
+/// guess).
+pub fn creator_start_if_older(
+    creator_created: Option<u64>,
+    child_created: Option<u64>,
+) -> Option<u64> {
+    match (creator_created, child_created) {
+        (Some(creator), Some(child)) if creator > 0 && child > 0 && creator <= child => {
+            Some(creator)
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The creator is the event's writer when that is another process;
+    /// its start is kept only from a holder no younger than the child.
+    #[test]
+    fn the_creator_and_its_start_are_kept_only_when_measured() {
+        // An elevated process: written by the service, the shell named as
+        // the parent.
+        assert_eq!(event_creator(1_204, 9_000), Some(1_204));
+        assert!(!creator_is_parent(1_204, 6_100, 9_000));
+        assert_eq!(event_creator(0, 9_000), None);
+        assert_eq!(event_creator(u32::MAX, 9_000), None);
+        assert_eq!(event_creator(9_000, 9_000), None);
+        assert_eq!(creator_start_if_older(Some(100), Some(200)), Some(100));
+        assert_eq!(creator_start_if_older(Some(200), Some(200)), Some(200));
+        // A later holder of the creator's pid.
+        assert_eq!(creator_start_if_older(Some(201), Some(200)), None);
+        assert_eq!(creator_start_if_older(None, Some(200)), None);
+        assert_eq!(creator_start_if_older(Some(100), None), None);
+        assert_eq!(creator_start_if_older(Some(0), Some(200)), None);
+    }
 
     /// The creator of a process is verified only when the start event was
     /// written by the parent it names.

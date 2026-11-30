@@ -73,6 +73,19 @@ established connections only, and a session resolved after its socket closed
 found in the closed map, which evicts its oldest entries instead of refusing
 new ones. `src/l7_ebpf.rs` looks up the live map first, then the closed one.
 
+`l7_ebpf::tcp_connector(local, remote)` reads the live map for one end of an
+established connection (an IPv4 end also under its IPv4-mapped IPv6 form):
+the process that called `connect` for it and when, where the connect probe
+of its family attached (`Unmeasured` otherwise), `NotFound` for a connection
+established before the program attached. The connect probes write the time
+of the call (`bpf_ktime_get_ns`) into the row's `start_time`, which is 0 for
+a row filed from any other context (the task that ran the handshake): such a
+row names no connector (`NotFound`). The return probes of `tcp_v4_connect`
+and `tcp_v6_connect` drop the pending entry of a connect call that failed
+before the handshake, which no state change would retire. It never loads the program
+(`l7_ebpf::is_loaded` says whether something did). `local_peer` reads it as
+the kernel's record of a loopback client end.
+
 Before that, nothing ever deleted from either map: the `__sk_free` cleanup
 program was never attached by the loader, and the userspace TTL the C source
 promised did not exist. A HASH map refuses new keys once full, so after 65,536
@@ -86,7 +99,8 @@ then fell back to the softirq context's task).
 |---|---|---|---|
 | `l7_connections` | HASH | 65536 | `session_key` (5-tuple + family) -> `process_info`, established to close |
 | `l7_closed_connections` | LRU_HASH | 16384 | Same key / value, rows retired at `TCP_CLOSE` |
-| `socket_to_process` | HASH | 65536 | `struct sock *` (u64) -> `process_info`, connect to close |
+| `socket_to_process` | HASH | 65536 | `struct sock *` (u64) -> `process_info`, connect to close (or to a connect call that failed before the handshake) |
+| `connect_in_progress` | LRU_HASH | 16384 | `pid_tgid` -> `struct sock *` of a connect call in progress, for its return probe |
 | `proc_events` | RINGBUF | 262144 bytes (256 KiB) | `proc_event` records |
 | `proc_parent` | HASH | 65536 | child pid -> parent pid |
 | `proc_tp_cfg` | ARRAY | 1 | Live tracepoint field offsets from the loader |
@@ -187,6 +201,28 @@ the argument count (invariant I5). A process that is already gone yields
 `proc_parent` row when the fork was seen after attach, else the parent in
 `/proc/<pid>/stat`. No environment is read: `runtime_switches` stays `None`
 on every Linux event.
+
+The processes already running when the tracepoints attach are recorded by a
+rundown (`rundown_running_processes`, on its own thread once the consumer
+runs): a `Running` event per process with a readable image (kernel threads
+are left out), with its pid, uid, image, argv digest and count, and its real
+start. Each row reads `stat` once (parent and start,
+`process_events::linux_parent_and_start`), then the image, then the start
+again; a process whose start moved in between (it exited, its pid was handed
+out again) gives no row (`process_events::rundown_row_holds`). The process
+delivery mark is withheld from before the consumer's first pass until the
+rundown has pushed its rows. The parent is named only when it
+is listed and started no later than the child, and rows go parent first
+(`process_events::parent_first_order`), so a consumer binds a process through
+its parent's row. No signing facts (unmeasured). A process started during the
+walk can appear both as a `Running` row and as a fork: the pid and the start
+name it once. The thread logs the count: `eBPF process rundown: N running
+process(es) recorded`.
+
+The consumer moves the process-event delivery mark
+(`process_events::note_delivered_through`) after each pass that drained the
+ring to empty, to the pass's start less `EBPF_DELIVERY_SLACK_MS`: every record
+committed before the pass began has been read.
 
 Exec and fork events carry `process_start_ms`, the process's start as the
 kernel records it, in milliseconds since the Unix epoch (cd07651). The

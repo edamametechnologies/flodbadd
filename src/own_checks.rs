@@ -944,6 +944,8 @@ mod tests {
             net_dst: None,
             process_start_ms: Some(start_ms),
             creator_verified,
+            creator_pid: None,
+            creator_start_ms: None,
             runtime_switches: None,
         }
     }

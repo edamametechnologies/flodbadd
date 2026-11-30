@@ -176,6 +176,22 @@ pub struct ProcessEvent {
     /// the check does not apply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub creator_verified: Option<bool>,
+    /// A process start event that names its parent itself (Windows): the
+    /// process that created it, as the event records its writer, when that
+    /// is a process. It differs from the parent the event names when the
+    /// creator started the process on another's behalf (the service that
+    /// starts an elevated process for the shell that asked for it) or named
+    /// another parent. `None` where the parent is the creating process by
+    /// construction (a fork) or the writer is no process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator_pid: Option<u32>,
+    /// The creator's start, in milliseconds since the Unix epoch, as
+    /// [`process_start_ms`] reads it, kept only when the process holding
+    /// `creator_pid` when the event was handled is no younger than the
+    /// child: a creator that had exited and whose pid went to a later
+    /// process is unmeasured, never that process's start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator_start_ms: Option<u64>,
     /// Which of the runtime switches the sensor was told to look for
     /// ([`set_runtime_switch_names`]: environment variables that make an
     /// agent's signed binary run a program it is given) the process's
@@ -314,6 +330,174 @@ pub fn start_matching_event(
     (start.abs_diff(event) <= tolerance_ms).then_some(start)
 }
 
+/// The process sensor's delivery mark: the time (Unix milliseconds) up to
+/// which every process event the kernel generated has been pushed into the
+/// stream, a slack behind the latest event read (each sensor knows its
+/// own: Endpoint Security delivers in order, an ETW session flushes per
+/// processor, the eBPF ring is drained to empty). Zero before the first.
+static PROCESS_DELIVERY_THROUGH_MS: AtomicU64 = AtomicU64::new(0);
+
+/// A sensor has pushed every process event up to `through_ms` (Unix
+/// milliseconds). The mark moves forward, and back only when the clock
+/// stepped back ([`crate::store_writers::advance_delivery`]).
+pub fn note_delivered_through(through_ms: u64) {
+    crate::store_writers::advance_delivery(&PROCESS_DELIVERY_THROUGH_MS, through_ms);
+}
+
+/// Up to when (Unix milliseconds) the process sensor has pushed every event
+/// into the stream; `None` before its first mark, without a sensor, and
+/// while a sensor's rundown of the running processes has not pushed all its
+/// rows ([`rundown_started`]): a process older than the sensor is in the
+/// stream only once its row is. A reader that needs the events of a moment
+/// waits until the mark is past it (a consumer then drains the stream up to
+/// the mark).
+pub fn delivered_through_ms() -> Option<u64> {
+    if RUNDOWNS_PENDING.load(Ordering::Acquire) > 0 {
+        return None;
+    }
+    Some(PROCESS_DELIVERY_THROUGH_MS.load(Ordering::Acquire)).filter(|ms| *ms > 0)
+}
+
+/// Whether a process sensor feeds this process's stream: one has delivered
+/// (its first delivery mark), whether or not its rundown is in yet
+/// ([`delivered_through_ms`] says that). A sensor is not stopped while its
+/// process lives, so once true it stays true until the process ends.
+pub fn sensor_active() -> bool {
+    PROCESS_DELIVERY_THROUGH_MS.load(Ordering::Acquire) > 0
+}
+
+/// The sensors' rundowns that have not pushed all their rows yet.
+static RUNDOWNS_PENDING: AtomicU64 = AtomicU64::new(0);
+
+/// A sensor is about to record the processes already running: until it calls
+/// [`rundown_finished`], the delivery mark is withheld. Called before the
+/// sensor delivers its first event, so no mark is read in between.
+pub fn rundown_started() {
+    RUNDOWNS_PENDING.fetch_add(1, Ordering::AcqRel);
+}
+
+/// A sensor's rundown has pushed its rows (or given up).
+pub fn rundown_finished() {
+    // An explicit compare-and-swap loop: never below zero.
+    let mut current = RUNDOWNS_PENDING.load(Ordering::Acquire);
+    while current > 0 {
+        match RUNDOWNS_PENDING.compare_exchange_weak(
+            current,
+            current - 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+/// The parent pid in a Linux `/proc/<pid>/stat` line (field 4, after the
+/// command name, which may hold spaces and parentheses).
+pub fn proc_stat_ppid(stat: &str) -> Option<u32> {
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
+}
+
+/// The boot time of `/proc/stat` (`btime`, whole seconds), read once per
+/// process.
+#[cfg(target_os = "linux")]
+fn linux_boot_time_secs() -> Option<u64> {
+    static BOOT_TIME_SECS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *BOOT_TIME_SECS.get_or_init(|| {
+        std::fs::read_to_string("/proc/stat").ok().and_then(|stat| {
+            stat.lines()
+                .find_map(|line| line.strip_prefix("btime "))
+                .and_then(|value| value.trim().parse().ok())
+        })
+    })
+}
+
+/// A Linux process's parent pid and start, from one read of
+/// `/proc/<pid>/stat` (the start as [`process_start_ms`] reads it). `None`
+/// for a process that is gone; the start `None` when it does not parse.
+#[cfg(target_os = "linux")]
+pub fn linux_parent_and_start(pid: u32) -> Option<(Option<u32>, Option<u64>)> {
+    const USER_HZ: u64 = 100;
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let start = linux_boot_time_secs().and_then(|boot| proc_stat_start_ms(&stat, USER_HZ, boot));
+    Some((proc_stat_ppid(&stat), start))
+}
+
+/// Whether a rundown row describes the process it was read from: its start
+/// read before the row's other facts and read again after them are the same
+/// (both known). A process that exited in between, or whose pid went to
+/// another process, gives no row.
+pub fn rundown_row_holds(start_before: Option<u64>, start_after: Option<u64>) -> bool {
+    matches!((start_before, start_after), (Some(before), Some(after)) if before == after)
+}
+
+/// The order a rundown records the running processes in: each process
+/// after its parent, so a consumer binds a process through its parent's
+/// record. A row is `(pid, ppid, start in milliseconds)`; the parent link
+/// holds only when the parent's row is there and the parent started no
+/// later than the child (a pid handed out again after the real parent
+/// exited names a younger process, which is no parent). Roots, and the
+/// children of each process, go oldest first (a start not read last), then
+/// by pid. Returns the rows' indices in that order, each once.
+pub fn parent_first_order(rows: &[(u32, Option<u32>, Option<u64>)]) -> Vec<usize> {
+    let by_pid: HashMap<u32, usize> = rows
+        .iter()
+        .enumerate()
+        .map(|(index, (pid, _, _))| (*pid, index))
+        .collect();
+    let parent_of = |index: usize| -> Option<usize> {
+        let (pid, ppid, start) = rows[index];
+        let parent = by_pid.get(&ppid?).copied()?;
+        let (parent_pid, _, parent_start) = rows[parent];
+        let older = matches!((parent_start, start), (Some(p), Some(c)) if p <= c);
+        (parent_pid != pid && older).then_some(parent)
+    };
+    let key = |index: usize| (rows[index].2.unwrap_or(u64::MAX), rows[index].0);
+    let mut children: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut roots = Vec::new();
+    for index in 0..rows.len() {
+        if by_pid.get(&rows[index].0) != Some(&index) {
+            // A pid listed twice: the last row stands for it.
+            continue;
+        }
+        match parent_of(index) {
+            Some(parent) => children.entry(parent).or_default().push(index),
+            None => roots.push(index),
+        }
+    }
+    roots.sort_by_key(|index| key(*index));
+    for list in children.values_mut() {
+        list.sort_by_key(|index| key(*index));
+    }
+    // The parent links point to strictly older or equal starts; a cycle of
+    // equal starts (pids naming each other) leaves its rows unreached, and
+    // they are appended as roots below.
+    let mut order = Vec::with_capacity(rows.len());
+    let mut seen = vec![false; rows.len()];
+    let mut stack: Vec<usize> = roots.into_iter().rev().collect();
+    while let Some(index) = stack.pop() {
+        if std::mem::replace(&mut seen[index], true) {
+            continue;
+        }
+        order.push(index);
+        if let Some(list) = children.get(&index) {
+            stack.extend(list.iter().rev());
+        }
+    }
+    let mut rest: Vec<usize> = (0..rows.len())
+        .filter(|index| !seen[*index] && by_pid.get(&rows[*index].0) == Some(index))
+        .collect();
+    rest.sort_by_key(|index| key(*index));
+    order.extend(rest);
+    order
+}
+
 /// The start of the live process `pid` as the kernel records it, in
 /// milliseconds since the Unix epoch: the one derivation shared by every
 /// reader of a live process (the sensors that fill
@@ -335,14 +519,7 @@ pub fn process_start_ms(pid: u32) -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
         const USER_HZ: u64 = 100;
-        static BOOT_TIME_SECS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-        let boot = (*BOOT_TIME_SECS.get_or_init(|| {
-            std::fs::read_to_string("/proc/stat").ok().and_then(|stat| {
-                stat.lines()
-                    .find_map(|line| line.strip_prefix("btime "))
-                    .and_then(|value| value.trim().parse().ok())
-            })
-        }))?;
+        let boot = linux_boot_time_secs()?;
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         proc_stat_start_ms(&stat, USER_HZ, boot)
     }
@@ -691,6 +868,22 @@ pub fn argv_digest(args: &[String]) -> Option<String> {
 /// thread must never stall, so on the (vanishingly rare) contention with a
 /// reader the event is dropped and counted rather than blocking.
 pub fn push(event: ProcessEvent) {
+    push_with_attempts(event, 1);
+}
+
+/// [`push`] from a thread that may wait (a rundown's, not a kernel
+/// callback's): on contention with another pusher or a reader it yields and
+/// tries again, a bounded number of times, before the event is dropped and
+/// counted. A rundown pushes while the sensor's own thread does, and a row
+/// lost to that contention would leave a running process without a record.
+pub fn push_retrying(event: ProcessEvent) {
+    push_with_attempts(event, RETRYING_PUSH_ATTEMPTS);
+}
+
+/// How many times [`push_retrying`] tries the ring's lock.
+const RETRYING_PUSH_ATTEMPTS: usize = 1_000;
+
+fn push_with_attempts(event: ProcessEvent, attempts: usize) {
     let total_before = match event.kind {
         ProcessEventKind::Exec => COUNTERS.exec.fetch_add(1, Ordering::Relaxed),
         ProcessEventKind::Fork => COUNTERS.fork.fetch_add(1, Ordering::Relaxed),
@@ -717,14 +910,23 @@ pub fn push(event: ProcessEvent) {
         );
     }
     let keep_live = KEEP_LIVE.load(Ordering::Acquire);
-    let stored = RING.try_with(|stream| {
-        if stream.push(event, keep_live) {
-            COUNTERS.evicted.fetch_add(1, Ordering::Relaxed);
+    let mut event = Some(event);
+    for attempt in 0..attempts.max(1) {
+        if attempt > 0 {
+            std::thread::yield_now();
         }
-    });
-    if stored.is_none() {
-        COUNTERS.dropped_locked.fetch_add(1, Ordering::Relaxed);
+        let stored = RING.try_with(|stream| {
+            if let Some(event) = event.take() {
+                if stream.push(event, keep_live) {
+                    COUNTERS.evicted.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+        if stored.is_some() {
+            return;
+        }
     }
+    COUNTERS.dropped_locked.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Newest-last copy of up to `limit` most recent events. Non-blocking:
@@ -916,6 +1118,79 @@ mod tests {
         );
     }
 
+    /// A rundown goes parent first: a child started in the same tick as
+    /// its parent under a smaller pid (handed out after a wrap) comes
+    /// after it; a younger holder of a pid is no parent; a start not read
+    /// orders last and links to nothing; pids naming each other are still
+    /// all listed once.
+    #[test]
+    fn a_rundown_goes_parent_first() {
+        let rows = vec![
+            (300, Some(200), Some(5_000)), // 0: child of 200
+            (100, Some(200), Some(5_000)), // 1: child of 200, smaller pid
+            (200, Some(1), Some(5_000)),   // 2: parent, same tick
+            (1, Some(0), Some(10)),        // 3: init
+            (400, Some(500), Some(6_000)), // 4: names 500, which is younger
+            (500, Some(1), Some(7_000)),   // 5
+            (600, Some(1), None),          // 6: start not read
+            (700, Some(600), Some(8_000)), // 7: parent's start not read
+            (800, Some(801), Some(9_000)), // 8: a loop of equal starts
+            (801, Some(800), Some(9_000)), // 9
+        ];
+        let order = parent_first_order(&rows);
+        let pids: Vec<u32> = order.iter().map(|index| rows[*index].0).collect();
+        // Each process after its parent (a parent's whole subtree before the
+        // next root); the roots oldest first: init, 400 (its parent pid is
+        // held by a younger process), 700 (its parent's start was not
+        // read), 600 (its own start was not read); the loop last.
+        assert_eq!(pids, vec![1, 200, 100, 300, 500, 400, 700, 600, 800, 801]);
+    }
+
+    /// A rundown in progress withholds the delivery mark; it comes back once
+    /// every rundown finished (never counted below zero).
+    #[test]
+    #[serial_test::serial(process_delivery_mark)]
+    fn a_rundown_in_progress_withholds_the_delivery_mark() {
+        note_delivered_through(1_794_000_000_000);
+        assert!(delivered_through_ms().is_some());
+        rundown_started();
+        assert_eq!(delivered_through_ms(), None);
+        rundown_started();
+        rundown_finished();
+        assert_eq!(delivered_through_ms(), None);
+        rundown_finished();
+        assert!(delivered_through_ms().is_some());
+        rundown_finished();
+        assert!(delivered_through_ms().is_some());
+    }
+
+    /// A Linux stat line gives its parent; a rundown row holds only when the
+    /// start read before and after its facts is the same.
+    #[test]
+    fn a_rundown_row_is_read_once_and_checked_again() {
+        let stat =
+            "4242 (my (tool) x) S 77 4242 4242 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 4250 1000 10";
+        assert_eq!(proc_stat_ppid(stat), Some(77));
+        assert_eq!(proc_stat_ppid("4242 (x)"), None);
+        assert!(rundown_row_holds(Some(5), Some(5)));
+        assert!(!rundown_row_holds(Some(5), Some(6)));
+        assert!(!rundown_row_holds(Some(5), None));
+        assert!(!rundown_row_holds(None, None));
+    }
+
+    /// The delivery mark moves forward only (and back on a clock step).
+    #[test]
+    #[serial_test::serial(process_delivery_mark)]
+    fn the_delivery_mark_moves_forward() {
+        note_delivered_through(1_794_000_000_000);
+        let first = delivered_through_ms().expect("a mark");
+        assert!(first >= 1_794_000_000_000);
+        note_delivered_through(first.saturating_sub(10));
+        assert_eq!(delivered_through_ms(), Some(first));
+        note_delivered_through(first + 5);
+        assert_eq!(delivered_through_ms(), Some(first + 5));
+    }
+
     /// A start read after the event is kept only near the event's own
     /// timestamp: further away it is another process's, unmeasured.
     #[test]
@@ -1013,6 +1288,8 @@ mod tests {
             net_dst: None,
             process_start_ms: None,
             creator_verified: None,
+            creator_pid: None,
+            creator_start_ms: None,
             runtime_switches: None,
         }
     }

@@ -583,6 +583,8 @@ mod macos {
             net_dst: None,
             process_start_ms: None,
             creator_verified: None,
+            creator_pid: None,
+            creator_start_ms: None,
             runtime_switches: None,
         });
     }
@@ -1049,6 +1051,8 @@ mod macos {
                     // live process (seconds and microseconds).
                     process_start_ms,
                     creator_verified: None,
+                    creator_pid: None,
+                    creator_start_ms: None,
                     runtime_switches,
                 });
                 recorded += 1;
@@ -1154,6 +1158,11 @@ mod macos {
             last_error: Arc<arc_swap::ArcSwapOption<String>>,
         ) {
             let started = Instant::now();
+            // The client's messages move the process delivery mark from its
+            // subscription on; the processes already running reach the
+            // stream with the rundown after it: the mark is withheld until
+            // then (`process_events::rundown_finished` below).
+            crate::process_events::rundown_started();
             let mut backoff = std::time::Duration::from_secs(10);
             // A refused client (no Full Disk Access yet, say) is retried:
             // the operator may grant it while the daemon runs.
@@ -1171,11 +1180,14 @@ mod macos {
                     // slack, was delivered. Recorded while stores are
                     // published.
                     let stores_published = crate::store_writers::is_configured();
+                    let delivered_through =
+                        message_time_ms(&msg).saturating_sub(ES_DELIVERY_SLACK_MS);
                     if stores_published {
-                        crate::store_writers::note_delivered_through(
-                            message_time_ms(&msg).saturating_sub(ES_DELIVERY_SLACK_MS),
-                        );
+                        crate::store_writers::note_delivered_through(delivered_through);
                     }
+                    // The process events this client pushes come in the same
+                    // order.
+                    crate::process_events::note_delivered_through(delivered_through);
 
                     // A skipped sequence number is the kernel's report that
                     // it dropped messages for this client: the store-writer
@@ -1278,6 +1290,8 @@ mod macos {
                                     .start_time()
                                     .and_then(crate::process_events::system_time_ms),
                                 creator_verified: None,
+                                creator_pid: None,
+                                creator_start_ms: None,
                                 runtime_switches: None,
                             });
                         }
@@ -1416,6 +1430,8 @@ mod macos {
                                     .start_time()
                                     .and_then(proc_events::system_time_ms),
                                 creator_verified: None,
+                                creator_pid: None,
+                                creator_start_ms: None,
                                 runtime_switches,
                             });
                         }
@@ -1500,6 +1516,8 @@ mod macos {
                                 net_dst: None,
                                 process_start_ms: None,
                                 creator_verified: None,
+                                creator_pid: None,
+                                creator_start_ms: None,
                                 runtime_switches: None,
                             });
                         }
@@ -1947,6 +1965,7 @@ mod macos {
                 "ES client subscribed to FORK/EXEC/EXIT + GET_TASK(_READ) + CREATE/WRITE/CLOSE/RENAME/UNLINK"
             );
             let running = Self::rundown_running_processes(&table);
+            crate::process_events::rundown_finished();
             info!(
                 "ES rundown: {} process(es) already running recorded",
                 running

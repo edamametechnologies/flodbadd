@@ -200,8 +200,16 @@ fn main() {
             chain_rounds = spawn_chain(chain);
         }
         let c = flodbadd::process_events::counters();
+        // How far behind now the sensor has delivered every event.
+        let delivered_lag = flodbadd::process_events::delivered_through_ms()
+            .map(|through| {
+                flodbadd::process_events::now_ms()
+                    .saturating_sub(through)
+                    .to_string()
+            })
+            .unwrap_or_else(|| "-".to_string());
         println!(
-            "t={:>3}s exec={} fork={} exit={} task_access={} net_connect={} running={} evicted={}",
+            "t={:>3}s exec={} fork={} exit={} task_access={} net_connect={} running={} evicted={} delivered_lag_ms={}",
             tick + 1,
             c.exec - c0.exec,
             c.fork - c0.fork,
@@ -210,6 +218,7 @@ fn main() {
             c.net_connect - c0.net_connect,
             c.running - c0.running,
             c.evicted - c0.evicted,
+            delivered_lag,
         );
     }
 
