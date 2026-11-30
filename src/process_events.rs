@@ -785,6 +785,35 @@ pub fn latest_exec_image(pid: u32) -> Option<(String, String)> {
         .flatten()
 }
 
+/// The newest `Exec` the ring holds for the process `pid` that started at
+/// `start_ms` (its kernel creation time, within [`LIVE_START_TOLERANCE_MS`]):
+/// the kernel's record of that process's creation, with the parent it names
+/// and whether the creating process is that parent (`creator_verified`). A
+/// record whose start was not read is not taken: it could be an earlier
+/// holder of the pid. Non-blocking: `None` when the lock is contended or the
+/// ring holds no such record.
+pub fn exec_record(pid: u32, start_ms: u64) -> Option<ProcessEvent> {
+    RING.try_with(|stream| ring_exec_record(&stream.ring, pid, start_ms))
+        .flatten()
+}
+
+fn ring_exec_record(
+    ring: &VecDeque<ProcessEvent>,
+    pid: u32,
+    start_ms: u64,
+) -> Option<ProcessEvent> {
+    ring.iter()
+        .rev()
+        .find(|event| {
+            event.pid == pid
+                && event.kind == ProcessEventKind::Exec
+                && event
+                    .process_start_ms
+                    .is_some_and(|start| start.abs_diff(start_ms) <= LIVE_START_TOLERANCE_MS)
+        })
+        .cloned()
+}
+
 /// Bounded append: evicts the oldest entry when the ring is full. Returns
 /// `true` when an eviction happened. Pure over the ring so the policy can be
 /// tested without the global lock (whose `try_with` legitimately fails
@@ -933,6 +962,33 @@ mod tests {
         assert_eq!(process_start_ms(u32::MAX - 1), None);
     }
     use serial_test::serial;
+
+    /// The exec record of a process is the one with its pid and its start:
+    /// an earlier holder of the pid, a record without a start, another
+    /// kind, are not it; the newest matching record answers.
+    #[test]
+    fn the_exec_record_of_a_process_is_its_pid_and_its_start() {
+        let mut ring = VecDeque::new();
+        let mut with = |kind, pid, start: Option<u64>, ppid: u32| {
+            let mut event = ev(kind, pid);
+            event.process_start_ms = start;
+            event.ppid = Some(ppid);
+            ring.push_back(event);
+        };
+        with(ProcessEventKind::Exec, 40, Some(1_000), 7); // earlier holder
+        with(ProcessEventKind::Exec, 40, None, 8); // start not read
+        with(ProcessEventKind::Fork, 40, Some(90_000), 9);
+        with(ProcessEventKind::Exec, 40, Some(90_200), 10);
+        with(ProcessEventKind::Exec, 41, Some(90_000), 11);
+        let found = ring_exec_record(&ring, 40, 90_000).expect("the record");
+        assert_eq!(found.ppid, Some(10));
+        assert_eq!(
+            ring_exec_record(&ring, 40, 1_000).and_then(|e| e.ppid),
+            Some(7)
+        );
+        assert!(ring_exec_record(&ring, 40, 50_000).is_none());
+        assert!(ring_exec_record(&ring, 42, 90_000).is_none());
+    }
 
     fn ev(kind: ProcessEventKind, pid: u32) -> ProcessEvent {
         ProcessEvent {

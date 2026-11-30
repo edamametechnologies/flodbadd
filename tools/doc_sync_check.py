@@ -82,7 +82,8 @@ DOC_MAP: list[tuple[list[str], list[str]]] = [
     (["src/credential_opens.rs", "src/process_events.rs", "src/store_writers.rs"],
      ["ARCHITECTURE.md", "ENDPOINTSECURITY.md", "EBPF.md", "ETW.md"]),
     (["src/fim.rs", "src/fim_events.rs", "src/fim_attribution.rs",
-      "src/fim_delivery.rs", "src/sensitive_paths.rs", "src/temp_paths.rs"],
+      "src/fim_delivery.rs", "src/sensitive_paths.rs", "src/temp_paths.rs",
+      "src/own_checks.rs"],
      ["ARCHITECTURE.md"]),
     (["src/l7.rs", "src/l7_endpoints.rs", "src/l7_trait.rs", "src/open_files.rs"],
      ["L7.md"]),
@@ -120,6 +121,7 @@ EXTERNAL_NAMES: dict[str, str] = {
     "sock_addr": "kernel BPF context type (struct bpf_sock_addr)",
     "DAC_READ_SEARCH": "Docker cap_add spelling of CAP_DAC_READ_SEARCH",
     "SmartTV": "device type value of the published profiles data",
+    "EDAMAME_BUSINESS_RULES_CMD": "environment variable the application reads (edamame_core's business-rules check)",
 }
 
 # Families of external names, by pattern.

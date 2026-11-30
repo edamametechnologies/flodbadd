@@ -83,6 +83,7 @@ src/
 ├── fim_delivery.rs       # Delivery probe: do events still reach the watcher
 ├── sensitive_paths.rs    # The sensitive-path catalog (labels, watch roots, credential set)
 ├── temp_paths.rs         # Temp-directory predicate; always compiled
+├── own_checks.rs         # Processes this product launched for its own checks (Windows); always compiled
 │
 │   LAN discovery
 ├── arp.rs                # MAC address resolution
@@ -131,6 +132,20 @@ published to the kernel sensors for the store-writer record
 browser caches named by the catalog's exclusion patterns are dropped whatever
 the root, and a filesystem root or top-level system tree is never watched
 recursively.
+
+On Windows the store keeps out the probe files a shell writes into its temp
+directory (`FimConfig::own_check_file_prefixes` and
+`FimConfig::own_check_temp_dirs`, the caller's data) when the ETW session
+recorded their write by a process this product launched for its own checks
+(`own_checks.rs`): the launcher records each child from its own handle, with
+the kernel's creation time, and holds the process object while its files are
+judged, so the pid cannot name another process meanwhile; a process that did
+not launch a check takes it over only on its measured image and the creator
+its kernel start record verifies. A guessed or unmeasured writer, another
+process writing the same name, or a write outside the check's window keeps
+the event. The removals are counted (`FimEventStore::own_check_files_excluded`)
+and listed for incremental readers (`FimEventStore::excluded_since`). ETW.md
+describes the rule.
 
 Each event carries:
 
@@ -360,6 +375,7 @@ To prevent unbounded memory growth on high-activity devices:
 | live record | `process_events.rs` | 8,192 processes (`LIVE_PROCESSES_MAX`), 4 events each (`LIVE_EVENTS_PER_PROCESS`) | A process past the bound is not kept, and counted |
 | store-writer record | `store_writers.rs` | 1,024 files (`MAX_FILES`), 4 process rows each | What leaves is counted |
 | credential opens | `credential_opens.rs` | 4,096 processes (`MAX_PIDS`), 32 paths each | Least recently active dropped |
+| own checks | `own_checks.rs` | 1,024 processes (`own_checks::MAX_ENTRIES`), each forgotten 10 min after its handle is released | A child launched past the bound is not recorded; its files are kept |
 
 ### Analyzer Caches
 

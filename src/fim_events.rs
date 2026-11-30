@@ -2,8 +2,9 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use tracing::debug;
+use undeadlock::CustomDashMap;
 
 pub static FIM_EVENT_RETENTION_TIMEOUT: ChronoDuration = ChronoDuration::hours(8);
 pub const FIM_MAX_EVENTS: usize = 10000;
@@ -131,12 +132,131 @@ impl FimEvent {
 /// Minimum spacing of the retention sweep (a full `retain` over the store).
 const RETENTION_SWEEP_INTERVAL_MS: i64 = 5_000;
 
+/// How long after its notification an event is first judged by
+/// [`FimEventStore::exclude_own_check_files`]: the file monitor's deferred
+/// lookups have settled its writer by then (`fim` asserts it).
+pub const OWN_CHECK_FILE_SETTLE_MS: i64 = 10_000;
+
+/// The oldest event [`FimEventStore::exclude_own_check_files`] judges: the
+/// kernel tables keep a write's record this long, and an event whose record
+/// is gone cannot be measured again (`fim` asserts it). An older event is
+/// kept, whatever its writer.
+pub const OWN_CHECK_FILE_HORIZON_MS: i64 = 30_000;
+
+/// A write as the kernel recorded it: the process that made it and the
+/// operation's kernel time (epoch milliseconds).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KernelWrite {
+    pub pid: u32,
+    pub at_ms: i64,
+}
+
+/// The files [`FimEventStore::exclude_own_check_files`] may keep out of the
+/// store, by name and place only: a name starting with one of the probe
+/// prefixes (the caller's data, compared in lower case), directly in one of
+/// the resolved temp directories (the caller's: the user profile's and the
+/// system's, compared as Windows compares paths). The name and the place
+/// only narrow what a recorded check may keep out; its measured write
+/// decides. Empty when either list is.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OwnCheckFileShape {
+    prefixes: Vec<String>,
+    temp_dirs: Vec<String>,
+}
+
+impl OwnCheckFileShape {
+    pub fn new(prefixes: &[String], temp_dirs: &[String]) -> Self {
+        let mut prefixes: Vec<String> = prefixes
+            .iter()
+            .map(|prefix| prefix.trim().to_ascii_lowercase())
+            .filter(|prefix| !prefix.is_empty())
+            .collect();
+        prefixes.sort();
+        prefixes.dedup();
+        let mut temp_dirs: Vec<String> = temp_dirs
+            .iter()
+            .map(|dir| normalized_dir(dir))
+            .filter(|dir| !dir.is_empty())
+            .collect();
+        temp_dirs.sort();
+        temp_dirs.dedup();
+        Self {
+            prefixes,
+            temp_dirs,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.prefixes.is_empty() || self.temp_dirs.is_empty()
+    }
+
+    /// The measured writer's pid of an event of this shape: not sensitive,
+    /// its writer named and given by a pid, neither guessed
+    /// (`writer_inferred`) nor unmeasured. `None` otherwise.
+    fn writer_of(&self, event: &FimEvent) -> Option<u32> {
+        if event.is_sensitive || event.writer_inferred || event.writer_unmeasured {
+            return None;
+        }
+        if process_attribution_missing(event) {
+            return None;
+        }
+        let pid = event.process_pid.filter(|pid| *pid > 0)?;
+        let leaf = event
+            .path
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if !self.prefixes.iter().any(|prefix| leaf.starts_with(prefix)) {
+            return None;
+        }
+        let normalized = crate::win_path_normalize::normalize_win_path(&event.path);
+        let (parent, _) = normalized.rsplit_once('\\')?;
+        self.temp_dirs
+            .iter()
+            .any(|dir| dir == parent)
+            .then_some(pid)
+    }
+}
+
+/// A directory as [`OwnCheckFileShape`] compares it: normalized as Windows
+/// compares paths, without a trailing separator.
+fn normalized_dir(dir: &str) -> String {
+    crate::win_path_normalize::normalize_win_path(dir.trim())
+        .trim_end_matches('\\')
+        .to_string()
+}
+
+/// The same writer on two readings of an event.
+fn same_writer(a: &FimEvent, b: &FimEvent) -> bool {
+    a.process_pid == b.process_pid
+        && a.process_name == b.process_name
+        && a.process_path == b.process_path
+        && a.writer_inferred == b.writer_inferred
+        && a.writer_unmeasured == b.writer_unmeasured
+}
+
+/// How long the uid of an excluded event stays readable by an incremental
+/// reader ([`FimEventStore::excluded_since`]); one that reads less often
+/// keeps such events in its copy.
+const EXCLUDED_UID_TTL_MS: i64 = 600_000;
+
+/// The most excluded uids kept for incremental readers.
+const EXCLUDED_UID_MAX: usize = 8_192;
+
 pub struct FimEventStore {
     events: DashMap<String, FimEvent>,
     max_events: usize,
     retention: ChronoDuration,
     /// Unix milliseconds of the last retention sweep (see `prune_if_needed`).
     last_retention_sweep_ms: AtomicI64,
+    /// The uids [`Self::exclude_own_check_files`] removed, with when: an
+    /// incremental reader that copied an event before it was judged drops
+    /// its copy ([`Self::excluded_since`]).
+    excluded: CustomDashMap<String, DateTime<Utc>>,
+    /// Events [`Self::exclude_own_check_files`] removed since the store was
+    /// created.
+    own_check_files_excluded: AtomicU64,
 }
 
 impl FimEventStore {
@@ -150,6 +270,8 @@ impl FimEventStore {
             max_events,
             retention,
             last_retention_sweep_ms: AtomicI64::new(i64::MIN),
+            excluded: CustomDashMap::new("fim_excluded_own_check_events"),
+            own_check_files_excluded: AtomicU64::new(0),
         }
     }
 
@@ -259,6 +381,135 @@ impl FimEventStore {
 
     pub fn clear(&self) {
         self.events.clear();
+        self.excluded.clear();
+    }
+
+    /// Keep out of the store the probe files a shell this product launched
+    /// for its own checks wrote into its temp directory
+    /// (`crate::own_checks`). An event is removed when all of these hold:
+    /// - it has the shape (`shape`): a probe name directly in a resolved
+    ///   temp directory, not sensitive, a measured writer pid;
+    /// - `kernel_write` measures it now: the kernel's record of the write
+    ///   (or the delete, the rename) the event's writer came from, by the
+    ///   same pid. No record (no kernel session, a writer read from a
+    ///   holder, a record gone) keeps the event;
+    /// - `launched_at(pid, at_ms)`: at the write's kernel time the pid was a
+    ///   process recorded as launched by this product.
+    ///
+    /// Another process writing the same name, a guessed or missing writer,
+    /// a pid reused after the check's release, a write made before the check
+    /// existed, any other file the check wrote: kept. An event is judged from
+    /// [`OWN_CHECK_FILE_SETTLE_MS`] to [`OWN_CHECK_FILE_HORIZON_MS`] after it,
+    /// on every call, so a check recorded after its event (a launcher's
+    /// report on its way) is still seen, and judged again as it is at the
+    /// removal. Returns how many events it removed; their uids stay readable
+    /// by an incremental reader ([`Self::excluded_since`]).
+    pub fn exclude_own_check_files(
+        &self,
+        now: DateTime<Utc>,
+        shape: &OwnCheckFileShape,
+        kernel_write: impl Fn(&FimEvent) -> Option<KernelWrite>,
+        launched_at: impl Fn(u32, i64) -> bool,
+    ) -> usize {
+        self.prune_excluded(Utc::now());
+        if shape.is_empty() {
+            return 0;
+        }
+        // The candidates first, by shape and age, without measuring them
+        // while the store is being read.
+        let candidates: Vec<FimEvent> = self
+            .events
+            .iter()
+            .filter(|entry| {
+                let age_ms = now
+                    .signed_duration_since(entry.value().timestamp)
+                    .num_milliseconds();
+                (OWN_CHECK_FILE_SETTLE_MS..=OWN_CHECK_FILE_HORIZON_MS).contains(&age_ms)
+                    && shape.writer_of(entry.value()).is_some()
+            })
+            .map(|entry| entry.value().clone())
+            .collect();
+        let mut removed = 0;
+        for event in candidates {
+            let Some(pid) = shape.writer_of(&event) else {
+                continue;
+            };
+            let Some(write) = kernel_write(&event) else {
+                continue;
+            };
+            if write.pid != pid || !launched_at(pid, write.at_ms) {
+                continue;
+            }
+            // The event may have changed since it was read (a later lookup
+            // named another writer): removed only as it was judged.
+            let still = self.events.remove_if(&event.uid, |_, current| {
+                same_writer(current, &event) && shape.writer_of(current) == Some(pid)
+            });
+            if still.is_some() {
+                // Stamped as it is removed: a reader's cursor taken before
+                // this moment lists it.
+                self.excluded.insert(event.uid.clone(), Utc::now());
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            self.own_check_files_excluded
+                .fetch_add(removed as u64, Ordering::Relaxed);
+        }
+        removed
+    }
+
+    /// The uids [`Self::exclude_own_check_files`] removed after `since`, for
+    /// an incremental reader to drop its copies. Kept
+    /// [`EXCLUDED_UID_TTL_MS`]: a reader that reads less often keeps them.
+    pub fn excluded_since(&self, since: DateTime<Utc>) -> Vec<String> {
+        self.excluded
+            .iter()
+            .filter(|entry| *entry.value() > since)
+            .map(|entry| entry.key().clone())
+            .collect()
+    }
+
+    /// Events [`Self::exclude_own_check_files`] removed since the store was
+    /// created.
+    pub fn own_check_files_excluded(&self) -> u64 {
+        self.own_check_files_excluded.load(Ordering::Relaxed)
+    }
+
+    /// Remove, of the events with these uids (those another store kept out,
+    /// [`Self::excluded_since`]), the ones of `shape`: a probe name directly
+    /// in a resolved temp directory with a measured writer. A uid naming any
+    /// other event in this copy removes nothing, so a list cannot take from
+    /// it what the store that made the list would not have judged. Returns
+    /// how many were removed.
+    pub fn remove_excluded_events(&self, uids: &[String], shape: &OwnCheckFileShape) -> usize {
+        if shape.is_empty() {
+            return 0;
+        }
+        uids.iter()
+            .filter(|uid| {
+                self.events
+                    .remove_if(uid.as_str(), |_, event| shape.writer_of(event).is_some())
+                    .is_some()
+            })
+            .count()
+    }
+
+    fn prune_excluded(&self, now: DateTime<Utc>) {
+        let cutoff = now - ChronoDuration::milliseconds(EXCLUDED_UID_TTL_MS);
+        self.excluded.retain(|_, at| *at > cutoff);
+        let excess = self.excluded.len().saturating_sub(EXCLUDED_UID_MAX);
+        if excess > 0 {
+            let mut oldest: Vec<(DateTime<Utc>, String)> = self
+                .excluded
+                .iter()
+                .map(|entry| (*entry.value(), entry.key().clone()))
+                .collect();
+            oldest.sort_unstable();
+            for (_, uid) in oldest.into_iter().take(excess) {
+                self.excluded.remove(&uid);
+            }
+        }
     }
 
     /// Newest `timestamp` over the store, `None` when empty. One pass over
@@ -1986,5 +2237,590 @@ mod tests {
             store.latest_timestamp(),
             store.get_all_events().first().map(|e| e.timestamp)
         );
+    }
+
+    const TEMP: &str = "C:\\Users\\u\\AppData\\Local\\Temp";
+
+    /// A store event directly in the user's temp directory written by `pid`
+    /// (measured unless the flags say otherwise), `age_ms` before `now`.
+    fn own_check_event(
+        name: &str,
+        pid: Option<u32>,
+        now: DateTime<Utc>,
+        age_ms: i64,
+        event_type: FimEventType,
+    ) -> FimEvent {
+        own_check_event_at(&format!("{TEMP}\\{name}"), pid, now, age_ms, event_type)
+    }
+
+    fn own_check_event_at(
+        path: &str,
+        pid: Option<u32>,
+        now: DateTime<Utc>,
+        age_ms: i64,
+        event_type: FimEventType,
+    ) -> FimEvent {
+        let timestamp = now - ChronoDuration::milliseconds(age_ms);
+        FimEvent {
+            path: path.to_string(),
+            event_type,
+            timestamp,
+            size: Some(60),
+            hash: None,
+            process_name: pid.map(|_| "powershell.exe".to_string()),
+            process_path: pid.map(|_| {
+                "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe".to_string()
+            }),
+            process_pid: pid,
+            writer_inferred: false,
+            writer_unmeasured: false,
+            layout_hash: None,
+            parent_process_name: None,
+            parent_process_path: None,
+            is_sensitive: false,
+            labels: vec![],
+            uid: FimEvent::compute_uid(path, &event_type, &timestamp),
+            last_modified: timestamp,
+        }
+    }
+
+    const PROBE: &str = "__psscriptpolicytest_";
+
+    fn shape() -> OwnCheckFileShape {
+        OwnCheckFileShape::new(
+            &[PROBE.to_string()],
+            &[TEMP.to_string(), "C:\\Windows\\Temp\\".to_string()],
+        )
+    }
+
+    /// The kernel's record of an event as the session would give it: the
+    /// event's own writer, 5 ms before the notification.
+    fn recorded(event: &FimEvent) -> Option<KernelWrite> {
+        Some(KernelWrite {
+            pid: event.process_pid?,
+            at_ms: event.timestamp.timestamp_millis() - 5,
+        })
+    }
+
+    /// A pin the test releases by marking the process exited.
+    struct HeldPin(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+    impl crate::own_checks::ProcessPin for HeldPin {
+        fn exited(&self) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    /// A recorded check `pid` created `created_ago` before `now`, still held.
+    fn recorded_check_pid(
+        name: &str,
+        pid: u32,
+        now: DateTime<Utc>,
+        created_ago: ChronoDuration,
+    ) -> (
+        crate::own_checks::OwnChecks,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let table = crate::own_checks::OwnChecks::new(name, 8);
+        let exited = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let created_ms = (now - created_ago).timestamp_millis();
+        let created = (116_444_736_000_000_000 + created_ms * 10_000) as u64;
+        assert!(table.insert(
+            crate::own_checks::OwnCheckProcess { pid, created },
+            Box::new(HeldPin(exited.clone())),
+            false,
+            now.timestamp_millis(),
+        ));
+        (table, exited)
+    }
+
+    /// A recorded check (pid 5150) created a minute before `now`, still held.
+    fn recorded_check(
+        name: &str,
+        now: DateTime<Utc>,
+    ) -> (
+        crate::own_checks::OwnChecks,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        recorded_check_pid(name, 5150, now, ChronoDuration::minutes(1))
+    }
+
+    #[test]
+    fn a_probe_file_written_by_a_recorded_check_is_kept_out_and_counted() {
+        let now = Utc::now();
+        let store = FimEventStore::new();
+        let (checks, _) = recorded_check("test_fim_own_check_excluded", now);
+        let before = now - ChronoDuration::seconds(60);
+
+        let stub = "__PSScriptPolicyTest_qtusijtj.akh.psm1";
+        let created = own_check_event(stub, Some(5150), now, 20_000, FimEventType::Create);
+        let modified = own_check_event(stub, Some(5150), now, 19_999, FimEventType::Modify);
+        let deleted = own_check_event(stub, Some(5150), now, 19_998, FimEventType::Delete);
+        // The same name written by another process, at the same time.
+        let other = own_check_event(stub, Some(6000), now, 19_000, FimEventType::Create);
+        for event in [&created, &modified, &deleted, &other] {
+            store.insert(event.clone());
+        }
+
+        let removed = store.exclude_own_check_files(now, &shape(), recorded, |pid, at| {
+            checks.launched_at(pid, at)
+        });
+        assert_eq!(removed, 3);
+        assert_eq!(store.own_check_files_excluded(), 3);
+        let left: Vec<String> = store
+            .get_all_events()
+            .iter()
+            .map(|e| e.uid.clone())
+            .collect();
+        assert_eq!(
+            left,
+            vec![other.uid.clone()],
+            "another writer of the same name is kept"
+        );
+        let mut excluded = store.excluded_since(before);
+        excluded.sort();
+        let mut expected = vec![created.uid, modified.uid, deleted.uid];
+        expected.sort();
+        assert_eq!(excluded, expected, "an incremental reader learns what went");
+        assert!(store.excluded_since(Utc::now()).is_empty());
+
+        // A second pass finds nothing more, and the count stays.
+        assert_eq!(
+            store.exclude_own_check_files(now, &shape(), recorded, |pid, at| checks
+                .launched_at(pid, at)),
+            0
+        );
+        assert_eq!(store.own_check_files_excluded(), 3);
+    }
+
+    #[test]
+    fn a_guessed_unmeasured_or_missing_writer_is_never_excluded() {
+        let now = Utc::now();
+        let store = FimEventStore::new();
+        let (checks, _) = recorded_check("test_fim_own_check_guessed", now);
+
+        let mut guessed = own_check_event(
+            "__PSScriptPolicyTest_guess.ps1",
+            Some(5150),
+            now,
+            20_000,
+            FimEventType::Create,
+        );
+        guessed.writer_inferred = true;
+        let mut unmeasured = own_check_event(
+            "__PSScriptPolicyTest_unmeasured.ps1",
+            Some(5150),
+            now,
+            20_000,
+            FimEventType::Create,
+        );
+        unmeasured.writer_unmeasured = true;
+        let missing = own_check_event(
+            "__PSScriptPolicyTest_missing.ps1",
+            None,
+            now,
+            20_000,
+            FimEventType::Create,
+        );
+        let mut named_without_pid = own_check_event(
+            "__PSScriptPolicyTest_nopid.ps1",
+            Some(5150),
+            now,
+            20_000,
+            FimEventType::Create,
+        );
+        named_without_pid.process_pid = None;
+        // A pid without a writer's name or image.
+        let mut pid_without_name = own_check_event(
+            "__PSScriptPolicyTest_noname.ps1",
+            Some(5150),
+            now,
+            20_000,
+            FimEventType::Create,
+        );
+        pid_without_name.process_name = None;
+        pid_without_name.process_path = None;
+        for event in [
+            &guessed,
+            &unmeasured,
+            &missing,
+            &named_without_pid,
+            &pid_without_name,
+        ] {
+            store.insert(event.clone());
+        }
+        // Whatever the kernel says of them.
+        let any_record = |_: &FimEvent| {
+            Some(KernelWrite {
+                pid: 5150,
+                at_ms: now.timestamp_millis() - 20_000,
+            })
+        };
+        assert_eq!(
+            store.exclude_own_check_files(now, &shape(), any_record, |pid, at| checks
+                .launched_at(pid, at)),
+            0
+        );
+        assert_eq!(store.event_count(), 5);
+        assert_eq!(store.own_check_files_excluded(), 0);
+    }
+
+    /// A writer the kernel did not record (no session, a holder read in its
+    /// place, a record gone), or recorded as another process, keeps the
+    /// event.
+    #[test]
+    fn an_event_whose_write_the_kernel_did_not_record_by_that_pid_is_kept() {
+        let now = Utc::now();
+        let store = FimEventStore::new();
+        let (checks, _) = recorded_check("test_fim_own_check_unrecorded", now);
+        let event = own_check_event(
+            "__PSScriptPolicyTest_held.ps1",
+            Some(5150),
+            now,
+            20_000,
+            FimEventType::Create,
+        );
+        store.insert(event.clone());
+        let launched = |pid, at| checks.launched_at(pid, at);
+        assert_eq!(
+            store.exclude_own_check_files(now, &shape(), |_| None, launched),
+            0
+        );
+        let by_another = |_: &FimEvent| {
+            Some(KernelWrite {
+                pid: 6000,
+                at_ms: now.timestamp_millis() - 20_005,
+            })
+        };
+        assert_eq!(
+            store.exclude_own_check_files(now, &shape(), by_another, launched),
+            0
+        );
+        assert_eq!(store.event_count(), 1);
+        assert_eq!(
+            store.exclude_own_check_files(now, &shape(), recorded, launched),
+            1
+        );
+    }
+
+    /// The window is read at the write's kernel time: a write the kernel
+    /// recorded before the check existed, by the pid's earlier holder, is
+    /// kept even when its notification came after the check's creation.
+    #[test]
+    fn the_window_is_read_at_the_writes_kernel_time() {
+        let now = Utc::now();
+        let store = FimEventStore::new();
+        let (checks, _) = recorded_check_pid(
+            "test_fim_own_check_kernel_time",
+            77,
+            now,
+            ChronoDuration::seconds(25),
+        );
+        // Notified 20 s ago, the check created 25 s ago: inside the window
+        // by the notification's time.
+        let event = own_check_event(
+            "__PSScriptPolicyTest_early.ps1",
+            Some(77),
+            now,
+            20_000,
+            FimEventType::Create,
+        );
+        store.insert(event);
+        let before_the_check = |_: &FimEvent| {
+            Some(KernelWrite {
+                pid: 77,
+                at_ms: now.timestamp_millis() - 25_500,
+            })
+        };
+        let launched = |pid, at| checks.launched_at(pid, at);
+        assert_eq!(
+            store.exclude_own_check_files(now, &shape(), before_the_check, launched),
+            0
+        );
+        assert_eq!(store.event_count(), 1);
+    }
+
+    #[test]
+    fn a_pid_reused_after_the_check_was_released_is_kept() {
+        let now = Utc::now();
+        let store = FimEventStore::new();
+        let (checks, exited) = recorded_check("test_fim_own_check_reuse", now);
+
+        // The check exited 50 s ago and its handle was released 20 s ago.
+        exited.store(true, Ordering::SeqCst);
+        let exit_seen = now - ChronoDuration::seconds(50);
+        checks.maintain(exit_seen.timestamp_millis());
+        let released = exit_seen
+            + ChronoDuration::milliseconds(crate::own_checks::PIN_AFTER_EXIT.as_millis() as i64);
+        checks.maintain(released.timestamp_millis());
+
+        // Written by the check before the release: its own.
+        let own = own_check_event(
+            "__PSScriptPolicyTest_own.ps1",
+            Some(5150),
+            now,
+            25_000,
+            FimEventType::Create,
+        );
+        // The same pid after the release: another process that got it.
+        let reused = own_check_event(
+            "__PSScriptPolicyTest_reused.ps1",
+            Some(5150),
+            now,
+            15_000,
+            FimEventType::Create,
+        );
+        store.insert(own.clone());
+        store.insert(reused.clone());
+        assert_eq!(
+            store.exclude_own_check_files(now, &shape(), recorded, |pid, at| checks
+                .launched_at(pid, at)),
+            1
+        );
+        let left: Vec<String> = store
+            .get_all_events()
+            .iter()
+            .map(|e| e.uid.clone())
+            .collect();
+        assert_eq!(left, vec![reused.uid]);
+    }
+
+    /// Only a name starting with a probe prefix, directly in a resolved temp
+    /// directory, is judged: a prefix elsewhere in the name, a probe-named
+    /// directory, a subdirectory of a temp directory, any other directory
+    /// named `temp`, a sensitive file, are kept. Separators and case do not
+    /// matter.
+    #[test]
+    fn only_a_probe_name_directly_in_a_resolved_temp_directory_is_judged() {
+        let now = Utc::now();
+        let store = FimEventStore::new();
+        let (checks, _) = recorded_check("test_fim_own_check_shape", now);
+        let at =
+            |path: &str| own_check_event_at(path, Some(5150), now, 20_000, FimEventType::Create);
+        let kept = [
+            at(&format!("{TEMP}\\report.txt")),
+            at(&format!("{TEMP}\\x__PSScriptPolicyTest_a.ps1")),
+            at(&format!("{TEMP}\\__PSScriptPolicyTest_dir\\payload.ps1")),
+            at(&format!("{TEMP}\\sub\\__PSScriptPolicyTest_nested.ps1")),
+            at("C:\\Users\\u\\Projects\\temp\\__PSScriptPolicyTest_proj.ps1"),
+            at("C:\\Users\\u\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\__PSScriptPolicyTest_x.ps1"),
+            {
+                let mut sensitive = at(&format!("{TEMP}\\__PSScriptPolicyTest_s.ps1"));
+                sensitive.is_sensitive = true;
+                sensitive
+            },
+        ];
+        let judged = [
+            at("c:/users/U/appdata/local/TEMP/__PSSCRIPTPOLICYTEST_UP.PSM1"),
+            at("C:\\Windows\\Temp\\__PSScriptPolicyTest_system.ps1"),
+        ];
+        for event in kept.iter().chain(judged.iter()) {
+            store.insert(event.clone());
+        }
+        let launched = |pid, at| checks.launched_at(pid, at);
+        assert_eq!(
+            store.exclude_own_check_files(now, &shape(), recorded, launched),
+            judged.len()
+        );
+        assert_eq!(store.event_count(), kept.len());
+        let empty = OwnCheckFileShape::new(&[], &[TEMP.to_string()]);
+        assert!(empty.is_empty());
+        let no_dirs = OwnCheckFileShape::new(&["  ".to_string(), PROBE.to_string()], &[]);
+        assert!(no_dirs.is_empty());
+    }
+
+    /// An event is judged once its writer settled and only while the
+    /// kernel tables still hold its record: too young waits, older than the
+    /// horizon is kept, even inside a recorded check's window.
+    #[test]
+    fn only_a_settled_event_within_the_horizon_is_judged() {
+        let now = Utc::now();
+        let store = FimEventStore::new();
+        let (checks, _) = recorded_check_pid(
+            "test_fim_own_check_ages",
+            5150,
+            now,
+            ChronoDuration::minutes(2),
+        );
+        let young = own_check_event(
+            "__PSScriptPolicyTest_young.ps1",
+            Some(5150),
+            now,
+            OWN_CHECK_FILE_SETTLE_MS - 1,
+            FimEventType::Create,
+        );
+        let old = own_check_event(
+            "__PSScriptPolicyTest_old.ps1",
+            Some(5150),
+            now,
+            OWN_CHECK_FILE_HORIZON_MS + 1,
+            FimEventType::Create,
+        );
+        let settled = own_check_event(
+            "__PSScriptPolicyTest_settled.ps1",
+            Some(5150),
+            now,
+            OWN_CHECK_FILE_SETTLE_MS,
+            FimEventType::Modify,
+        );
+        for event in [&young, &old, &settled] {
+            store.insert(event.clone());
+        }
+        let launched = |pid, at| checks.launched_at(pid, at);
+        assert_eq!(
+            store.exclude_own_check_files(now, &shape(), recorded, launched),
+            1
+        );
+        assert!(store.events_by_uids(&[settled.uid.clone()]).is_empty());
+        assert_eq!(store.event_count(), 2, "the young and the old are kept");
+        // Settled now; the old one stays kept.
+        let later = now + ChronoDuration::seconds(5);
+        assert_eq!(
+            store.exclude_own_check_files(later, &shape(), recorded, launched),
+            1
+        );
+        assert!(store.events_by_uids(&[young.uid]).is_empty());
+        assert_eq!(store.events_by_uids(&[old.uid]).len(), 1);
+    }
+
+    /// An event whose writer changed between its reading and its removal is
+    /// removed only as it was judged: a later lookup that named another
+    /// process keeps it.
+    #[test]
+    fn an_event_whose_writer_changed_before_its_removal_is_kept() {
+        let now = Utc::now();
+        let store = std::sync::Arc::new(FimEventStore::new());
+        let (checks, _) = recorded_check("test_fim_own_check_changed", now);
+        let event = own_check_event(
+            "__PSScriptPolicyTest_changed.ps1",
+            Some(5150),
+            now,
+            20_000,
+            FimEventType::Create,
+        );
+        store.insert(event.clone());
+        let writer_changes = {
+            let store = store.clone();
+            let uid = event.uid.clone();
+            move |pid: u32, at: i64| {
+                store.supersede_actor(
+                    &uid,
+                    "other.exe".to_string(),
+                    "C:\\Users\\u\\other.exe".to_string(),
+                    6000,
+                );
+                checks.launched_at(pid, at)
+            }
+        };
+        assert_eq!(
+            store.exclude_own_check_files(now, &shape(), recorded, writer_changes),
+            0
+        );
+        let left = store.events_by_uids(&[event.uid]);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].process_pid, Some(6000));
+    }
+
+    /// A pid of 0 is no writer, whatever the table and the record say.
+    #[test]
+    fn a_zero_pid_is_never_excluded() {
+        let now = Utc::now();
+        let store = FimEventStore::new();
+        let (checks, _) = recorded_check_pid(
+            "test_fim_own_check_zero",
+            0,
+            now,
+            ChronoDuration::minutes(1),
+        );
+        let event = own_check_event(
+            "__PSScriptPolicyTest_zero.ps1",
+            Some(0),
+            now,
+            20_000,
+            FimEventType::Create,
+        );
+        store.insert(event);
+        assert_eq!(
+            store.exclude_own_check_files(now, &shape(), recorded, |pid, at| checks
+                .launched_at(pid, at)),
+            0
+        );
+        assert_eq!(store.event_count(), 1);
+    }
+
+    /// A copy drops, of the uids another store kept out, only the events of
+    /// the shape that store judges; any other uid removes nothing. The uids
+    /// expire, and a clear forgets them.
+    #[test]
+    fn a_copy_drops_only_what_its_source_could_have_excluded() {
+        let now = Utc::now();
+        let source = FimEventStore::new();
+        let copy = FimEventStore::new();
+        let (checks, _) = recorded_check("test_fim_own_check_copy", now);
+        let stub = own_check_event(
+            "__PSScriptPolicyTest_copy.ps1",
+            Some(5150),
+            now,
+            20_000,
+            FimEventType::Create,
+        );
+        let kept = own_check_event("kept.txt", Some(5150), now, 20_000, FimEventType::Create);
+        for event in [&stub, &kept] {
+            source.insert(event.clone());
+            copy.insert(event.clone());
+        }
+        let cursor = now - ChronoDuration::seconds(1);
+        assert_eq!(
+            source.exclude_own_check_files(now, &shape(), recorded, |pid, at| checks
+                .launched_at(pid, at)),
+            1
+        );
+        let gone = source.excluded_since(cursor);
+        assert_eq!(copy.remove_excluded_events(&gone, &shape()), 1);
+        assert_eq!(copy.event_count(), 1);
+        assert_eq!(copy.remove_excluded_events(&gone, &shape()), 0);
+        // A list naming another event, or an empty shape, removes nothing.
+        assert_eq!(
+            copy.remove_excluded_events(&[kept.uid.clone()], &shape()),
+            0
+        );
+        assert_eq!(
+            copy.remove_excluded_events(&[kept.uid.clone()], &OwnCheckFileShape::default()),
+            0
+        );
+        assert_eq!(copy.event_count(), 1);
+
+        // The uids expire, and a clear forgets them.
+        let later = Utc::now() + ChronoDuration::milliseconds(EXCLUDED_UID_TTL_MS + 60_000);
+        source.prune_excluded(later);
+        assert!(source.excluded_since(cursor).is_empty());
+        source.excluded.insert("x".to_string(), now);
+        source.clear();
+        assert!(source.excluded_since(cursor).is_empty());
+    }
+
+    /// An exclusion is stamped when it is made: a reader whose cursor was
+    /// taken just before lists it.
+    #[test]
+    fn an_exclusion_is_stamped_when_it_is_made() {
+        let now = Utc::now() - ChronoDuration::seconds(30);
+        let store = FimEventStore::new();
+        let (checks, _) = recorded_check("test_fim_own_check_stamp", now);
+        let stub = own_check_event(
+            "__PSScriptPolicyTest_stamp.ps1",
+            Some(5150),
+            now,
+            20_000,
+            FimEventType::Create,
+        );
+        store.insert(stub.clone());
+        // A reader's cursor taken after the pass read its clock.
+        let cursor = Utc::now();
+        assert_eq!(
+            store.exclude_own_check_files(now, &shape(), recorded, |pid, at| checks
+                .launched_at(pid, at)),
+            1
+        );
+        assert_eq!(store.excluded_since(cursor), vec![stub.uid]);
     }
 }

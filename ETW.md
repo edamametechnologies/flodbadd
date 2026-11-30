@@ -411,6 +411,66 @@ the sensors only (see "5. The store-writer record"), and `false` when no roots
 are installed, which is the "FIM is not running, nothing will ever read this
 table" case.
 
+#### The probe files of the product's own checks
+
+A Windows PowerShell host writes small probe files into its temp directory
+for its own script policy test and deletes them at once: about ten file
+events per shell on the host measured. A product that runs its posture checks
+in PowerShell every few minutes fills the 10,000-event store with them, and
+the store then holds a few hours. The file monitor keeps such files out of its
+store when, and only when, the kernel session recorded their write by a
+process the product launched for its own checks. The name decides nothing on
+its own: any process can write a file with that name.
+
+| Step | What is measured | Where |
+|---|---|---|
+| The launcher records each check it starts | The child's pid and the kernel's creation time of its process object, read through the launcher's own handle to the child (not reaped yet), duplicated with query and synchronize rights | `own_checks::record_launched` |
+| A process of the product that runs the monitor but did not launch the check takes it over, on its own measurements | It opens the reported pid and keeps it only when all of these hold: the kernel gives the reported creation time (a pid given to another process since does not match); the image of that process object is the shell the product launches its checks with (the caller's: Windows PowerShell under System32); the kernel's process-start record of it, in this process's event stream, is the record of that image (not one an earlier holder of the pid left with the same start) and names a creator verified as the creating process (not a parent given at creation); that creator is this process, or a process the caller admits by its image (the product's installed image, named by the caller's data below the machine's Program Files directory, signed by the same signer as the judging process's own image) read through a handle to the process holding the creator's pid and created no later than the check. A start record not delivered yet leaves the report pending; anything else unmeasured refuses | `own_checks::adopt_reported_with`, `own_check_verdict`, `own_checks::creator_from_record`, `process_events::exec_record` |
+| The recording process holds the child's process object | Until 30 s after it saw the child exit (`own_checks::PIN_AFTER_EXIT`); Windows does not give the pid of a process object to another process while a handle to it is open | `own_checks::maintain` |
+| An event is judged once its writer settled, while its write record is there | From 10 s after it (`fim_events::OWN_CHECK_FILE_SETTLE_MS`: the last deferred lookup at 8 s and the session's 2 s delivery slack) to 30 s after it (`OWN_CHECK_FILE_HORIZON_MS`, the tables' TTL), both asserted in `fim.rs`, once a second by the attribution worker, and only while the ETW session runs | `FimEventStore::exclude_own_check_files` |
+| What is removed | A file named with one of the prefixes the caller gives (`FimConfig::own_check_file_prefixes`), directly in one of the temp directories the caller resolved (`FimConfig::own_check_temp_dirs`: the user profile's, the system's, the process's own), not sensitive, whose writer is a measured pid; measured again from the session's tables, the record of its write (or delete, rename) nearest before it is by that pid, at a kernel time between the check's creation and the release of the handle that held it | `fim_events::OwnCheckFileShape`, `KernelWrite`, `own_checks::launched_at` |
+| What a reader sees | The removals counted (`FimEventStore::own_check_files_excluded`) and the removed uids kept 10 min, stamped as they are removed, for an incremental reader that copied an event before it was judged (`FimEventStore::excluded_since`). A copy removes only the events of the same shape (`FimEventStore::remove_excluded_events`): a list naming any other event removes nothing | `fim_events.rs` |
+
+Kept:
+- an event whose writer is a guess or unmeasured;
+- an event whose write the session did not record by that pid: no session,
+  a writer read from a holder of the file, a record gone;
+- the same name written by any other process;
+- a write the kernel recorded before the check existed, or after the handle
+  that held it was released (the pid may belong to another process by then);
+- any other file the check writes, and a probe-named file in any directory
+  other than a resolved temp directory;
+- an event judged more than 30 s after it.
+
+A judging process whose own image carries no verified signer admits no
+creator but itself: every check another process launched is refused, and its
+probe files stay in the store. The caller counts those refusals and says so
+in its status (the helper's
+`edamame_foundation::fim_support::OwnCheckAdoptionStatus`, and the file
+monitor's coverage row in the core), and logs the first one. The helper's image must
+therefore be signed in release builds, with the application's signer.
+
+A child of a check is not a check: only the process the launcher started is
+recorded. The prefixes come from the caller's data (the detector params'
+runtime probe file names); they only narrow what a recorded process may keep
+out of the store.
+
+What stays trusted is what runs inside a recorded check or inside the
+process that launched it: code a check's shell loads, or code placed in the
+launcher, can write probe-named files directly in a temp directory and have
+them kept out. Nothing else it writes is kept out. The easiest way in needs
+no injection: the product's business-rules check runs, as a recorded check,
+the command named by the `EDAMAME_BUSINESS_RULES_CMD` environment variable
+the application reads at run time, so a process that can set the user's
+environment gets its own script run as a recorded check. Every reader of the store
+loses those events, not only the tampering check that ignores such names
+anyway: a reader that would tie a probe-named temp file to a process's
+session (a hand-off between two processes, a file with secret content) no
+longer sees it.
+
+macOS and Linux record nothing, so nothing is kept out there; the prefixes
+are the same on every platform.
+
 ### 3. The process-events ring
 
 Windows pushes four of the six `ProcessEventKind` variants into the bounded
@@ -1169,6 +1229,41 @@ record's prune, which walked every file it held every thousand operations,
 and the rest to recording each operation (decoding reads, queries and
 controls, normalizing the path, the record's map). The prune now runs every
 five seconds.
+
+### 2026-11-29 -- a reported check is taken over on its identity; each removal measured again
+
+A third pass (2026-11-29) reads the creator only from the start record of
+the shell's own image: a record an earlier holder of the pid left, carrying
+the shell's start, names that holder's creator and is refused. The images the
+helper admits as the product's come from their own params key
+(`own_check_creator_images`: names, and prefixes below the machine's Program
+Files directory, which the helper resolves from its known folder), no longer
+from lists another reader relaxes on. A helper whose own image is unsigned
+refuses every report, counts the refusals and says so in its status.
+
+The first version took over any live process a client of the monitoring
+process named by pid and creation time, and judged a removal on the
+notification's time and on a writer that could come from a holder of the
+file. Now a reported check is taken over only when the monitoring process
+measures it as the product's shell created by a verified creator that is
+itself or the installed product (`own_checks::adopt_reported_with`); every
+removal is measured again from the session's tables, at the write's kernel
+time, while the session runs; the file must lie directly in a resolved temp
+directory; the exclusions are stamped as they are made; and a copy removes
+only the events of the shape the monitor judges.
+
+### 2026-11-28 -- the probe files of the product's own checks stay out of the store
+
+A Windows host running the product's posture checks every five minutes kept
+about two thirds of its 10,000-event store as PowerShell's policy-test probe
+files (6,724 of 9,859 events, from about 600 shells, over 3.8 hours). The
+launcher now records each check from its own handle (`own_checks`), the
+process that runs the monitor takes over the checks another process of the
+product launched only after reading the same creation time from the kernel,
+and the store removes a probe file whose measured writer was a recorded check
+at the event's time (`FimEventStore::exclude_own_check_files`), counted and
+listed for incremental readers. The section "The probe files of the product's
+own checks" above describes the rule.
 
 ## Privilege, deployment and failure modes
 

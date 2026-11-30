@@ -256,6 +256,19 @@ pub struct FimConfig {
     /// temp, sensitive or operator root, so another file monitor on the host
     /// drops its events. `None`: delivery is not probed.
     pub delivery_probe_dir: Option<PathBuf>,
+    /// File name prefixes of the probe files a shell writes into its temp
+    /// directory for its own use (the caller's data: the detector params'
+    /// runtime probe file names). Such a file directly in one of
+    /// [`Self::own_check_temp_dirs`], whose write the kernel session
+    /// recorded by a process this product launched for its own checks
+    /// ([`crate::own_checks`]), is kept out of the store
+    /// ([`FimEventStore::exclude_own_check_files`]). Used on Windows only,
+    /// where those processes are recorded. Empty: nothing is kept out.
+    pub own_check_file_prefixes: Vec<String>,
+    /// The resolved temp directories those probe files are judged in (the
+    /// caller's: the user profile's, the system's, the process's own).
+    /// Empty: nothing is kept out.
+    pub own_check_temp_dirs: Vec<PathBuf>,
 }
 
 impl Default for FimConfig {
@@ -265,6 +278,8 @@ impl Default for FimConfig {
             layout_hash_scope: None,
             recursive: true,
             delivery_probe_dir: None,
+            own_check_file_prefixes: Vec::new(),
+            own_check_temp_dirs: Vec::new(),
         }
     }
 }
@@ -418,6 +433,83 @@ fn layout_hash_budget(scope: &FimLayoutHashScope) -> std::time::Duration {
 #[cfg(any(target_os = "windows", test))]
 static LAYOUT_HASH_SCOPE: arc_swap::ArcSwapOption<FimLayoutHashScope> =
     arc_swap::ArcSwapOption::const_empty();
+
+/// The probe files the running watcher keeps out of its store
+/// ([`FimConfig::own_check_file_prefixes`], [`FimConfig::own_check_temp_dirs`]),
+/// replaced whole when a watcher starts (Windows only).
+#[cfg(target_os = "windows")]
+static OWN_CHECK_FILE_SHAPE: arc_swap::ArcSwapOption<crate::fim_events::OwnCheckFileShape> =
+    arc_swap::ArcSwapOption::const_empty();
+
+/// How often the attribution worker keeps the recorded checks' probe files
+/// out of the store ([`exclude_own_check_files`]).
+#[cfg(target_os = "windows")]
+const OWN_CHECK_FILE_PASS_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
+
+// An event is judged once its writer has settled: after the last deferred
+// lookup and the time the session takes to deliver an operation.
+#[cfg(any(target_os = "windows", test))]
+const _: () = assert!(
+    crate::fim_events::OWN_CHECK_FILE_SETTLE_MS as u64
+        >= FIM_ATTRIBUTION_RETRY_DELAYS_MS[FIM_ATTRIBUTION_RETRY_DELAYS_MS.len() - 1]
+            + crate::etw_fileio_payload::SESSION_DELIVERY_SLACK_MS
+);
+
+// A recorded check answers for every event still judged: it is kept after
+// its release longer than the oldest event judged.
+#[cfg(any(target_os = "windows", test))]
+const _: () = assert!(
+    crate::own_checks::RETENTION_AFTER_RELEASE.as_millis()
+        > crate::fim_events::OWN_CHECK_FILE_HORIZON_MS as u128
+);
+
+// An event is judged only while the kernel tables still hold its record.
+#[cfg(any(target_os = "windows", test))]
+const _: () = assert!(
+    crate::fim_events::OWN_CHECK_FILE_HORIZON_MS as u64
+        <= crate::l7_etw::ETW_FILE_TABLE_TTL_SECS * 1_000
+);
+
+/// Keep the probe files of the checks this product launched out of `store`
+/// (Windows): one pass of [`FimEventStore::exclude_own_check_files`] with
+/// the running watcher's shape and the recorded checks, each event measured
+/// again from the kernel session's tables (its write, or its delete or
+/// rename, nearest before it). Nothing is judged while the session does not
+/// run: a writer read from a holder of the file is never enough.
+#[cfg(target_os = "windows")]
+fn exclude_own_check_files(store: &FimEventStore) {
+    crate::own_checks::maintain();
+    if !crate::l7_etw::is_available() {
+        return;
+    }
+    let Some(shape) = OWN_CHECK_FILE_SHAPE.load_full() else {
+        return;
+    };
+    let kernel_write = |event: &FimEvent| {
+        etw_table_actor(
+            &event.path,
+            AttributionKind::of(event.event_type),
+            event_time_ms(event.timestamp),
+        )
+        .and_then(|actor| {
+            Some(crate::fim_events::KernelWrite {
+                pid: actor.pid,
+                at_ms: i64::try_from(actor.at_ms).ok()?,
+            })
+        })
+    };
+    let removed = store.exclude_own_check_files(
+        Utc::now(),
+        &shape,
+        kernel_write,
+        crate::own_checks::launched_at,
+    );
+    if removed > 0 {
+        debug!(
+            "FIM: kept {removed} probe file event(s) of this product's own checks out of the store"
+        );
+    }
+}
 
 /// blake3 of `path` (the digest of the sensitive-file hash), read in chunks
 /// and bounded by `max_bytes`: `None` when the file is missing, unreadable,
@@ -686,6 +778,19 @@ impl FimWatcher {
         // The layout hash scope describes a Windows layout: taken there only.
         #[cfg(target_os = "windows")]
         LAYOUT_HASH_SCOPE.store(config.layout_hash_scope.clone().map(Arc::new));
+        #[cfg(target_os = "windows")]
+        OWN_CHECK_FILE_SHAPE.store({
+            let temp_dirs: Vec<String> = config
+                .own_check_temp_dirs
+                .iter()
+                .map(|dir| dir.to_string_lossy().to_string())
+                .collect();
+            let shape = crate::fim_events::OwnCheckFileShape::new(
+                &config.own_check_file_prefixes,
+                &temp_dirs,
+            );
+            (!shape.is_empty()).then(|| Arc::new(shape))
+        });
 
         let paths = roots.all();
         // The store roots no watch root covers: given to the sensors and to
@@ -2740,7 +2845,14 @@ fn spawn_fim_attribution_worker(
         .name("fim-attribution-worker".into())
         .spawn(move || {
             let mut pending = DeferredQueue::new(FIM_ATTRIBUTION_PENDING_MAX);
+            let mut last_own_check_pass = std::time::Instant::now();
             while running.load(Ordering::SeqCst) {
+                // The recorded checks' probe files, once a second, ahead of
+                // the lookups so a busy queue does not hold the pass back.
+                if last_own_check_pass.elapsed() >= OWN_CHECK_FILE_PASS_PERIOD {
+                    last_own_check_pass = std::time::Instant::now();
+                    exclude_own_check_files(&store);
+                }
                 // What the notify thread queued, the sensitive channel first.
                 while let Ok(work) = sensitive_rx.try_recv() {
                     pending.push(work);
@@ -7746,5 +7858,636 @@ mod layout_hash_tests {
         watcher.stop();
         assert!(handled.hash.is_none(), "hashed off Windows");
         assert!(handled.layout_hash.is_none(), "measured off Windows");
+    }
+}
+
+/// The probe files of this product's own checks against the kernel session
+/// (Windows, the ETW session: run as Administrator with `--ignored`).
+#[cfg(all(test, target_os = "windows", feature = "etw"))]
+mod own_check_file_tests {
+    use super::*;
+    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::process::CommandExt;
+    use std::time::{Duration, Instant};
+
+    fn powershell(temp: &Path, script: &str) -> std::process::Child {
+        std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .env("TEMP", temp)
+            .env("TMP", temp)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn powershell")
+    }
+
+    fn describe(event: &FimEvent) -> String {
+        format!(
+            "{} {} pid={:?} name={:?} inferred={} unmeasured={}",
+            event.event_type,
+            event.path.rsplit(['/', '\\']).next().unwrap_or_default(),
+            event.process_pid,
+            event.process_name,
+            event.writer_inferred,
+            event.writer_unmeasured
+        )
+    }
+
+    /// A PowerShell launched and recorded as this product's check writes a
+    /// file of the probe shape into its temp directory (and the shell's own
+    /// policy-test files land there too): all kept out of the store, counted.
+    /// A PowerShell nobody recorded writes a file of the same shape there,
+    /// and another process writes the check's file name again afterwards:
+    /// both kept, with their measured writers.
+    #[test]
+    #[ignore = "needs the ETW kernel session (Administrator)"]
+    #[serial_test::serial(store_writers)]
+    fn a_recorded_checks_probe_files_stay_out_and_another_writers_are_kept() {
+        assert!(
+            crate::l7_etw::is_available(),
+            "the ETW session is not running"
+        );
+        std::thread::sleep(Duration::from_secs(3));
+        let temp = tempfile::Builder::new()
+            .prefix("edamame_own_check_")
+            .tempdir()
+            .expect("temp dir");
+        let dir = temp.path().to_path_buf();
+        let config = FimConfig {
+            own_check_file_prefixes: vec!["__PSScriptPolicyTest_".to_string()],
+            own_check_temp_dirs: vec![dir.clone()],
+            ..FimConfig::default()
+        };
+        let watcher = FimWatcher::start(vec![dir.clone()], config).expect("start watcher");
+        std::thread::sleep(Duration::from_secs(2));
+        let store = watcher.store_arc();
+        let name = "__PSScriptPolicyTest_ownchk.w4t.ps1";
+
+        // The check: recorded from the launcher's handle, as `run_cli` does.
+        let mut check = powershell(
+            &dir,
+            &format!(
+                "Set-Content -Path (Join-Path $env:TEMP '{name}') -Value 'probe'; \
+                 Start-Sleep -Milliseconds 300; \
+                 Remove-Item -Path (Join-Path $env:TEMP '{name}')"
+            ),
+        );
+        let recorded = crate::own_checks::record_launched(check.as_raw_handle())
+            .expect("the check is recorded");
+        assert_eq!(recorded.pid, check.id());
+        check.wait().expect("the check ran");
+        // The check's own events come before the next process starts; the
+        // other writer's after it started.
+        std::thread::sleep(Duration::from_millis(500));
+        let check_done = Utc::now();
+
+        // A PowerShell nobody recorded, then another process writing the
+        // check's file name again.
+        let stranger_name = "__PSScriptPolicyTest_stranger.w4t.ps1";
+        let mut stranger = powershell(
+            &dir,
+            &format!("Set-Content -Path (Join-Path $env:TEMP '{stranger_name}') -Value 'probe'"),
+        );
+        let stranger_pid = stranger.id();
+        stranger.wait().expect("the stranger ran");
+        let target = dir.join(name);
+        let writer_started = Utc::now();
+        // The command line as cmd reads it: Rust's quoting of a single
+        // argument escapes the quotes with backslashes, which cmd keeps.
+        let mut writer = std::process::Command::new("cmd")
+            .raw_arg(format!("/c echo other> \"{}\"", target.display()))
+            .spawn()
+            .expect("spawn the other writer");
+        let writer_pid = writer.id();
+        writer.wait().expect("the other writer ran");
+
+        let deadline = Instant::now() + Duration::from_secs(45);
+        let (mut own_left, mut others) = (Vec::new(), Vec::new());
+        // Every event as last seen, so the ones kept out can be named.
+        let mut seen: std::collections::HashMap<String, FimEvent> = Default::default();
+        while Instant::now() < deadline {
+            std::thread::sleep(Duration::from_secs(1));
+            let events = store.get_all_events();
+            for event in &events {
+                seen.insert(event.uid.clone(), event.clone());
+            }
+            // The check's own writes, by their time (the store may name the
+            // check as the writer of the other writer's first events: the
+            // previous record answers until the new one is delivered).
+            own_left = events
+                .iter()
+                .filter(|event| {
+                    event.process_pid == Some(recorded.pid) && event.timestamp < check_done
+                })
+                .cloned()
+                .collect();
+            others = events
+                .iter()
+                .filter(|event| {
+                    !event.writer_inferred
+                        && (event.timestamp >= writer_started
+                            || event.process_pid == Some(stranger_pid))
+                })
+                .cloned()
+                .collect();
+            let settled = events.iter().all(|event| {
+                Utc::now()
+                    .signed_duration_since(event.timestamp)
+                    .num_milliseconds()
+                    > crate::fim_events::OWN_CHECK_FILE_SETTLE_MS + 2_000
+            });
+            if settled && own_left.is_empty() && store.own_check_files_excluded() > 0 {
+                break;
+            }
+        }
+        let events = store.get_all_events();
+        let excluded = store.own_check_files_excluded();
+        let excluded_uids = store.excluded_since(Utc::now() - chrono::Duration::minutes(5));
+        watcher.stop();
+        println!(
+            "OWN_CHECK recorded pid={} stranger pid={} writer pid={} excluded={}",
+            recorded.pid, stranger_pid, writer_pid, excluded
+        );
+        for event in &events {
+            println!("OWN_CHECK kept {}", describe(event));
+        }
+        for uid in &excluded_uids {
+            match seen.get(uid) {
+                Some(event) => println!("OWN_CHECK excluded {}", describe(event)),
+                None => println!("OWN_CHECK excluded {uid} (never seen by the poll)"),
+            }
+        }
+
+        assert!(
+            own_left.is_empty(),
+            "the check's files stayed: {own_left:?}"
+        );
+        assert_eq!(excluded_uids.len() as u64, excluded);
+        // Every event kept out was, as last seen, the recorded check's,
+        // written while it ran; never another process's, never a write after.
+        for uid in &excluded_uids {
+            if let Some(event) = seen.get(uid) {
+                if let Some(pid) = event.process_pid {
+                    assert_eq!(pid, recorded.pid, "kept out another writer's event");
+                }
+                assert!(
+                    event.timestamp < check_done,
+                    "kept out a later write: {event:?}"
+                );
+            }
+        }
+        assert!(
+            excluded >= 2,
+            "the check's create and delete at least: {excluded}"
+        );
+        // The other writer's events of the same name are all kept, whatever
+        // writer the store gave them.
+        assert!(
+            others
+                .iter()
+                .any(|event| event.timestamp >= writer_started && event.path.ends_with(name)),
+            "the other writer of the same name is kept"
+        );
+        for event in events
+            .iter()
+            .filter(|event| event.timestamp >= writer_started)
+        {
+            println!("OWN_CHECK after the check {}", describe(event));
+        }
+        assert!(
+            others
+                .iter()
+                .any(|event| event.process_pid == Some(stranger_pid)
+                    && event.path.ends_with(stranger_name)),
+            "a PowerShell nobody recorded keeps its file of the same shape, measured"
+        );
+    }
+
+    fn shell() -> String {
+        std::path::Path::new(&std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()))
+            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
+            .to_string_lossy()
+            .to_string()
+    }
+
+    /// Adopt `process` once its creation record has arrived (up to 15 s).
+    fn adopt_settled(
+        process: crate::own_checks::OwnCheckProcess,
+        creator_admitted: impl Fn(&str) -> bool,
+    ) -> crate::own_checks::OwnCheckAdoption {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let adoption =
+                crate::own_checks::adopt_reported_with(&[process], &shell(), &creator_admitted);
+            if adoption.pending.is_empty() || Instant::now() > deadline {
+                return adoption;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+
+    /// A report is taken over only for the Windows PowerShell image whose
+    /// verified creator is this process or one admitted by its measured
+    /// image: a command shell, this test binary itself, and a PowerShell a
+    /// command shell launched (unless that creator is admitted) are refused.
+    #[test]
+    #[ignore = "needs the ETW kernel session (Administrator)"]
+    #[serial_test::serial(store_writers)]
+    fn a_report_is_adopted_only_for_the_shell_from_an_admitted_creator() {
+        assert!(
+            crate::l7_etw::is_available(),
+            "the ETW session is not running"
+        );
+        std::thread::sleep(Duration::from_secs(3));
+        let never = |_: &str| false;
+
+        // The shell, launched by this process: adopted.
+        let mut own_shell = std::process::Command::new(shell())
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Sleep -Seconds 8",
+            ])
+            .spawn()
+            .expect("spawn powershell");
+        let own_report =
+            crate::own_checks::record_launched(own_shell.as_raw_handle()).expect("recorded");
+        let adoption = adopt_settled(own_report, never);
+        println!(
+            "OWN_CHECK_ADOPT own shell pid={} {adoption:?}",
+            own_report.pid
+        );
+        assert_eq!((adoption.adopted, adoption.refused), (1, 0));
+
+        // A command shell this process launched: refused on its image.
+        let mut cmd = std::process::Command::new("cmd")
+            .args(["/c", "ping", "-n", "6", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn cmd");
+        let cmd_report = crate::own_checks::record_launched(cmd.as_raw_handle()).expect("recorded");
+        let adoption = adopt_settled(cmd_report, |_| true);
+        println!("OWN_CHECK_ADOPT cmd pid={} {adoption:?}", cmd_report.pid);
+        assert_eq!((adoption.adopted, adoption.refused), (0, 1));
+
+        // This test binary itself: refused on its image.
+        let own = crate::own_checks::OwnCheckProcess {
+            pid: std::process::id(),
+            created: crate::own_checks::created_of_pid(std::process::id()).expect("own creation"),
+        };
+        let adoption = adopt_settled(own, |_| true);
+        println!("OWN_CHECK_ADOPT self pid={} {adoption:?}", own.pid);
+        assert_eq!((adoption.adopted, adoption.refused), (0, 1));
+
+        // The shell, launched by a command shell: its creator measured as
+        // that command shell, refused unless admitted.
+        let mut launcher = std::process::Command::new("cmd")
+            .raw_arg(format!(
+                "/c \"\"{}\" -NoProfile -NonInteractive -Command Start-Sleep -Seconds 8\"",
+                shell()
+            ))
+            .spawn()
+            .expect("spawn cmd launching powershell");
+        let launcher_pid = launcher.id();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let grandchild = loop {
+            let found =
+                crate::process_events::recent(crate::process_events::PROCESS_EVENT_RING_MAX)
+                    .into_iter()
+                    .rev()
+                    .find(|event| {
+                        event.kind == crate::process_events::ProcessEventKind::Exec
+                            && event.ppid == Some(launcher_pid)
+                            && event.process_name.eq_ignore_ascii_case("powershell.exe")
+                    });
+            if let Some(found) = found {
+                break found.pid;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the launched shell was not recorded"
+            );
+            std::thread::sleep(Duration::from_millis(300));
+        };
+        let grandchild_report = crate::own_checks::OwnCheckProcess {
+            pid: grandchild,
+            created: crate::own_checks::created_of_pid(grandchild).expect("its creation"),
+        };
+        let refused = adopt_settled(grandchild_report, never);
+        println!("OWN_CHECK_ADOPT shell from cmd pid={grandchild} not admitted {refused:?}");
+        assert_eq!((refused.adopted, refused.refused), (0, 1));
+        let admitted = adopt_settled(grandchild_report, |image| {
+            image.to_ascii_lowercase().ends_with(r"\cmd.exe")
+        });
+        println!("OWN_CHECK_ADOPT shell from cmd pid={grandchild} cmd admitted {admitted:?}");
+        assert_eq!(
+            (admitted.adopted, admitted.refused),
+            (1, 0),
+            "the creator's image was measured as the command shell"
+        );
+
+        let _ = own_shell.kill();
+        let _ = own_shell.wait();
+        let _ = cmd.wait();
+        let _ = launcher.wait();
+    }
+
+    /// The shell's creation record in the ring, under the process that
+    /// created it (`ppid`): its pid.
+    fn shell_created_by(ppid: u32) -> u32 {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let found =
+                crate::process_events::recent(crate::process_events::PROCESS_EVENT_RING_MAX)
+                    .into_iter()
+                    .rev()
+                    .find(|event| {
+                        event.kind == crate::process_events::ProcessEventKind::Exec
+                            && event.ppid == Some(ppid)
+                            && event.process_name.eq_ignore_ascii_case("powershell.exe")
+                    });
+            if let Some(found) = found {
+                return found.pid;
+            }
+            assert!(Instant::now() < deadline, "no shell recorded under {ppid}");
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    }
+
+    fn report_of(pid: u32) -> crate::own_checks::OwnCheckProcess {
+        crate::own_checks::OwnCheckProcess {
+            pid,
+            created: crate::own_checks::created_of_pid(pid).expect("its creation time"),
+        }
+    }
+
+    // Kernel32 entry points for a process whose parent is given at its
+    // creation (PROC_THREAD_ATTRIBUTE_PARENT_PROCESS).
+    // The system's layout: fields this test never reads are the kernel's.
+    #[allow(dead_code)]
+    #[repr(C)]
+    struct StartupInfoW {
+        cb: u32,
+        reserved: *mut u16,
+        desktop: *mut u16,
+        title: *mut u16,
+        x: u32,
+        y: u32,
+        x_size: u32,
+        y_size: u32,
+        x_chars: u32,
+        y_chars: u32,
+        fill: u32,
+        flags: u32,
+        show: u16,
+        reserved2_len: u16,
+        reserved2: *mut u8,
+        std_in: *mut std::ffi::c_void,
+        std_out: *mut std::ffi::c_void,
+        std_err: *mut std::ffi::c_void,
+    }
+
+    // The system's layout: fields this test never reads are the kernel's.
+    #[allow(dead_code)]
+    #[repr(C)]
+    struct StartupInfoExW {
+        info: StartupInfoW,
+        attributes: *mut std::ffi::c_void,
+    }
+
+    // The system's layout: fields this test never reads are the kernel's.
+    #[allow(dead_code)]
+    #[repr(C)]
+    struct ProcessInformation {
+        process: *mut std::ffi::c_void,
+        thread: *mut std::ffi::c_void,
+        pid: u32,
+        tid: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn InitializeProcThreadAttributeList(
+            list: *mut std::ffi::c_void,
+            count: u32,
+            flags: u32,
+            size: *mut usize,
+        ) -> i32;
+        fn UpdateProcThreadAttribute(
+            list: *mut std::ffi::c_void,
+            flags: u32,
+            attribute: usize,
+            value: *const std::ffi::c_void,
+            size: usize,
+            previous: *mut std::ffi::c_void,
+            returned: *mut usize,
+        ) -> i32;
+        fn DeleteProcThreadAttributeList(list: *mut std::ffi::c_void);
+        fn CreateProcessW(
+            application: *const u16,
+            command_line: *mut u16,
+            process_attributes: *const std::ffi::c_void,
+            thread_attributes: *const std::ffi::c_void,
+            inherit: i32,
+            flags: u32,
+            environment: *const std::ffi::c_void,
+            directory: *const u16,
+            startup: *const std::ffi::c_void,
+            information: *mut ProcessInformation,
+        ) -> i32;
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut std::ffi::c_void;
+        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+    }
+
+    /// Start `command_line` with `parent_pid` given as its parent: this
+    /// process creates it. Its pid, and a handle to it the caller closes.
+    fn spawn_with_parent(parent_pid: u32, command_line: &str) -> (u32, *mut std::ffi::c_void) {
+        const PROCESS_CREATE_PROCESS: u32 = 0x0080;
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const PARENT_PROCESS: usize = 0x0002_0000;
+        const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        unsafe {
+            let parent = OpenProcess(
+                PROCESS_CREATE_PROCESS | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                parent_pid,
+            );
+            assert!(!parent.is_null(), "open the parent");
+            let mut size = 0usize;
+            InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size);
+            let mut buffer = vec![0u8; size];
+            let list = buffer.as_mut_ptr() as *mut std::ffi::c_void;
+            assert!(
+                InitializeProcThreadAttributeList(list, 1, 0, &mut size) != 0,
+                "initialize the attributes"
+            );
+            let parent_value = parent;
+            assert!(
+                UpdateProcThreadAttribute(
+                    list,
+                    0,
+                    PARENT_PROCESS,
+                    &parent_value as *const *mut std::ffi::c_void as *const std::ffi::c_void,
+                    std::mem::size_of::<*mut std::ffi::c_void>(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ) != 0,
+                "give the parent"
+            );
+            let mut startup: StartupInfoExW = std::mem::zeroed();
+            startup.info.cb = std::mem::size_of::<StartupInfoExW>() as u32;
+            startup.attributes = list;
+            let mut information: ProcessInformation = std::mem::zeroed();
+            let mut line: Vec<u16> = command_line.encode_utf16().chain(Some(0)).collect();
+            let created = CreateProcessW(
+                std::ptr::null(),
+                line.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW,
+                std::ptr::null(),
+                std::ptr::null(),
+                &startup as *const StartupInfoExW as *const std::ffi::c_void,
+                &mut information,
+            );
+            DeleteProcThreadAttributeList(list);
+            CloseHandle(parent);
+            assert!(created != 0, "create the process with its parent given");
+            CloseHandle(information.thread);
+            (information.pid, information.process)
+        }
+    }
+
+    /// A shell whose parent was given at its creation (a command shell the
+    /// admission accepts, while this process created it) is refused: the
+    /// kernel's record does not vouch for that parent. A shell that command
+    /// shell really created is adopted under the same admission.
+    #[test]
+    #[ignore = "needs the ETW kernel session (Administrator)"]
+    #[serial_test::serial(store_writers)]
+    fn a_parent_given_at_creation_is_refused() {
+        assert!(
+            crate::l7_etw::is_available(),
+            "the ETW session is not running"
+        );
+        std::thread::sleep(Duration::from_secs(3));
+        let admits_cmd = |image: &str| image.to_ascii_lowercase().ends_with(r"\cmd.exe");
+        let mut parent = std::process::Command::new("cmd")
+            .args(["/c", "ping", "-n", "25", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn the parent command shell");
+        std::thread::sleep(Duration::from_secs(1));
+
+        // Created by a command shell for real: adopted.
+        let mut launcher = std::process::Command::new("cmd")
+            .raw_arg(format!(
+                "/c \"\"{}\" -NoProfile -NonInteractive -Command Start-Sleep -Seconds 10\"",
+                shell()
+            ))
+            .spawn()
+            .expect("spawn cmd launching powershell");
+        let real = report_of(shell_created_by(launcher.id()));
+        let control = adopt_settled(real, admits_cmd);
+        println!(
+            "OWN_CHECK_ADOPT shell from cmd pid={} {control:?}",
+            real.pid
+        );
+
+        // Created by this process, the command shell given as its parent.
+        let (given_pid, given_handle) = spawn_with_parent(
+            parent.id(),
+            &format!(
+                "\"{}\" -NoProfile -NonInteractive -Command Start-Sleep -Seconds 10",
+                shell()
+            ),
+        );
+        let given = report_of(given_pid);
+        let verdict = adopt_settled(given, admits_cmd);
+        println!(
+            "OWN_CHECK_ADOPT shell with its parent given pid={} parent={} {verdict:?}",
+            given.pid,
+            parent.id()
+        );
+        let _ = parent.kill();
+        let _ = parent.wait();
+        let _ = launcher.wait();
+        unsafe {
+            CloseHandle(given_handle);
+        }
+        assert_eq!(
+            (control.adopted, control.refused),
+            (1, 0),
+            "really created: adopted"
+        );
+        assert_eq!(
+            (verdict.adopted, verdict.refused),
+            (0, 1),
+            "parent given: refused"
+        );
+    }
+
+    /// The record of an earlier holder of the shell's pid, which read the
+    /// shell's start when it was written (another image, created by this
+    /// process, verified), does not vouch for the shell: refused. Simulated:
+    /// the record is pushed into the ring for a shell a command shell
+    /// created.
+    #[test]
+    #[ignore = "needs the ETW kernel session (Administrator)"]
+    #[serial_test::serial(store_writers)]
+    fn the_record_of_an_earlier_holder_of_the_pid_does_not_vouch_for_the_shell() {
+        assert!(
+            crate::l7_etw::is_available(),
+            "the ETW session is not running"
+        );
+        let mut launcher = std::process::Command::new("cmd")
+            .raw_arg(format!(
+                "/c \"\"{}\" -NoProfile -NonInteractive -Command Start-Sleep -Seconds 6\"",
+                shell()
+            ))
+            .spawn()
+            .expect("spawn cmd launching powershell");
+        let report = report_of(shell_created_by(launcher.id()));
+        let start = crate::process_events::filetime_unix_ms(report.created).expect("its start");
+        let earlier_image = std::path::Path::new(
+            &std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()),
+        )
+        .join(r"System32\ARP.EXE")
+        .to_string_lossy()
+        .to_string();
+        crate::process_events::push(crate::process_events::ProcessEvent {
+            timestamp_ms: crate::process_events::now_ms(),
+            kind: crate::process_events::ProcessEventKind::Exec,
+            pid: report.pid,
+            ppid: Some(std::process::id()),
+            uid: None,
+            process_name: "ARP.EXE".to_string(),
+            process_path: earlier_image,
+            parent_process_path: None,
+            argv_sha256: None,
+            argv_len: None,
+            signing_id: None,
+            team_id: None,
+            is_platform_binary: None,
+            platform_path_marked: false,
+            target_pid: None,
+            target_process_path: None,
+            task_access_mode: None,
+            task_access_mask: None,
+            net_dst: None,
+            process_start_ms: Some(start),
+            creator_verified: Some(true),
+            runtime_switches: None,
+        });
+        let adoption = crate::own_checks::adopt_reported_with(&[report], &shell(), |_| false);
+        println!(
+            "OWN_CHECK_ADOPT shell under an earlier holder's record pid={} {adoption:?}",
+            report.pid
+        );
+        let _ = launcher.wait();
+        assert_eq!((adoption.adopted, adoption.refused), (0, 1));
     }
 }

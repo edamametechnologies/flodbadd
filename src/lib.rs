@@ -85,6 +85,10 @@ pub mod dns_patterns;
 pub mod open_files;
 pub mod oui;
 pub mod oui_db;
+/// The processes this product launched for its own checks, recorded from
+/// their handles so the file monitor can tell their writes by a measured
+/// fact (Windows; always compiled, empty elsewhere).
+pub mod own_checks;
 #[cfg(all(
     any(target_os = "macos", target_os = "linux", target_os = "windows"),
     feature = "packetcapture"
