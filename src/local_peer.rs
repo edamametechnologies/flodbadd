@@ -2448,21 +2448,6 @@ time.sleep(30)
                 .then_some(python)
         }
 
-        /// This process runs in a pid namespace below the host's: its
-        /// status lists more than one pid (`NSpid`).
-        #[cfg(target_os = "linux")]
-        fn in_a_nested_pid_namespace() -> bool {
-            std::fs::read_to_string("/proc/self/status")
-                .ok()
-                .and_then(|status| {
-                    status
-                        .lines()
-                        .find(|line| line.starts_with("NSpid:"))
-                        .map(|line| line.split_whitespace().count() > 2)
-                })
-                .unwrap_or(false)
-        }
-
         /// Whether this test process can read the kernel's record of
         /// another process's socket, by a probe: a child's connection, read
         /// back. On Linux the L7 eBPF program is loaded first where the
@@ -2489,16 +2474,6 @@ time.sleep(30)
         #[test]
         #[serial_test::serial(local_peer_live)]
         fn the_kernel_names_the_process_that_connected() {
-            // In a nested pid namespace (a container) the eBPF program
-            // names the connector by its pid in the host's namespace, which
-            // this process cannot read: the record cannot be checked here.
-            #[cfg(target_os = "linux")]
-            {
-                if in_a_nested_pid_namespace() {
-                    println!("skipped: a nested pid namespace (the kernel names host pids)");
-                    return;
-                }
-            }
             let loaded = load_the_connector_record();
             let (listener, server) = listener();
             let client = TcpStream::connect(server).expect("connect");
@@ -2506,6 +2481,22 @@ time.sleep(30)
             let (accepted, _) = listener.accept().expect("accept");
             let record = kernel_client_record(accepted.local_addr().unwrap(), peer);
             println!("kernel record of a client end: {record:?}");
+            // In a nested pid namespace (a container) the eBPF program names
+            // the connector by its pid in the host's namespace: no process
+            // of this namespace holds it, and the probe above could not match
+            // its child either. The record cannot be checked here.
+            if cfg!(target_os = "linux") && !loaded {
+                if let KernelRecord::Named { processes } = &record {
+                    let foreign = processes.iter().all(|named| {
+                        named.pid != std::process::id()
+                            && crate::process_events::process_start_ms(named.pid).is_none()
+                    });
+                    if foreign {
+                        println!("skipped: the kernel names pids of another pid namespace");
+                        return;
+                    }
+                }
+            }
             if cfg!(target_os = "linux") && !loaded {
                 assert!(
                     matches!(record, KernelRecord::Unmeasured { .. }),
