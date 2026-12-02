@@ -473,8 +473,9 @@ fn adopt_one(
     verdict
 }
 
-/// The kernel's creation time of the process holding `pid` now (tests).
-#[cfg(all(test, target_os = "windows"))]
+/// The kernel's creation time of the process holding `pid` now (the file
+/// monitor's tests).
+#[cfg(all(test, target_os = "windows", feature = "fim"))]
 pub(crate) fn created_of_pid(pid: u32) -> Option<u64> {
     windows_pin::created_of_pid(pid)
 }
@@ -601,7 +602,7 @@ mod windows_pin {
     }
 
     /// The kernel's creation time of the process holding `pid` now.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "fim"))]
     pub(super) fn created_of_pid(pid: u32) -> Option<u64> {
         open_pid(pid)?.created()
     }
