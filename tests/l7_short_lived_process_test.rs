@@ -19,8 +19,9 @@ use tokio::time::sleep;
 
 /// Spawn a short-lived TCP connection via an external command (python3)
 /// and return (child_pid, local_port, remote_ip, remote_port).
-/// The process will have exited by the time this returns.
-#[cfg(target_os = "linux")]
+/// The process will have exited by the time this returns. Compiled with its
+/// one caller, the eBPF test.
+#[cfg(all(target_os = "linux", feature = "ebpf"))]
 async fn spawn_short_lived_tcp_connection() -> Option<(u32, u16, std::net::IpAddr, u16)> {
     use std::process::Command;
     use tokio::net::TcpListener;
