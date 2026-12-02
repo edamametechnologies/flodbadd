@@ -1486,9 +1486,13 @@ impl FlodbaddCapture {
                         }
                     };
 
-                    error!(
-                        "Failed to create capture on device: {} (debug={:?}); device='{}', interface='{}', addresses={:?}, planned_settings={{immediate_mode=(linux:false,other:true), promisc=false, timeout_ms=100}}, available_devices={:?}",
-                        e,
+                    // The error alone in the error line, which reports
+                    // upstream: the interface addresses and the device list
+                    // identify the host and change with the network, so
+                    // they go in the warning after it.
+                    error!("Failed to create capture on device: {}", e);
+                    warn!(
+                        "Capture creation failed (debug={:?}); device='{}', interface='{}', addresses={:?}, planned_settings={{immediate_mode=(linux:false,other:true), promisc=false, timeout_ms=100}}, available_devices={:?}",
                         e,
                         device_name,
                         interface_name_clone,
@@ -1546,9 +1550,11 @@ impl FlodbaddCapture {
                         }
                     };
 
-                    error!(
-                        "Failed to open pcap capture: {} (debug={:?}); device='{}', interface='{}', addresses={:?}, settings={{immediate_mode=(linux:false,other:true), promisc=false, timeout_ms=100}}, available_devices={:?}",
-                        e,
+                    // As above: the addresses and the device list go in the
+                    // warning, not in the error line.
+                    error!("Failed to open pcap capture: {}", e);
+                    warn!(
+                        "Pcap capture open failed (debug={:?}); device='{}', interface='{}', addresses={:?}, settings={{immediate_mode=(linux:false,other:true), promisc=false, timeout_ms=100}}, available_devices={:?}",
                         e,
                         device_name,
                         interface_name_clone,
