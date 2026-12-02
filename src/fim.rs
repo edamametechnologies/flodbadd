@@ -5149,7 +5149,7 @@ mod tests {
             choose_holder(&[ENGINE], false, seen_reading),
             Some((ENGINE, true))
         );
-        // The engine listed first, the owner behind it (F8).
+        // The engine listed first, the owner behind it.
         assert_eq!(
             choose_holder(&[ENGINE, OWNER], false, seen_reading),
             Some((OWNER, false))
@@ -5722,7 +5722,7 @@ mod tests {
         assert!(injected.asked_at.borrow().is_empty());
     }
 
-    /// R3-1: the holders are settled once the session has delivered past
+    /// The holders are settled once the session has delivered past
     /// the event. A first reading before that may miss the engine's
     /// operations through the writer's object (read late, or before the
     /// writer's close was read): the engine then reads as never seen, a
@@ -5781,7 +5781,7 @@ mod tests {
         assert!(got.writer_inferred);
     }
 
-    /// R3-1, the review's killing test: the session answers that the engine
+    /// The settling rule's guard: the session answers that the engine
     /// never went through another's object at the first attempt, and that
     /// it did at the second. The event ends as a guess, not as the engine
     /// measured, whether the first attempt already settled it (the
@@ -5885,7 +5885,7 @@ mod tests {
         file
     }
 
-    /// R3-2, decided: the closer arbitrates. An event answered by a record
+    /// The closer arbitrates. An event answered by a record
     /// 5.6 s old (the previous write of the store), with another process's
     /// close 0.3 ms before the event and after the record, the last
     /// operation on the file: that process, measured. With a second
@@ -6004,7 +6004,7 @@ mod tests {
         assert!(!got.writer_inferred);
     }
 
-    /// The R2-6 pairing under the same rule: no record and no holder of its
+    /// The holder pairing under the same rule: no record and no holder of its
     /// own (the engine scanning through the writer's object). The writer
     /// whose handle predates the session closed it last: measured. A temp
     /// write is never settled this way.
@@ -6169,7 +6169,7 @@ mod tests {
         assert!(!got.writer_inferred);
     }
 
-    /// R3-3: the worker's queue hands out what is due, earliest first, a
+    /// The worker's queue hands out what is due, earliest first, a
     /// sensitive lookup before any other; a full queue of temp lookups
     /// never takes a sensitive one's place, and what does not fit is
     /// counted.
@@ -6366,7 +6366,7 @@ mod tests {
             attrs: Default::default(),
         };
         // No explicit watch roots, path is not sensitive, not temp, not build
-        // exclusion -- gate must drop it BEFORE hashing. This is the FP-FIM-CPU-1
+        // exclusion -- gate must drop it BEFORE hashing. This is the FIM CPU
         // hot path: dev machines generate enormous churn here from editor
         // saves, language-server caches, etc., none of which is detector-relevant.
         let results = translate_notify_event(&event, FIM_HASH_SIZE_THRESHOLD, &[]);
