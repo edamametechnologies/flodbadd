@@ -104,13 +104,17 @@ then fell back to the softirq context's task).
 | `proc_events` | RINGBUF | 262144 bytes (256 KiB) | `proc_event` records |
 | `proc_parent` | HASH | 65536 | child pid -> parent pid |
 | `proc_tp_cfg` | ARRAY | 1 | Live tracepoint field offsets from the loader |
-| `task_access_cfg` | ARRAY | 1 | Sensor tgid + PTRACE_MODE mask |
+| `task_access_cfg` | ARRAY | 1 | Sensor tgid + PTRACE_MODE mask + the resolving thread's tid (`view_tid`) |
+| `image_view` | LRU_HASH | 1024 | target tgid -> the image identity the resolving thread's last procfs lookup of it saw, and when (`bpf_ktime_get_ns`) |
 | `net_intent_seen` | LRU_HASH | 8192 | `(tgid, family, proto, port, addr)` -> last-seen ns |
 
-`proc_event` is a fixed 272-byte record: `kind`, `pid`, `ppid`, `uid`, and a
-256-byte text slot whose meaning depends on `kind` (exec path, comm, or the
-packed network destination). Kinds are 1 exec, 2 fork, 3 exit, 4 task
-access, 5 net connect.
+`proc_event` is a fixed 296-byte record (272 until 2.3.4): `kind`, `pid`,
+`ppid`, `uid`, a 256-byte text slot whose meaning depends on `kind` (exec
+path, comm, or the packed network destination), then the image identity:
+`image_ino` (u64), `image_dev`, `image_gen`, `image_valid` and a pad word
+(u32 each). Exec and task-access records fill the identity; the others clear
+it (`image_valid` 0). Kinds are 1 exec, 2 fork, 3 exit, 4 task access, 5 net
+connect. The 256 KiB ring holds about 885 records.
 
 ## DNS object
 
@@ -173,6 +177,20 @@ struct task_struct___local {
 The `___local` suffix is stripped when relocating against the running
 kernel's BTF, so `bpf_core_read()` resolves both fields per kernel. The same
 technique is used for `bpf_sock_addr___local` in the cgroup programs.
+
+**The image identity uses CO-RE too (2.3.4).** The exec tracepoint and the
+task-access programs read the identity of the current process's image (the
+target's, for the resolving thread's own lookups) through
+`task_struct___local.mm`, `mm_struct___local.exe_file`,
+`file___local.f_inode`, `inode___local.{i_ino, i_generation, i_sb}` and
+`super_block___local.s_dev`. Every read is a `bpf_core_read` whose failure
+leaves the identity unread (`image_valid` 0), never a guess. A field the
+running kernel's BTF does not have poisons the relocation, and the verifier
+then refuses the programs that read it: the exec tracepoint and the
+task-access programs. The other programs load on their own. On a kernel
+without BTF no relocation is applied and the reads use the flavours' own
+offsets, which are not the kernel's: the identities are not to be trusted
+there, any more than the task-access `tgid` and `comm` already were.
 
 ## Process-event stream
 
@@ -266,10 +284,22 @@ open of `/proc/<pid>/mem`, `maps`, `environ`, `auxv`, `stack`. A kprobe on it
 fires on the attempt, before the kernel decides, which is the half an
 observer wants: the attempt that Yama refuses is exactly the interesting one.
 
-Only the requester tgid, the target tgid, the mode bits and the target comm
-leave the kernel. The consumer resolves both images from `/proc`, along with
-the requester's parent and real uid (on the wire the `uid` slot carries the
-mode word).
+Only the requester tgid, the target tgid, the mode bits, the target comm and
+the identity of the requester's image at the access leave the kernel. The
+consumer resolves both images from `/proc`, along with the requester's parent
+and real uid (on the wire the `uid` slot carries the mode word).
+
+The requester's path is read at delivery, after the access: a requester that
+exec'd another image in between would be named by that image. The consumer
+thread registers its tid in `task_access_cfg.view_tid`; the probe, on that
+thread's own `/proc/<pid>/exe` lookups, records the identity the target runs
+at that check in `image_view`. The consumer reads the path twice and marks
+the event checked (`image_verified` true) only when both reads agree and
+both views, taken since each read began, equal the identity the access
+recorded (`process_events::image_reads_name_access_image`). Otherwise the
+event says it could not tell (`image_verified` false), and the core does not
+grant reliefs keyed on that image. When the map or the registration is
+missing, `image_verified` is absent.
 
 Two in-kernel filters carry the design (6caca3c):
 

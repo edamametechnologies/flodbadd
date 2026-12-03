@@ -1151,7 +1151,6 @@ pub fn clear_ring_for_tests() {
 mod tests {
     use super::*;
 
-    /// The kernel start of a process in the units each platform gives it.
     /// A task access's requester path read after the access names its image
     /// only when both reads agree and the kernel saw the access's image at
     /// each: an exec in place before the first read, or during it, names
@@ -1238,6 +1237,7 @@ mod tests {
         ));
     }
 
+    /// The kernel start of a process in the units each platform gives it.
     #[test]
     fn process_starts_read_in_milliseconds_since_the_epoch() {
         // A command name with a space and a parenthesis; start ticks 4_250
