@@ -67,7 +67,14 @@ mod task_access_image {
     /// lists more than one pid (`NSpid`). The program names processes by
     /// their host pids there, which this process cannot match.
     fn in_a_nested_pid_namespace() -> bool {
-        std::fs::read_to_string("/proc/self/status")
+        // The initial pid namespace has a fixed inode number
+        // (PROC_PID_INIT_INO, 0xEFFFFFFC). Inside a container `/proc` is the
+        // container's own, so `NSpid` shows one pid there: the namespace link
+        // is what tells.
+        let not_initial = std::fs::read_link("/proc/self/ns/pid")
+            .map(|link| link.to_string_lossy() != "pid:[4026531836]")
+            .unwrap_or(false);
+        let nspid_nested = std::fs::read_to_string("/proc/self/status")
             .ok()
             .and_then(|status| {
                 status
@@ -75,7 +82,8 @@ mod task_access_image {
                     .find(|line| line.starts_with("NSpid:"))
                     .map(|line| line.split_whitespace().count() > 2)
             })
-            .unwrap_or(false)
+            .unwrap_or(false);
+        not_initial || nspid_nested
     }
 
     /// The programs the test runs are present.
