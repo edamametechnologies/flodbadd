@@ -158,7 +158,104 @@ struct proc_event {
     __u32 ppid;
     __u32 uid;
     char filename[256]; /* exec: binary path; fork/exit: comm */
+    /* The kernel's identity of the process image (`mm->exe_file`'s inode
+     * number and its superblock's device), read at the event: for an exec,
+     * the image the exec loaded; for a task access, the requester's image
+     * at the access. Two events name the same file exactly when their
+     * identities are equal, whatever path each was reached by. image_valid
+     * is 0 where it was not read (other kinds, or the read failed). */
+    __u64 image_ino;
+    __u32 image_dev;
+    __u32 image_valid;
 };
+
+/* The trimmed vmlinux.h carries none of these types; declare only the
+ * fields read, as CO-RE flavours (the `___local` suffix is stripped when the
+ * loader relocates against the running kernel's BTF). */
+struct super_block___local {
+    unsigned int s_dev;
+} __attribute__((preserve_access_index));
+
+struct inode___local {
+    unsigned long i_ino;
+    struct super_block___local *i_sb;
+} __attribute__((preserve_access_index));
+
+struct file___local {
+    struct inode___local *f_inode;
+} __attribute__((preserve_access_index));
+
+struct mm_struct___local {
+    struct file___local *exe_file;
+} __attribute__((preserve_access_index));
+
+/* The identity of the image `mm` runs. 0 when a pointer on the way is
+ * null or a read fails (a kernel thread has no mm). */
+static __always_inline int read_mm_image(struct mm_struct___local *mm, __u64 *ino, __u32 *dev)
+{
+    if (!mm)
+        return 0;
+    struct file___local *exe = 0;
+    if (bpf_core_read(&exe, sizeof(exe), &mm->exe_file) || !exe)
+        return 0;
+    struct inode___local *inode = 0;
+    if (bpf_core_read(&inode, sizeof(inode), &exe->f_inode) || !inode)
+        return 0;
+    unsigned long i_ino = 0;
+    if (bpf_core_read(&i_ino, sizeof(i_ino), &inode->i_ino))
+        return 0;
+    struct super_block___local *sb = 0;
+    if (bpf_core_read(&sb, sizeof(sb), &inode->i_sb) || !sb)
+        return 0;
+    unsigned int s_dev = 0;
+    if (bpf_core_read(&s_dev, sizeof(s_dev), &sb->s_dev))
+        return 0;
+    *ino = (__u64)i_ino;
+    *dev = (__u32)s_dev;
+    return 1;
+}
+
+static __always_inline void clear_image(struct proc_event *ev)
+{
+    ev->image_ino = 0;
+    ev->image_dev = 0;
+    ev->image_valid = 0;
+}
+
+/* The trimmed vmlinux.h carries no task_struct either; the same applies, so
+ * the offsets of `tgid`, `comm` and `mm` are resolved per kernel rather than
+ * assumed. */
+struct task_struct___local {
+    int tgid;
+    char comm[16];
+    struct mm_struct___local *mm;
+} __attribute__((preserve_access_index));
+
+/* The identity of the image `task` runs. */
+static __always_inline int read_task_image(struct task_struct___local *task, __u64 *ino, __u32 *dev)
+{
+    if (!task)
+        return 0;
+    struct mm_struct___local *mm = 0;
+    if (bpf_core_read(&mm, sizeof(mm), &task->mm))
+        return 0;
+    return read_mm_image(mm, ino, dev);
+}
+
+static __always_inline void fill_current_image(struct proc_event *ev)
+{
+    __u64 ino = 0;
+    __u32 dev = 0;
+    struct task_struct___local *me = (struct task_struct___local *)bpf_get_current_task();
+    if (read_task_image(me, &ino, &dev)) {
+        ev->image_ino = ino;
+        ev->image_dev = dev;
+        ev->image_valid = 1;
+    } else {
+        clear_image(ev);
+    }
+}
+
 
 struct {
     __uint(type, BPF_MAP_TYPE_RINGBUF);
@@ -583,6 +680,7 @@ int trace_sched_fork(void *ctx)
     __builtin_memset(ev->filename, 0, sizeof(ev->filename));
     tp_read_comm(ctx, cfg->fork_child_comm_off, cfg->fork_child_comm_data_loc,
                  ev->filename, 16);
+    clear_image(ev);
     bpf_ringbuf_submit(ev, 0);
     return 0;
 }
@@ -605,6 +703,9 @@ int trace_sched_exec(struct tp_sched_process_exec *ctx)
     unsigned int off = ctx->__data_loc_filename & 0xFFFF;
     bpf_probe_read_kernel_str(ev->filename, sizeof(ev->filename),
                               (void *)ctx + off);
+    /* The tracepoint fires once the exec has installed the new image: the
+     * identity is the one it loaded. */
+    fill_current_image(ev);
     bpf_ringbuf_submit(ev, 0);
     return 0;
 }
@@ -646,6 +747,7 @@ int trace_sched_exit(void *ctx)
     ev->uid = (__u32)(bpf_get_current_uid_gid() & 0xffffffff);
     __builtin_memset(ev->filename, 0, sizeof(ev->filename));
     tp_read_comm(ctx, cfg->exit_comm_off, cfg->exit_comm_data_loc, ev->filename, 16);
+    clear_image(ev);
     bpf_ringbuf_submit(ev, 0);
     return 0;
 }
@@ -658,17 +760,11 @@ int trace_sched_exit(void *ctx)
  * (PTRACE_MODE_READ / _ATTACH, with the _FSCREDS / _REALCREDS flavours).
  * A kprobe on that function sees the attempt even when the kernel then
  * denies it, which is the interesting half for an observer. Only the
- * requester and target tgids plus the mode bits leave the kernel; the
- * Rust side resolves the image paths.
+ * requester and target tgids, the mode bits and the identity of the
+ * requester's image at the access leave the kernel; the Rust side resolves
+ * the image paths, and checks the requester's against that identity
+ * (`image_view`).
  */
-/* The trimmed vmlinux.h carries no task_struct; declare only the fields we
- * read as a CO-RE flavour (the `___local` suffix is stripped by libbpf /
- * aya when relocating against the running kernel's BTF), so the offsets
- * of `tgid` and `comm` are resolved per kernel rather than assumed. */
-struct task_struct___local {
-    int tgid;
-    char comm[16];
-} __attribute__((preserve_access_index));
 
 /* Installed by the loader: the sensor's own tgid (its /proc/<pid>/exe and
  * /proc/<pid>/status lookups go through ptrace_may_access too -- without
@@ -681,6 +777,11 @@ struct task_struct___local {
 struct task_access_cfg {
     __u32 self_tgid;
     __u32 mode_mask;
+    /* The thread of the sensor that resolves the images of task-access
+     * events (0 until it registers): its own lookups record, in
+     * `image_view`, which image their target runs at that moment. */
+    __u32 view_tid;
+    __u32 _pad;
 };
 
 struct {
@@ -690,7 +791,40 @@ struct {
     __type(value, struct task_access_cfg);
 } task_access_cfg SEC(".maps");
 
+/* What the sensor's resolving thread saw when it last looked a process up
+ * through procfs (`/proc/<pid>/exe`): the identity of the image the process
+ * ran at the access check of that lookup, and when (bpf_ktime_get_ns, the
+ * CLOCK_MONOTONIC clock). The image path a task-access event carries is read
+ * after the access, at delivery; comparing this identity with the one the
+ * access recorded tells whether the path read names the image that made the
+ * access or one the process took since. */
+struct image_view {
+    __u64 image_ino;
+    __u64 seen_ns;
+    __u32 image_dev;
+    __u32 image_valid;
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 1024);
+    __type(key, __u32);   /* target tgid */
+    __type(value, struct image_view);
+} image_view SEC(".maps");
+
 #define PTRACE_MODE_ATTACH_BIT 0x02
+
+static __always_inline void note_image_view(struct task_struct___local *target)
+{
+    __u32 target_tgid = 0;
+    if (bpf_core_read(&target_tgid, sizeof(target_tgid), &target->tgid) || target_tgid == 0)
+        return;
+    struct image_view view = {};
+    view.seen_ns = bpf_ktime_get_ns();
+    if (read_task_image(target, &view.image_ino, &view.image_dev))
+        view.image_valid = 1;
+    bpf_map_update_elem(&image_view, &target_tgid, &view, BPF_ANY);
+}
 
 static __always_inline int report_task_access(struct task_struct___local *target, __u32 mode)
 {
@@ -700,10 +834,16 @@ static __always_inline int report_task_access(struct task_struct___local *target
     __u32 requester = (__u32)(id >> 32);
     __u32 zero = 0;
     struct task_access_cfg *cfg = bpf_map_lookup_elem(&task_access_cfg, &zero);
+    if (cfg && cfg->self_tgid && cfg->self_tgid == requester) {
+        /* The sensor's own lookups are never reported; the resolving
+         * thread's record what their target runs now (any mode: the
+         * `/proc/<pid>/exe` read is a READ check). */
+        if (cfg->view_tid && cfg->view_tid == (__u32)id)
+            note_image_view(target);
+        return 0;
+    }
     __u32 mode_mask = cfg && cfg->mode_mask ? cfg->mode_mask : PTRACE_MODE_ATTACH_BIT;
     if ((mode & mode_mask) == 0)
-        return 0;
-    if (cfg && cfg->self_tgid && cfg->self_tgid == requester)
         return 0;
     __u32 target_tgid = 0;
     if (bpf_core_read(&target_tgid, sizeof(target_tgid), &target->tgid))
@@ -721,6 +861,8 @@ static __always_inline int report_task_access(struct task_struct___local *target
     ev->uid = mode;
     __builtin_memset(ev->filename, 0, sizeof(ev->filename));
     bpf_core_read_str(ev->filename, sizeof(ev->filename), &target->comm);
+    /* The requester's image at the access: the probe runs in its context. */
+    fill_current_image(ev);
     bpf_ringbuf_submit(ev, 0);
     return 0;
 }
@@ -847,6 +989,7 @@ static __always_inline int report_net_intent(struct bpf_sock_addr___local *ctx, 
     __builtin_memcpy(&ev->filename[2], &key.port, 2);
     __builtin_memcpy(&ev->filename[4], key.dst, 16);
     bpf_get_current_comm(&ev->filename[20], 16);
+    clear_image(ev);
     bpf_ringbuf_submit(ev, 0);
     return 1;
 }

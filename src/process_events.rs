@@ -204,6 +204,59 @@ pub struct ProcessEvent {
     /// Windows, an area the sensor could not read) or no name was given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_switches: Option<BTreeMap<String, bool>>,
+    /// The kernel's identity of the process image, read at the event
+    /// (Linux: the inode and device of `mm->exe_file`): for an `Exec`, the
+    /// image the exec loaded; for a `TaskAccess`, the requester's image at
+    /// the access. Two events name the same file exactly when their
+    /// identities are equal, whatever path each was reached by. `None` where
+    /// the sensor does not read it (macOS, Windows, other kinds) or the read
+    /// failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_identity: Option<ImageIdentity>,
+    /// `TaskAccess` only: whether `process_path` names the image that made
+    /// the access. `Some(true)`: the path is the access's own (macOS
+    /// Endpoint Security names the process's image in the message) or was
+    /// checked against it (Linux: the image the requester ran when its path
+    /// was read is the one the access recorded, [`image_reads_name_access_image`];
+    /// Windows: the process the path was read from existed at the access).
+    /// `Some(false)`: the check failed or could not be made, so the path may
+    /// name an image the requester took after the access (an exec in place)
+    /// or another process's. `None`: the sensor does not check (one that
+    /// predates the field).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_verified: Option<bool>,
+}
+
+/// The kernel's identity of a process image: its inode number and the device
+/// of its filesystem, as the kernel holds them (not as `stat` reports them:
+/// some filesystems report another device). Only compared with another
+/// identity the same sensor read the same way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ImageIdentity {
+    pub inode: u64,
+    pub device: u32,
+}
+
+/// Whether the path a sensor read for a task access's requester after the
+/// access names the image that made it (Linux, where the path is read at
+/// delivery from `/proc/<pid>/exe`): the two reads it made one after the
+/// other returned the same path, and at each the requester ran the image the
+/// access recorded (the kernel's identity at each read's access check). A
+/// requester that took another image between the access and the first read
+/// fails the first comparison; one that took another image during the first
+/// read fails the second. Anything not read is no.
+pub fn image_reads_name_access_image(
+    at_access: Option<ImageIdentity>,
+    reads: [(Option<&str>, Option<ImageIdentity>); 2],
+) -> bool {
+    let Some(at_access) = at_access else {
+        return false;
+    };
+    let [(first_path, first_image), (second_path, second_image)] = reads;
+    matches!(first_path, Some(path) if !path.trim().is_empty())
+        && first_path == second_path
+        && first_image == Some(at_access)
+        && second_image == Some(at_access)
 }
 
 /// Milliseconds since the Unix epoch of a point in time; `None` before it.
@@ -1094,6 +1147,59 @@ mod tests {
     use super::*;
 
     /// The kernel start of a process in the units each platform gives it.
+    /// A task access's requester path read after the access names its image
+    /// only when both reads agree and the kernel saw the access's image at
+    /// each: an exec in place before the first read, or during it, names
+    /// another image, and anything unread is no.
+    #[test]
+    fn a_requester_path_read_later_names_the_access_image_only_when_checked() {
+        let evil = ImageIdentity {
+            inode: 4_242,
+            device: 2_049,
+        };
+        let platform = ImageIdentity {
+            inode: 1_310_877,
+            device: 2_049,
+        };
+        let path = Some("/usr/bin/true");
+        // The requester ran the access's image at both reads.
+        assert!(image_reads_name_access_image(
+            Some(evil),
+            [
+                (Some("/tmp/x/evil"), Some(evil)),
+                (Some("/tmp/x/evil"), Some(evil))
+            ]
+        ));
+        // It exec'd another image before the first read.
+        assert!(!image_reads_name_access_image(
+            Some(evil),
+            [(path, Some(platform)), (path, Some(platform))]
+        ));
+        // It exec'd during the first read: the second sees the new image.
+        assert!(!image_reads_name_access_image(
+            Some(evil),
+            [(path, Some(evil)), (path, Some(platform))]
+        ));
+        // The two reads disagree.
+        assert!(!image_reads_name_access_image(
+            Some(evil),
+            [(Some("/tmp/x/evil"), Some(evil)), (path, Some(evil))]
+        ));
+        // Unread: the access's identity, a view, or the path (gone).
+        assert!(!image_reads_name_access_image(
+            None,
+            [(path, Some(platform)), (path, Some(platform))]
+        ));
+        assert!(!image_reads_name_access_image(
+            Some(evil),
+            [(path, None), (path, Some(evil))]
+        ));
+        assert!(!image_reads_name_access_image(
+            Some(evil),
+            [(None, Some(evil)), (None, Some(evil))]
+        ));
+    }
+
     #[test]
     fn process_starts_read_in_milliseconds_since_the_epoch() {
         // A command name with a space and a parenthesis; start ticks 4_250
@@ -1312,6 +1418,8 @@ mod tests {
             creator_pid: None,
             creator_start_ms: None,
             runtime_switches: None,
+            image_identity: None,
+            image_verified: None,
         }
     }
 

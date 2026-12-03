@@ -948,6 +948,8 @@ mod tests {
             creator_pid: None,
             creator_start_ms: None,
             runtime_switches: None,
+            image_identity: None,
+            image_verified: None,
         }
     }
 

@@ -154,15 +154,143 @@ mod linux {
     unsafe impl AyaPod for ProcTpCfg {}
 
     /// `struct task_access_cfg` in `l7_ebpf.c`: the sensor's own tgid (its
-    /// `/proc/<pid>/exe` lookups would otherwise re-trigger the probe) and
-    /// the PTRACE_MODE bits that count (ATTACH only by default).
+    /// `/proc/<pid>/exe` lookups would otherwise re-trigger the probe), the
+    /// PTRACE_MODE bits that count (ATTACH only by default) and the thread
+    /// that resolves task-access images (`view_tid`, registered by that
+    /// thread itself, [`ImageResolver::register`]).
     #[repr(C)]
     #[derive(Clone, Copy, Debug, Default)]
     struct TaskAccessCfg {
         self_tgid: u32,
         mode_mask: u32,
+        view_tid: u32,
+        _pad: u32,
     }
     unsafe impl AyaPod for TaskAccessCfg {}
+
+    /// `struct image_view` in `l7_ebpf.c`: the image a process ran when the
+    /// resolving thread last looked it up through procfs, and when
+    /// (`CLOCK_MONOTONIC` nanoseconds).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default)]
+    struct ImageView {
+        image_ino: u64,
+        seen_ns: u64,
+        image_dev: u32,
+        image_valid: u32,
+    }
+    unsafe impl AyaPod for ImageView {}
+
+    /// Size of `struct proc_event` up to the image identity, and with it.
+    const PROC_EVENT_TEXT_END: usize = 16 + 256;
+    const PROC_EVENT_LEN: usize = PROC_EVENT_TEXT_END + 16;
+
+    /// The image identity a process event carries (`image_ino`, `image_dev`,
+    /// `image_valid` after the text slot); `None` when the program did not
+    /// read it.
+    fn event_image_identity(bytes: &[u8]) -> Option<crate::process_events::ImageIdentity> {
+        let tail = bytes.get(PROC_EVENT_TEXT_END..PROC_EVENT_LEN)?;
+        let inode = u64::from_ne_bytes(tail[0..8].try_into().ok()?);
+        let device = u32::from_ne_bytes(tail[8..12].try_into().ok()?);
+        let valid = u32::from_ne_bytes(tail[12..16].try_into().ok()?);
+        (valid != 0).then_some(crate::process_events::ImageIdentity { inode, device })
+    }
+
+    /// `CLOCK_MONOTONIC` now, in nanoseconds: the clock of the program's
+    /// `bpf_ktime_get_ns`.
+    fn monotonic_now_ns() -> Option<u64> {
+        let mut now = nix::libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: a valid out pointer for the call's duration.
+        if unsafe { nix::libc::clock_gettime(nix::libc::CLOCK_MONOTONIC, &mut now) } != 0 {
+            return None;
+        }
+        (now.tv_sec as u64)
+            .checked_mul(1_000_000_000)?
+            .checked_add(now.tv_nsec as u64)
+    }
+
+    /// The consumer thread's handle on the image check of task accesses: the
+    /// configuration map (to register the thread whose lookups the program
+    /// records) and the program's `image_view` map.
+    struct ImageResolver {
+        cfg: aya::maps::Array<MapData, TaskAccessCfg>,
+        view: AyaHashMap<MapData, u32, ImageView>,
+        registered: bool,
+    }
+
+    impl ImageResolver {
+        /// Register the calling thread as the one whose procfs lookups the
+        /// program records. Until it succeeds, no task access is checked.
+        fn register(&mut self) {
+            // SAFETY: gettid takes no argument and cannot fail.
+            let tid = unsafe { nix::libc::syscall(nix::libc::SYS_gettid) } as u32;
+            let mut cfg = match self.cfg.get(&0, 0) {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    warn!(
+                        "task_access_cfg unreadable: {} (task-access images unchecked)",
+                        e
+                    );
+                    return;
+                }
+            };
+            cfg.view_tid = tid;
+            match self.cfg.set(0, cfg, 0) {
+                Ok(()) => self.registered = true,
+                Err(e) => warn!(
+                    "task_access_cfg not updated: {} (task-access images unchecked)",
+                    e
+                ),
+            }
+        }
+
+        /// The image `pid` ran at a lookup this thread made at or after
+        /// `since_ns`: `None` when no such lookup was recorded or its image
+        /// was not read.
+        fn image_since(
+            &self,
+            pid: u32,
+            since_ns: u64,
+        ) -> Option<crate::process_events::ImageIdentity> {
+            let view = self.view.get(&pid, 0).ok()?;
+            (view.image_valid != 0 && view.seen_ns >= since_ns).then_some(
+                crate::process_events::ImageIdentity {
+                    inode: view.image_ino,
+                    device: view.image_dev,
+                },
+            )
+        }
+
+        /// The requester's image path, read twice, and whether it names the
+        /// image that made the access (`process_events::image_reads_name_access_image`).
+        fn requester_image(
+            &self,
+            pid: u32,
+            at_access: Option<crate::process_events::ImageIdentity>,
+        ) -> (String, bool) {
+            let mut reads: [(Option<String>, Option<crate::process_events::ImageIdentity>); 2] =
+                [(None, None), (None, None)];
+            for read in reads.iter_mut() {
+                let Some(since_ns) = monotonic_now_ns() else {
+                    return (proc_exe(pid).unwrap_or_default(), false);
+                };
+                read.0 = proc_exe(pid);
+                read.1 = self.image_since(pid, since_ns);
+            }
+            let verified = crate::process_events::image_reads_name_access_image(
+                at_access,
+                [
+                    (reads[0].0.as_deref(), reads[0].1),
+                    (reads[1].0.as_deref(), reads[1].1),
+                ],
+            );
+            let [(first, _), (second, _)] = reads;
+            (first.or(second).unwrap_or_default(), verified)
+        }
+    }
 
     /// `PTRACE_MODE_ATTACH` (kernel `include/linux/ptrace.h`).
     const PTRACE_MODE_ATTACH_BIT: u32 = 0x02;
@@ -239,25 +367,36 @@ mod linux {
     /// spawn failure degrades to "no stream"). Exec argv is read from /proc
     /// at delivery time and immediately digested (argv carries secrets) --
     /// raw argv is never stored.
-    fn spawn_proc_event_thread(mut ring: aya::maps::RingBuf<aya::maps::MapData>) {
+    fn spawn_proc_event_thread(
+        mut ring: aya::maps::RingBuf<aya::maps::MapData>,
+        mut resolver: Option<ImageResolver>,
+    ) {
         if let Err(e) = std::thread::Builder::new()
             .name("proc-events-ebpf".into())
-            .spawn(move || loop {
-                // Every event the kernel committed before the pass began is
-                // read once the pass has drained the ring to empty: the
-                // stream is delivered up to then, less the slack of a record
-                // reserved before and committed after.
-                let pass_started_ms = crate::process_events::now_ms();
-                let mut drained = false;
-                while let Some(item) = ring.next() {
-                    drained = true;
-                    handle_proc_event_bytes(&item);
+            .spawn(move || {
+                // The image check of task accesses reads what this thread's
+                // own lookups recorded: register it before the first one.
+                if let Some(resolver) = resolver.as_mut() {
+                    resolver.register();
                 }
-                crate::process_events::note_delivered_through(
-                    pass_started_ms.saturating_sub(EBPF_DELIVERY_SLACK_MS),
-                );
-                if !drained {
-                    std::thread::sleep(std::time::Duration::from_millis(25));
+                let resolver = resolver.filter(|resolver| resolver.registered);
+                loop {
+                    // Every event the kernel committed before the pass began
+                    // is read once the pass has drained the ring to empty:
+                    // the stream is delivered up to then, less the slack of a
+                    // record reserved before and committed after.
+                    let pass_started_ms = crate::process_events::now_ms();
+                    let mut drained = false;
+                    while let Some(item) = ring.next() {
+                        drained = true;
+                        handle_proc_event_bytes(&item, resolver.as_ref());
+                    }
+                    crate::process_events::note_delivered_through(
+                        pass_started_ms.saturating_sub(EBPF_DELIVERY_SLACK_MS),
+                    );
+                    if !drained {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
                 }
             })
         {
@@ -374,6 +513,8 @@ mod linux {
                 creator_pid: None,
                 creator_start_ms: None,
                 runtime_switches: None,
+                image_identity: None,
+                image_verified: None,
             });
             recorded += 1;
         }
@@ -402,7 +543,7 @@ mod linux {
         }
     }
 
-    fn handle_proc_event_bytes(bytes: &[u8]) {
+    fn handle_proc_event_bytes(bytes: &[u8], resolver: Option<&ImageResolver>) {
         use crate::process_events as pe;
         if bytes.len() < 16 {
             return;
@@ -412,7 +553,8 @@ mod linux {
         let pid = word(4);
         let ppid = word(8);
         let uid = word(12);
-        let text_bytes = &bytes[16..bytes.len().min(16 + 256)];
+        let text_bytes = &bytes[16..bytes.len().min(PROC_EVENT_TEXT_END)];
+        let image_identity = event_image_identity(bytes);
         let end = text_bytes
             .iter()
             .position(|&b| b == 0)
@@ -468,6 +610,8 @@ mod linux {
                     creator_pid: None,
                     creator_start_ms: None,
                     runtime_switches: None,
+                    image_identity,
+                    image_verified: None,
                 }
             }
             2 | 3 => pe::ProcessEvent {
@@ -500,15 +644,28 @@ mod linux {
                 creator_pid: None,
                 creator_start_ms: None,
                 runtime_switches: None,
+                image_identity: None,
+                image_verified: None,
             },
             4 => {
                 // ptrace_may_access(target, mode): ppid slot = target tgid,
-                // uid slot = PTRACE_MODE bits, text = target comm. Resolve
-                // both images from /proc at delivery (best effort; a
-                // short-lived target may already be gone, in which case the
-                // kernel comm stands in for its path).
+                // uid slot = PTRACE_MODE bits, text = target comm, then the
+                // requester's image identity at the access. Resolve both
+                // images from /proc at delivery (best effort; a short-lived
+                // target may already be gone, in which case the kernel comm
+                // stands in for its path). The requester's path is read
+                // after the access: it names the image that made the access
+                // only if the requester ran that image when it was read (an
+                // exec in place in between would name another), which the
+                // program's record of this thread's lookups tells.
                 let target_pid = (ppid > 0).then_some(ppid);
-                let requester_path = proc_exe(pid).unwrap_or_default();
+                let (requester_path, image_verified) = match resolver {
+                    Some(resolver) => {
+                        let (path, verified) = resolver.requester_image(pid, image_identity);
+                        (path, Some(verified))
+                    }
+                    None => (proc_exe(pid).unwrap_or_default(), None),
+                };
                 let target_path = target_pid
                     .and_then(proc_exe)
                     .or_else(|| (!text.is_empty()).then(|| text.clone()));
@@ -542,6 +699,8 @@ mod linux {
                     creator_pid: None,
                     creator_start_ms: None,
                     runtime_switches: None,
+                    image_identity,
+                    image_verified,
                 }
             }
             5 => {
@@ -598,6 +757,8 @@ mod linux {
                     creator_pid: None,
                     creator_start_ms: None,
                     runtime_switches: None,
+                    image_identity: None,
+                    image_verified: None,
                 }
             }
             _ => return,
@@ -958,6 +1119,8 @@ mod linux {
                         let cfg = TaskAccessCfg {
                             self_tgid: std::process::id(),
                             mode_mask: PTRACE_MODE_ATTACH_BIT,
+                            view_tid: 0,
+                            _pad: 0,
                         };
                         match array.set(0, cfg, 0) {
                             Ok(()) => debug!("task_access_cfg installed: {:?}", cfg),
@@ -1060,11 +1223,31 @@ mod linux {
                 );
             }
 
+            // The image check of task accesses: the configuration map (the
+            // consumer thread registers itself in it) and the program's
+            // record of that thread's lookups. Fail-open to no check (the
+            // events then say they were not checked).
+            let resolver = match (
+                bpf.take_map("task_access_cfg")
+                    .and_then(|map| aya::maps::Array::<_, TaskAccessCfg>::try_from(map).ok()),
+                bpf.take_map("image_view")
+                    .and_then(|map| AyaHashMap::<_, u32, ImageView>::try_from(map).ok()),
+            ) {
+                (Some(cfg), Some(view)) => Some(ImageResolver {
+                    cfg,
+                    view,
+                    registered: false,
+                }),
+                _ => {
+                    debug!("image_view unavailable: task-access images unchecked (non-critical)");
+                    None
+                }
+            };
             if let Some(map) = bpf.take_map("proc_events") {
                 match aya::maps::RingBuf::try_from(map) {
                     Ok(ring) => {
                         crate::process_events::rundown_started();
-                        spawn_proc_event_thread(ring);
+                        spawn_proc_event_thread(ring, resolver);
                         spawn_proc_rundown();
                     }
                     Err(e) => {

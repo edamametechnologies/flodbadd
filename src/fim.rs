@@ -8483,6 +8483,8 @@ mod own_check_file_tests {
             creator_pid: None,
             creator_start_ms: None,
             runtime_switches: None,
+            image_identity: None,
+            image_verified: None,
         });
         let adoption = crate::own_checks::adopt_reported_with(&[report], &shell(), |_| false);
         println!(

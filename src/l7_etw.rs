@@ -1430,6 +1430,9 @@ mod win {
     /// One graded `PsOpenProcess`, ready to forward.
     struct TaskAccessRecord {
         timestamp_ms: u64,
+        /// When the open happened (the event's FILETIME): the requester the
+        /// image is read from must have existed then.
+        at_filetime: Option<u64>,
         requester_pid: u32,
         target_pid: u32,
         desired_access: u32,
@@ -1539,8 +1542,18 @@ mod win {
             })
             .unwrap_or_default();
         if requester.path.is_empty() {
-            // The opener is alive right now: ask the kernel.
+            // The opener is alive right now: ask the kernel, and take the
+            // creation time of the process that answered (read on both sides
+            // of the query, so a pid handed out again in between answers
+            // nothing): the open is the requester's only if that process
+            // existed when it happened.
+            let created = process_creation_filetime(pid);
             if let Some(path) = query_image_path(pid) {
+                if created.is_some() && created == process_creation_filetime(pid) {
+                    requester.started_at = created;
+                } else {
+                    requester.started_at = None;
+                }
                 requester.take_path(path);
             }
         }
@@ -1625,6 +1638,13 @@ mod win {
         let parent_path = requester
             .ppid
             .and_then(|ppid| verified_parent_path(table, ppid, requester.started_at));
+        // A Windows process never changes its image, but its pid is handed
+        // out again once it exits: the image read here is the requester's
+        // only if the process it was read from existed at the open.
+        let image_verified = crate::etw_process_payload::requester_existed_at_access(
+            requester.started_at,
+            record.at_filetime,
+        );
         proc_events::push(proc_events::ProcessEvent {
             timestamp_ms: record.timestamp_ms,
             kind: proc_events::ProcessEventKind::TaskAccess,
@@ -1650,6 +1670,8 @@ mod win {
             creator_pid: None,
             creator_start_ms: None,
             runtime_switches: None,
+            image_identity: None,
+            image_verified: Some(image_verified),
         });
     }
 
@@ -1791,6 +1813,7 @@ mod win {
         };
         let record = TaskAccessRecord {
             timestamp_ms: proc_events::now_ms(),
+            at_filetime: u64::try_from(header.TimeStamp).ok().filter(|t| *t > 0),
             requester_pid,
             target_pid,
             desired_access,
@@ -2450,6 +2473,8 @@ mod win {
                     creator_pid: None,
                     creator_start_ms: None,
                     runtime_switches: None,
+                    image_identity: None,
+                    image_verified: None,
                 });
                 // The attribution table was primed from a snapshot just before
                 // the session started; it already holds this process (or a
@@ -2632,6 +2657,8 @@ mod win {
                             creator_pid,
                             creator_start_ms,
                             runtime_switches: None,
+                            image_identity: None,
+                            image_verified: None,
                         });
                         table.insert(
                             pid,
@@ -2690,6 +2717,8 @@ mod win {
                                 creator_pid: None,
                                 creator_start_ms: None,
                                 runtime_switches: None,
+                                image_identity: None,
+                                image_verified: None,
                             });
                         }
                     }

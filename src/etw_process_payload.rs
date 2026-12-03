@@ -283,6 +283,14 @@ pub fn same_process_creation(a: Option<u64>, b: Option<u64>) -> bool {
     }
 }
 
+/// Whether the process an open's requester image was read from is the one
+/// that made the open: it was created no later than the open (both
+/// FILETIMEs). A process created after the open took the pid of one that
+/// exited in between; an unread creation or open time is no.
+pub fn requester_existed_at_access(created: Option<u64>, at: Option<u64>) -> bool {
+    matches!((created, at), (Some(created), Some(at)) if created > 0 && at > 0 && created <= at)
+}
+
 /// Whether a process start event's creator is the parent it names: the
 /// event's own process id (the process that created the child) against the
 /// parent id in its payload. A creator id that is not a process (0, the
@@ -326,6 +334,20 @@ pub fn creator_start_if_older(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The image read for an open's requester is the requester's only when
+    /// the process it was read from existed at the open: a process created
+    /// after it holds a pid the requester gave back, and an unread time
+    /// decides nothing.
+    #[test]
+    fn a_requester_image_is_its_own_only_from_a_process_older_than_the_open() {
+        assert!(requester_existed_at_access(Some(100), Some(200)));
+        assert!(requester_existed_at_access(Some(200), Some(200)));
+        assert!(!requester_existed_at_access(Some(201), Some(200)));
+        assert!(!requester_existed_at_access(None, Some(200)));
+        assert!(!requester_existed_at_access(Some(100), None));
+        assert!(!requester_existed_at_access(Some(0), Some(200)));
+    }
 
     /// The creator is the event's writer when that is another process;
     /// its start is kept only from a holder no younger than the child.

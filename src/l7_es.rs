@@ -586,6 +586,10 @@ mod macos {
             creator_pid: None,
             creator_start_ms: None,
             runtime_switches: None,
+            image_identity: None,
+            // The message names the requester's image as it was at the
+            // access, not as it is when the event is read.
+            image_verified: Some(true),
         });
     }
 
@@ -1054,6 +1058,8 @@ mod macos {
                     creator_pid: None,
                     creator_start_ms: None,
                     runtime_switches,
+                    image_identity: None,
+                    image_verified: None,
                 });
                 recorded += 1;
             }
@@ -1293,6 +1299,8 @@ mod macos {
                                 creator_pid: None,
                                 creator_start_ms: None,
                                 runtime_switches: None,
+                                image_identity: None,
+                                image_verified: None,
                             });
                         }
                         Some(Event::NotifyExec(exec)) => {
@@ -1433,6 +1441,8 @@ mod macos {
                                 creator_pid: None,
                                 creator_start_ms: None,
                                 runtime_switches,
+                                image_identity: None,
+                                image_verified: None,
                             });
                         }
                         Some(Event::NotifyExit(_)) => {
@@ -1519,6 +1529,8 @@ mod macos {
                                 creator_pid: None,
                                 creator_start_ms: None,
                                 runtime_switches: None,
+                                image_identity: None,
+                                image_verified: None,
                             });
                         }
                         Some(Event::NotifyGetTask(get_task)) => {
