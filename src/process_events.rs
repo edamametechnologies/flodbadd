@@ -205,7 +205,8 @@ pub struct ProcessEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_switches: Option<BTreeMap<String, bool>>,
     /// The kernel's identity of the process image, read at the event
-    /// (Linux: the inode and device of `mm->exe_file`): for an `Exec`, the
+    /// (Linux: the inode, its generation and the device of `mm->exe_file`):
+    /// for an `Exec`, the
     /// image the exec loaded; for a `TaskAccess`, the requester's image at
     /// the access. Two events name the same file exactly when their
     /// identities are equal, whatever path each was reached by. `None` where
@@ -227,14 +228,18 @@ pub struct ProcessEvent {
     pub image_verified: Option<bool>,
 }
 
-/// The kernel's identity of a process image: its inode number and the device
-/// of its filesystem, as the kernel holds them (not as `stat` reports them:
-/// some filesystems report another device). Only compared with another
-/// identity the same sensor read the same way.
+/// The kernel's identity of a process image: its inode number, the inode's
+/// generation and the device of its filesystem, as the kernel holds them (not
+/// as `stat` reports them: some filesystems report another device). The
+/// generation tells apart two inodes that share a number and a device (btrfs
+/// subvolumes share their superblock's device and number their inodes each
+/// from its own counter). Only compared with another identity the same
+/// sensor read the same way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ImageIdentity {
     pub inode: u64,
     pub device: u32,
+    pub generation: u32,
 }
 
 /// Whether the path a sensor read for a task access's requester after the
@@ -1156,10 +1161,12 @@ mod tests {
         let evil = ImageIdentity {
             inode: 4_242,
             device: 2_049,
+            generation: 7_301,
         };
         let platform = ImageIdentity {
             inode: 1_310_877,
             device: 2_049,
+            generation: 112,
         };
         let path = Some("/usr/bin/true");
         // The requester ran the access's image at both reads.
@@ -1197,6 +1204,37 @@ mod tests {
         assert!(!image_reads_name_access_image(
             Some(evil),
             [(None, Some(evil)), (None, Some(evil))]
+        ));
+    }
+
+    /// One inode number on one device is two files when the generations
+    /// differ (two btrfs subvolumes share their superblock's device and
+    /// number their inodes each from its own counter): a payload numbered
+    /// like a platform binary is not taken for it.
+    #[test]
+    fn an_identity_with_another_generation_is_another_image() {
+        let platform = ImageIdentity {
+            inode: 1_310_877,
+            device: 2_049,
+            generation: 112,
+        };
+        let same_number = ImageIdentity {
+            generation: 3_904_221,
+            ..platform
+        };
+        assert_ne!(platform, same_number);
+        let path = Some("/usr/bin/true");
+        assert!(!image_reads_name_access_image(
+            Some(same_number),
+            [(path, Some(platform)), (path, Some(platform))]
+        ));
+        assert!(!image_reads_name_access_image(
+            Some(platform),
+            [(path, Some(same_number)), (path, Some(platform))]
+        ));
+        assert!(image_reads_name_access_image(
+            Some(platform),
+            [(path, Some(platform)), (path, Some(platform))]
         ));
     }
 

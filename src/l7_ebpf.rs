@@ -177,23 +177,44 @@ mod linux {
         image_ino: u64,
         seen_ns: u64,
         image_dev: u32,
+        image_gen: u32,
         image_valid: u32,
+        image_pad: u32,
     }
     unsafe impl AyaPod for ImageView {}
 
+    impl ImageView {
+        /// The image the lookup saw, when it was taken at or after `since_ns`
+        /// (a lookup this thread made since then) and its image was read.
+        fn identity_since(&self, since_ns: u64) -> Option<crate::process_events::ImageIdentity> {
+            (self.image_valid != 0 && self.seen_ns >= since_ns).then_some(
+                crate::process_events::ImageIdentity {
+                    inode: self.image_ino,
+                    device: self.image_dev,
+                    generation: self.image_gen,
+                },
+            )
+        }
+    }
+
     /// Size of `struct proc_event` up to the image identity, and with it.
     const PROC_EVENT_TEXT_END: usize = 16 + 256;
-    const PROC_EVENT_LEN: usize = PROC_EVENT_TEXT_END + 16;
+    const PROC_EVENT_LEN: usize = PROC_EVENT_TEXT_END + 24;
 
     /// The image identity a process event carries (`image_ino`, `image_dev`,
-    /// `image_valid` after the text slot); `None` when the program did not
-    /// read it.
+    /// `image_gen`, `image_valid` after the text slot); `None` when the
+    /// program did not read it.
     fn event_image_identity(bytes: &[u8]) -> Option<crate::process_events::ImageIdentity> {
         let tail = bytes.get(PROC_EVENT_TEXT_END..PROC_EVENT_LEN)?;
         let inode = u64::from_ne_bytes(tail[0..8].try_into().ok()?);
         let device = u32::from_ne_bytes(tail[8..12].try_into().ok()?);
-        let valid = u32::from_ne_bytes(tail[12..16].try_into().ok()?);
-        (valid != 0).then_some(crate::process_events::ImageIdentity { inode, device })
+        let generation = u32::from_ne_bytes(tail[12..16].try_into().ok()?);
+        let valid = u32::from_ne_bytes(tail[16..20].try_into().ok()?);
+        (valid != 0).then_some(crate::process_events::ImageIdentity {
+            inode,
+            device,
+            generation,
+        })
     }
 
     /// `CLOCK_MONOTONIC` now, in nanoseconds: the clock of the program's
@@ -255,13 +276,7 @@ mod linux {
             pid: u32,
             since_ns: u64,
         ) -> Option<crate::process_events::ImageIdentity> {
-            let view = self.view.get(&pid, 0).ok()?;
-            (view.image_valid != 0 && view.seen_ns >= since_ns).then_some(
-                crate::process_events::ImageIdentity {
-                    inode: view.image_ino,
-                    device: view.image_dev,
-                },
-            )
+            self.view.get(&pid, 0).ok()?.identity_since(since_ns)
         }
 
         /// The requester's image path, read twice, and whether it names the
@@ -1548,6 +1563,31 @@ mod linux {
         use crate::sessions::Protocol;
         use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
         use std::time::{Duration, Instant};
+
+        /// The identity rides after the text slot: inode, device, generation,
+        /// then whether it was read.
+        #[test]
+        fn a_process_event_carries_its_image_identity_after_the_text() {
+            let mut bytes = vec![0u8; PROC_EVENT_LEN];
+            bytes[PROC_EVENT_TEXT_END..PROC_EVENT_TEXT_END + 8]
+                .copy_from_slice(&1_310_877u64.to_ne_bytes());
+            bytes[PROC_EVENT_TEXT_END + 8..PROC_EVENT_TEXT_END + 12]
+                .copy_from_slice(&2_049u32.to_ne_bytes());
+            bytes[PROC_EVENT_TEXT_END + 12..PROC_EVENT_TEXT_END + 16]
+                .copy_from_slice(&41u32.to_ne_bytes());
+            assert_eq!(event_image_identity(&bytes), None, "not read");
+            bytes[PROC_EVENT_TEXT_END + 16..PROC_EVENT_TEXT_END + 20]
+                .copy_from_slice(&1u32.to_ne_bytes());
+            assert_eq!(
+                event_image_identity(&bytes),
+                Some(crate::process_events::ImageIdentity {
+                    inode: 1_310_877,
+                    device: 2_049,
+                    generation: 41,
+                })
+            );
+            assert_eq!(event_image_identity(&bytes[..PROC_EVENT_LEN - 1]), None);
+        }
 
         /// Connections are retired at TCP_CLOSE: out of the live map (which
         /// used to keep every connection ever made and stop accepting new

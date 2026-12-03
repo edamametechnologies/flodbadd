@@ -159,14 +159,19 @@ struct proc_event {
     __u32 uid;
     char filename[256]; /* exec: binary path; fork/exit: comm */
     /* The kernel's identity of the process image (`mm->exe_file`'s inode
-     * number and its superblock's device), read at the event: for an exec,
-     * the image the exec loaded; for a task access, the requester's image
-     * at the access. Two events name the same file exactly when their
-     * identities are equal, whatever path each was reached by. image_valid
-     * is 0 where it was not read (other kinds, or the read failed). */
+     * number, its generation and its superblock's device), read at the
+     * event: for an exec, the image the exec loaded; for a task access, the
+     * requester's image at the access. Two events name the same file
+     * exactly when their identities are equal, whatever path each was
+     * reached by. The generation tells apart two inodes with one number on
+     * one device (btrfs subvolumes share their superblock's device and
+     * number their inodes each from its own counter). image_valid is 0
+     * where it was not read (other kinds, or the read failed). */
     __u64 image_ino;
     __u32 image_dev;
+    __u32 image_gen;
     __u32 image_valid;
+    __u32 image_pad;
 };
 
 /* The trimmed vmlinux.h carries none of these types; declare only the
@@ -178,8 +183,16 @@ struct super_block___local {
 
 struct inode___local {
     unsigned long i_ino;
+    __u32 i_generation;
     struct super_block___local *i_sb;
 } __attribute__((preserve_access_index));
+
+/* One image identity, as both readers take it. */
+struct image_id {
+    __u64 ino;
+    __u32 dev;
+    __u32 gen;
+};
 
 struct file___local {
     struct inode___local *f_inode;
@@ -191,7 +204,7 @@ struct mm_struct___local {
 
 /* The identity of the image `mm` runs. 0 when a pointer on the way is
  * null or a read fails (a kernel thread has no mm). */
-static __always_inline int read_mm_image(struct mm_struct___local *mm, __u64 *ino, __u32 *dev)
+static __always_inline int read_mm_image(struct mm_struct___local *mm, struct image_id *id)
 {
     if (!mm)
         return 0;
@@ -204,14 +217,18 @@ static __always_inline int read_mm_image(struct mm_struct___local *mm, __u64 *in
     unsigned long i_ino = 0;
     if (bpf_core_read(&i_ino, sizeof(i_ino), &inode->i_ino))
         return 0;
+    __u32 i_generation = 0;
+    if (bpf_core_read(&i_generation, sizeof(i_generation), &inode->i_generation))
+        return 0;
     struct super_block___local *sb = 0;
     if (bpf_core_read(&sb, sizeof(sb), &inode->i_sb) || !sb)
         return 0;
     unsigned int s_dev = 0;
     if (bpf_core_read(&s_dev, sizeof(s_dev), &sb->s_dev))
         return 0;
-    *ino = (__u64)i_ino;
-    *dev = (__u32)s_dev;
+    id->ino = (__u64)i_ino;
+    id->dev = (__u32)s_dev;
+    id->gen = i_generation;
     return 1;
 }
 
@@ -219,7 +236,9 @@ static __always_inline void clear_image(struct proc_event *ev)
 {
     ev->image_ino = 0;
     ev->image_dev = 0;
+    ev->image_gen = 0;
     ev->image_valid = 0;
+    ev->image_pad = 0;
 }
 
 /* The trimmed vmlinux.h carries no task_struct either; the same applies, so
@@ -232,25 +251,26 @@ struct task_struct___local {
 } __attribute__((preserve_access_index));
 
 /* The identity of the image `task` runs. */
-static __always_inline int read_task_image(struct task_struct___local *task, __u64 *ino, __u32 *dev)
+static __always_inline int read_task_image(struct task_struct___local *task, struct image_id *id)
 {
     if (!task)
         return 0;
     struct mm_struct___local *mm = 0;
     if (bpf_core_read(&mm, sizeof(mm), &task->mm))
         return 0;
-    return read_mm_image(mm, ino, dev);
+    return read_mm_image(mm, id);
 }
 
 static __always_inline void fill_current_image(struct proc_event *ev)
 {
-    __u64 ino = 0;
-    __u32 dev = 0;
+    struct image_id id = {};
     struct task_struct___local *me = (struct task_struct___local *)bpf_get_current_task();
-    if (read_task_image(me, &ino, &dev)) {
-        ev->image_ino = ino;
-        ev->image_dev = dev;
+    if (read_task_image(me, &id)) {
+        ev->image_ino = id.ino;
+        ev->image_dev = id.dev;
+        ev->image_gen = id.gen;
         ev->image_valid = 1;
+        ev->image_pad = 0;
     } else {
         clear_image(ev);
     }
@@ -802,7 +822,9 @@ struct image_view {
     __u64 image_ino;
     __u64 seen_ns;
     __u32 image_dev;
+    __u32 image_gen;
     __u32 image_valid;
+    __u32 image_pad;
 };
 
 struct {
@@ -821,8 +843,13 @@ static __always_inline void note_image_view(struct task_struct___local *target)
         return;
     struct image_view view = {};
     view.seen_ns = bpf_ktime_get_ns();
-    if (read_task_image(target, &view.image_ino, &view.image_dev))
+    struct image_id id = {};
+    if (read_task_image(target, &id)) {
+        view.image_ino = id.ino;
+        view.image_dev = id.dev;
+        view.image_gen = id.gen;
         view.image_valid = 1;
+    }
     bpf_map_update_elem(&image_view, &target_tgid, &view, BPF_ANY);
 }
 
