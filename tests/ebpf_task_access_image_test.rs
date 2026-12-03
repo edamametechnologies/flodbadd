@@ -5,7 +5,9 @@
 //! be named by that image; the sensor compares the kernel's identity of the
 //! image at the access with the one it sees when it reads the path, and says
 //! whether they match (`ProcessEvent::image_verified`). Skipped where the
-//! program is not loaded (not root, no BTF, no kprobe).
+//! program is not loaded (not root, no BTF, no kprobe), in a nested pid
+//! namespace (the program names host pids) and where `python3` or
+//! `/usr/bin/sleep` is missing.
 
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
 mod task_access_image {
@@ -61,6 +63,33 @@ mod task_access_image {
             .expect("the access reached the stream")
     }
 
+    /// This process runs in a pid namespace below the host's: its status
+    /// lists more than one pid (`NSpid`). The program names processes by
+    /// their host pids there, which this process cannot match.
+    fn in_a_nested_pid_namespace() -> bool {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|status| {
+                status
+                    .lines()
+                    .find(|line| line.starts_with("NSpid:"))
+                    .map(|line| line.split_whitespace().count() > 2)
+            })
+            .unwrap_or(false)
+    }
+
+    /// The programs the test runs are present.
+    fn tools_present() -> bool {
+        std::path::Path::new("/usr/bin/sleep").exists()
+            && Command::new("python3")
+                .arg("-c")
+                .arg("pass")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+    }
+
     fn python_exec(events: &[ProcessEvent]) -> &ProcessEvent {
         events
             .iter()
@@ -76,10 +105,18 @@ mod task_access_image {
             println!("skipped: needs root and a loaded eBPF program");
             return;
         }
+        if in_a_nested_pid_namespace() {
+            println!("skipped: a nested pid namespace (the kernel names host pids)");
+            return;
+        }
+        if !tools_present() {
+            println!("skipped: needs python3 and /usr/bin/sleep");
+            return;
+        }
         // Load the program and let the consumer thread register.
         let _ = l7_ebpf::ebpf_support();
         std::thread::sleep(Duration::from_millis(500));
-        let mut victim = Command::new("sleep")
+        let mut victim = Command::new("/usr/bin/sleep")
             .arg("30")
             .stdout(Stdio::null())
             .spawn()
