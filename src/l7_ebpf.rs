@@ -1564,6 +1564,34 @@ mod linux {
         use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
         use std::time::{Duration, Instant};
 
+        /// A view counts only when the lookup that wrote it was taken at or
+        /// after the read began and its image was read: a view an earlier
+        /// lookup left in the map says nothing about this read.
+        #[test]
+        fn an_image_view_counts_only_from_a_lookup_since_the_read_began() {
+            let view = ImageView {
+                image_ino: 77,
+                seen_ns: 1_000,
+                image_dev: 2_049,
+                image_gen: 9,
+                image_valid: 1,
+                image_pad: 0,
+            };
+            let seen = crate::process_events::ImageIdentity {
+                inode: 77,
+                device: 2_049,
+                generation: 9,
+            };
+            assert_eq!(view.identity_since(1_000), Some(seen));
+            assert_eq!(view.identity_since(999), Some(seen));
+            assert_eq!(view.identity_since(1_001), None, "an older lookup");
+            let unread = ImageView {
+                image_valid: 0,
+                ..view
+            };
+            assert_eq!(unread.identity_since(0), None, "an image not read");
+        }
+
         /// The identity rides after the text slot: inode, device, generation,
         /// then whether it was read.
         #[test]
