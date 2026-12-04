@@ -1494,6 +1494,24 @@ has to re-derive that from `EnableFlags`, not as a roadmap.
   decision. The tables keep the newest `ACTOR_RECORDS_PER_PATH` operations of
   a path, so more operations than that on one path between an event and its
   lookup leave the event's own out.
+- **An event time is converted when the event is delivered (open item,
+  2.3.5).** Each event's counter reading is converted against the clock read
+  at its delivery (`at_system_time`), so the conversion carries what the
+  clock moves during the delivery delay: its adjustment rate times the delay,
+  milliseconds a second while time synchronization corrects its phase; a
+  whole step for an event in flight when the clock is stepped (more than
+  50 ms forward refuses its own record, which leaves it unnamed or answered
+  by an older record, and moves its object past the notification for the
+  holder check; backward, an older record within the step reads nearer); and
+  the skew between the two reads. Two events delivered apart (separate
+  per-processor buffers, up to about a second) can also come out of their
+  counter order by the clock's movement over that gap, which matters to the
+  holder check's comparison of an object's last cleanup with a later use
+  below a millisecond. Planned: an offset kept per consumer thread and read
+  again when the event's counter has moved 100 ms or more or the offset 1 ms
+  or more, which restores the counter's exact order between events, takes
+  both clock reads off the per-event path and lets each refresh bracket its
+  pair of reads.
 - **A holder that opens the file itself stays measured.** An on-demand or
   scheduled antivirus scan, a backup or indexing agent, opens the files it
   reads: when one holds a store at the moment of its event and no record
