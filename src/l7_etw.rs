@@ -2987,6 +2987,11 @@ mod win {
         let Some(action) = decode(opcode, data, ptr_size) else {
             return;
         };
+        // The marks of objects opened on unwatched files hold for the roots
+        // they were made against (`FileObjectPaths::follow_roots`). Read
+        // before an open of this event is classed against the roots.
+        let roots = crate::fim_attribution::roots_version();
+        THREAD_FILE_OBJECTS.with(|objects| objects.borrow_mut().follow_roots(roots));
         // The key of the file the event names, for the access record
         // (`note_access`).
         let file_key = crate::etw_fileio_payload::file_key(opcode, data, ptr_size);

@@ -89,10 +89,20 @@ struct Roots {
     /// Which publication this set is (0: none): what [`set_roots`] returned
     /// to the watcher that published it.
     generation: u64,
+    /// Which installed set this is ([`roots_version`]).
+    version: u64,
 }
 
 /// Numbers the publications of this process, from 1.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Numbers every set installed in this process, from 1: a publication, a
+/// replacement of its sensor-only roots, a withdrawal.
+static VERSION: AtomicU64 = AtomicU64::new(0);
+
+fn next_version() -> u64 {
+    VERSION.fetch_add(1, Ordering::Relaxed) + 1
+}
 
 fn spellings(roots: &[PathBuf]) -> Vec<String> {
     let mut set = std::collections::BTreeSet::new();
@@ -148,6 +158,7 @@ pub fn set_roots_with_record_only(
         recursive,
         record_only: spellings(record_only),
         generation,
+        version: next_version(),
     }));
     generation
 }
@@ -166,6 +177,7 @@ pub fn replace_record_only_if(generation: u64, record_only: &[PathBuf]) -> bool 
         recursive: current.recursive,
         record_only: spellings(record_only),
         generation,
+        version: next_version(),
     });
     let previous = ROOTS.compare_and_swap(&current, replaced);
     std::sync::Arc::ptr_eq(&*previous, &current)
@@ -174,7 +186,10 @@ pub fn replace_record_only_if(generation: u64, record_only: &[PathBuf]) -> bool 
 /// Forget the roots, whoever published them. After this nothing is
 /// attributable until a watcher publishes again.
 pub fn clear_roots() {
-    ROOTS.store(std::sync::Arc::new(Roots::default()));
+    ROOTS.store(std::sync::Arc::new(Roots {
+        version: next_version(),
+        ..Roots::default()
+    }));
 }
 
 /// Forget the roots when they are still the publication `generation` names:
@@ -186,13 +201,27 @@ pub fn clear_roots_if(generation: u64) -> bool {
     if generation == 0 || current.generation != generation {
         return false;
     }
-    let previous = ROOTS.compare_and_swap(&current, std::sync::Arc::new(Roots::default()));
+    let withdrawn = std::sync::Arc::new(Roots {
+        version: next_version(),
+        ..Roots::default()
+    });
+    let previous = ROOTS.compare_and_swap(&current, withdrawn);
     std::sync::Arc::ptr_eq(&*previous, &current)
 }
 
 /// The generation of the installed roots; 0 when none is installed.
 pub fn roots_generation() -> u64 {
     ROOTS.load().generation
+}
+
+/// Which set of roots is installed: changes with every publication,
+/// replacement of the sensor-only roots and withdrawal; 0 before the first.
+/// A reader that classified a path against the roots ([`is_attributable`])
+/// and kept the answer knows from it when the answer may no longer hold.
+/// Read it before the classification, so that a change between the two
+/// reads makes the kept answer look older, never newer.
+pub fn roots_version() -> u64 {
+    ROOTS.load().version
 }
 
 /// Number of installed root spellings. For logging and tests.
@@ -328,7 +357,22 @@ mod tests {
         assert!(!is_record_only("/tmp/fim-attr-store/p/audit/t.jsonl"));
         assert!(is_record_only("/tmp/fim-attr-store/p/other/t.jsonl"));
         assert!(is_attributable("/tmp/fim-attr-store/p/audit/t.jsonl"));
+
+        // Every change of the installed set is a new version: a publication,
+        // a replacement of its sensor-only roots, a withdrawal.
+        let published = roots_version();
+        let generation = roots_generation();
+        assert!(replace_record_only_if(
+            generation,
+            &[PathBuf::from("/tmp/fim-attr-other")]
+        ));
+        let replaced = roots_version();
+        assert_ne!(replaced, published);
+        assert!(clear_roots_if(generation));
+        let withdrawn = roots_version();
+        assert_ne!(withdrawn, replaced);
         clear_roots();
+        assert_ne!(roots_version(), withdrawn);
     }
 
     #[test]

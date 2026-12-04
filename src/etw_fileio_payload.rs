@@ -370,6 +370,9 @@ pub struct FileObjectPaths {
     /// The objects opened, during the session, on a file no lookup asks
     /// about, and when.
     elsewhere: std::collections::HashMap<u64, std::time::Instant>,
+    /// The roots `elsewhere` was classed against
+    /// (`fim_attribution::roots_version`).
+    roots: u64,
     max_entries: usize,
     ttl: std::time::Duration,
 }
@@ -379,8 +382,26 @@ impl FileObjectPaths {
         Self {
             objects: std::collections::HashMap::new(),
             elsewhere: std::collections::HashMap::new(),
+            roots: 0,
             max_entries: max_entries.max(1),
             ttl,
+        }
+    }
+
+    /// The roots now in force are `roots` (`fim_attribution::roots_version`).
+    /// An object was marked against the roots of its open: once they change
+    /// (a watcher started or stopped, its store roots replaced), no mark
+    /// says any more that its file is one no lookup asks about. A browser
+    /// that opened its databases while no watcher ran holds them when one
+    /// starts; marked, its operations and closes would stay out of the
+    /// record for as long as it holds them, and the close of another process
+    /// that read the file would be named its closer. Unmarked, the object is
+    /// one whose open the session did not see, as an object older than the
+    /// session: its operations go to the file its key names.
+    pub fn follow_roots(&mut self, roots: u64) {
+        if roots != self.roots {
+            self.elsewhere.clear();
+            self.roots = roots;
         }
     }
 
@@ -1474,8 +1495,10 @@ impl FileAccesses {
                     .filter(|(waiting_key, _, _)| *waiting_key == key)
                     .map(|(_, op, elsewhere)| (op.clone(), *elsewhere))
                     .collect();
-                self.unresolved
-                    .retain(|(waiting_key, _, _)| *waiting_key != key);
+                if !waiting.is_empty() {
+                    self.unresolved
+                        .retain(|(waiting_key, _, _)| *waiting_key != key);
+                }
                 let (elsewhere, own): (Vec<_>, Vec<_>) =
                     waiting.into_iter().partition(|(_, elsewhere)| *elsewhere);
                 if let Some(at_us) = own.iter().map(|(op, _)| op.at_us).max() {
@@ -1981,6 +2004,11 @@ mod tests {
         access_table: FileAccessTable,
         /// The paths no lookup asks about: those under this directory.
         unrecorded: Option<&'static str>,
+        /// Whether a watcher has published its roots: before, no lookup
+        /// asks about any path.
+        published: bool,
+        /// Which set of roots is in force (`fim_attribution::roots_version`).
+        roots: u64,
     }
 
     /// The monitor's own process in the replays.
@@ -1994,7 +2022,15 @@ mod tests {
                 accesses: FileAccesses::new(64, std::time::Duration::from_secs(120)),
                 access_table: FileAccessTable::new("replay_accesses"),
                 unrecorded: None,
+                published: true,
+                roots: 1,
             }
+        }
+
+        /// A watcher starts (`true`) or stops: the roots change.
+        fn publish(&mut self, published: bool) {
+            self.published = published;
+            self.roots += 1;
         }
 
         fn key(path: &str) -> String {
@@ -2003,7 +2039,7 @@ mod tests {
 
         /// Whether a lookup can ask about `path` (`is_attributable`).
         fn attributable(&self, path: &str) -> bool {
-            self.unrecorded.is_none_or(|dir| !path.starts_with(dir))
+            self.published && self.unrecorded.is_none_or(|dir| !path.starts_with(dir))
         }
 
         fn note(
@@ -2041,6 +2077,7 @@ mod tests {
         /// One event of `pid` at kernel time `at_us` (Unix microseconds).
         fn apply(&mut self, pid: u32, at_us: u64, opcode: u8, payload: &[u8]) {
             let now = std::time::Instant::now();
+            self.objects.follow_roots(self.roots);
             let at_ms = at_us / 1_000;
             let file_key = file_key(opcode, payload, 8);
             let Some(action) = decode(opcode, payload, 8) else {
@@ -3908,6 +3945,100 @@ mod tests {
         );
     }
 
+    /// An object a process opened while no watcher ran is not taken for one
+    /// opened elsewhere once a watcher starts: a browser opens its databases
+    /// when it starts and holds them, and a watcher starts when protection
+    /// is turned on, or again after it was turned off. The object's
+    /// operations and its close are the store's by its key, as those of an
+    /// object older than the session. Taken for one opened elsewhere, they
+    /// stayed out of the record for as long as the browser held the store:
+    /// the browser's close was not there to be named, and the close of a
+    /// process that had only read the store was named the closer of the
+    /// browser's next write, measured.
+    #[test]
+    fn an_object_opened_before_the_roots_keeps_its_operations() {
+        const OWNER: u32 = 7160;
+        const READER: u32 = 5312;
+        // The owner's object on the store, the reader's, the monitor's
+        // probe.
+        const H: u64 = 0xffff_880d_b4f9_8e70;
+        const R: u64 = 0xffff_880d_b4fa_0b70;
+        const M: u64 = 0xffff_880d_b4fa_17f0;
+        const K: u64 = 0xffff_cf07_a2e5_1710;
+        let store = r"\Device\HarddiskVolume3\Users\u\AppData\Local\Google\Chrome\User Data\Default\Login Data";
+        let t0 = 1_796_402_858_000u64;
+        // No watcher runs when the owner opens the store; one starts, and
+        // its probe names the store's key.
+        let opened_before_the_roots = |replay: &mut Replay| {
+            replay.publish(false);
+            replay.apply(
+                OWNER,
+                t0 * 1_000,
+                FILEIO_CREATE,
+                &rec_open(H, 0x0100_0060, store),
+            );
+            replay.apply(
+                OWNER,
+                (t0 + 1) * 1_000,
+                FILEIO_READ,
+                &rec_rw(H, K, 0x0006_0a00),
+            );
+            replay.publish(true);
+            replay.apply(
+                MONITOR,
+                (t0 + 100) * 1_000,
+                FILEIO_CREATE,
+                &rec_open(M, 0x0100_0000, store),
+            );
+            replay.apply(
+                MONITOR,
+                (t0 + 101) * 1_000,
+                FILEIO_QUERY_INFO,
+                &rec_info(M, K, 5),
+            );
+        };
+
+        // The owner writes the store and closes its handle: its close is
+        // the store's, measured.
+        let mut replay = Replay::new();
+        opened_before_the_roots(&mut replay);
+        for (at, opcode, payload) in [
+            (200, FILEIO_WRITE, rec_rw(H, K, 0x0006_0a00)),
+            (202, FILEIO_CLEANUP, rec_simple(H, K)),
+            (203, FILEIO_CLOSE, rec_simple(H, K)),
+        ] {
+            replay.apply(OWNER, (t0 + at) * 1_000, opcode, &payload);
+        }
+        assert_eq!(
+            replay.arbitrated(store, t0 + 300, None),
+            Some((OWNER, true))
+        );
+
+        // The owner holds it; a process opens it on its path, reads it and
+        // closes it, and the owner writes after that close. The reader's
+        // close is not the write's: at most a guess.
+        let mut replay = Replay::new();
+        opened_before_the_roots(&mut replay);
+        for (pid, at, opcode, payload) in [
+            (READER, 150, FILEIO_CREATE, rec_open(R, 0x0100_0060, store)),
+            (READER, 151, FILEIO_READ, rec_rw(R, K, 0x0006_0a00)),
+            (READER, 152, FILEIO_CLEANUP, rec_simple(R, K)),
+            (READER, 153, FILEIO_CLOSE, rec_simple(R, K)),
+            (OWNER, 200, FILEIO_WRITE, rec_rw(H, K, 0x0006_0a00)),
+        ] {
+            replay.apply(pid, (t0 + at) * 1_000, opcode, &payload);
+        }
+        assert_eq!(
+            replay.standing(store, OWNER, t0 + 200),
+            HolderStanding::OwnObject
+        );
+        assert_eq!(
+            replay.arbitrated(store, t0 + 300, None),
+            Some((READER, false)),
+            "the reader's close named the writer of the owner's write"
+        );
+    }
+
     /// An object opened on a file no lookup asks about is known as such
     /// until it is freed (FileIo/Close), not at the close of its last handle
     /// (the object still takes operations then); an open at its address, of
@@ -3941,6 +4072,13 @@ mod tests {
         objects.opened(FO, "C:/w/d".to_string(), true, now);
         assert!(!objects.opened_elsewhere(FO));
         assert_eq!(objects.path(FO), Some("C:/w/d".to_string()));
+        // A mark holds for the roots it was made against.
+        objects.follow_roots(1);
+        objects.opened(FO, "C:/elsewhere/e".to_string(), false, now);
+        objects.follow_roots(1);
+        assert!(objects.opened_elsewhere(FO), "the same roots");
+        objects.follow_roots(2);
+        assert!(!objects.opened_elsewhere(FO), "marked against other roots");
         // Bounded like the recorded objects.
         let mut objects = FileObjectPaths::new(10, std::time::Duration::from_secs(120));
         for i in 0..25u64 {
