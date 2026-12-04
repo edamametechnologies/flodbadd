@@ -2634,8 +2634,8 @@ mod win {
 
                 // When the child came to exist: its own creation time while it
                 // is alive (the same kernel clock as its parent's), else the
-                // event's (system time: the session does not ask for raw
-                // timestamps).
+                // event's, a system time: the session delivers the counter and
+                // the callback converts it at delivery (`at_system_time`).
                 // The parent the payload names may differ from the creating
                 // process; the event header names the process that wrote the
                 // event, and a parent is verified only when it is that one.
