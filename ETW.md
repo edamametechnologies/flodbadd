@@ -376,7 +376,12 @@ the monitor's own opens of the files it watches (the holder probe, the
 content hash). The session reads the monitor's own events for that only, so
 the file behind a handle older than the session is named when the monitor
 probes it, before its holders are settled. Operations on a key not named yet
-wait in a bounded queue (`UNRESOLVED_ACCESSES_MAX`).
+wait in a bounded queue (`UNRESOLVED_ACCESSES_MAX`). An operation through an
+object the session saw opened on a path that is not recorded goes by its key
+only to a file shown to exist then, an object of it with that key open
+(`access_is_elsewhere`, `FileAccesses::observe_elsewhere`): the key may be
+one a watched file had a moment before, or the one the next watched file
+gets.
 
 A rename carries the old name's latest write to the new name
 (`etw_fileio_payload::carry_write_record`), at the write's own kernel time: a
@@ -1331,6 +1336,71 @@ and a delivery backlog is seconds. Each session's clock, as `OpenTraceW`
 reports it (`LogfileHeader.ReservedFlags`), is checked when it opens and
 logged once if it is not the performance counter both sessions ask for; the
 kernel session's is kept (`kernel_session_clock`).
+
+### 2026-12-04 -- a key goes only to a file it is shown to belong to
+
+The access record files an operation by the file key it carries, and the
+kernel reuses a key as soon as its file is gone. An operation through an
+object opened on a path that is not recorded (`fim_attribution::is_attributable`)
+names no file, so it went by its key alone: under the name the key last had
+(a watched file gone a moment before), or into the unresolved queue, which
+hands every operation waiting for a key to the first file that names it. A
+service writing, closing and deleting small files of its own outside the
+watch roots takes, within milliseconds, the keys a browser's profile files
+had and the keys the browser's next temp file gets. Its close was then a
+close of the browser's store in the record, and for a store write that no
+record explained (a save by `ReplaceFileW` whose rename carried no write to
+the store's name, the first save of a quiet period) the closer named the
+service as the writer, measured or as a guess. It was seen on a Windows 10
+host with the clocks agreeing, and in the measurement below no holder was
+listed for any of these writes: the service held nothing of the browser's.
+
+The file-object table now also keeps the objects opened, during the
+session, on a path that is not recorded, by address only
+(`FileObjectPaths::opened_elsewhere`, `freed`). Such an object is another
+file's, or the recorded file's own opened under another of its names (the
+same file, the same key). The access record tells them apart by the file's
+existence: each object it holds keeps the key its operations carried
+(`ObjectRecord::key`), and an operation through such an object that names
+no recorded file (`etw_fileio_payload::access_is_elsewhere`, in
+`l7_etw::note_access`) is filed under the file its key names only when an
+object of that file, with that key, was open at the operation's time
+(`FileAccesses::observe_elsewhere`, `PathAccesses::key_alive_at`). A key is
+reused only once every object of its file is freed, so a reused key never
+passes; a file held open by its owner does. An operation waiting for an
+unnamed key is taken by the file that names it under the same condition. An
+object opened before the session, or whose open the session missed, is
+filed by its key as before.
+
+| Event | Effect on the address's mark |
+|---|---|
+| Open of a path that is not recorded | Marked |
+| Open of a recorded path | Unmarked |
+| `FileIo/RenamePath` | Marked when the new name is not recorded, unmarked when it is |
+| `FileIo/Cleanup` | None: the object still takes operations after its last handle closes |
+| `FileIo/Close` | Unmarked |
+| Marks full (65,536) | Marks older than 120 s go; if still full, the oldest tenth |
+
+Measured on Windows Server 2025 with the harness of the clock entry, a
+browser-like store saved by `ReplaceFileW` (a temp file written and flushed,
+`MoveFileW` refused) six times a round, 300 ms apart, on a sync file and on a
+network state file of a watched profile, and a second process standing in for
+the service: its directory held open outside the roots, a 512-byte file
+written and closed and an older one deleted every 2 ms. Six rounds, idle, the
+clocks agreeing:
+
+| Build | Store modifies with a writer | Credited to the service | Every event with a writer |
+|---|---|---|---|
+| Before | 266 of 272 | 7 (2 measured, 5 as guesses), each by the closer, no holder listed | 1,450 of 1,498 |
+| Every such operation left out (a first version) | 264 of 269 | 0 | 1,438 of 1,495 |
+| The change | 265 of 271 | 0 | 1,431 of 1,499 |
+
+No other writer was wrong in any run. Renames are named from the namespace
+record, which does not read the access record; they varied between runs
+(222 to 242 of 284). The first version also left out a watched file's own
+operations made under another of its names; the change keeps them while the
+file is held open
+(`a_store_written_under_another_of_its_names_keeps_its_writer`).
 
 ### 2026-11-29 -- a reported check is taken over on its identity; each removal measured again
 
