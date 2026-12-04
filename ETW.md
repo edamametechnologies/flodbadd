@@ -1285,6 +1285,21 @@ the watch root. Without an adjustment, the load alone left 612 of 612 named.
 The routine correction that time synchronization made after the adjustment
 moved the converted times 350 ms the other way within a minute.
 
+The offset also names wrong writers. Measured again on the 2.3.4 tree with a
+browser-like store under a sensitive profile path (a save through a temp
+file renamed over the store, a journal created, written and deleted) and
+each writer checked against the process that did the write: after the same
+adjustment, 73 of 573 events were named, and in two of three runs a store
+event was credited, as its measured writer, to a process that never wrote
+it (the git processes of the same round; an antivirus engine scanning the
+file just written). For the engine no write record explained the event and
+no closer was found: the holder check reads the objects that existed at the
+notification (`PathAccesses::standing`), every operation through the
+writer's object read as later than the notification, and a holder the
+session never saw is named the measured writer. With the change, every event
+of the same runs was named and named right (2,012 events, idle and under
+load).
+
 The sessions now deliver the raw counter (`PROCESS_TRACE_MODE_RAW_TIMESTAMP`)
 and each callback converts it against the counter and the system clock read
 together at delivery (`qpc_to_filetime_now`): the time elapsed since the
