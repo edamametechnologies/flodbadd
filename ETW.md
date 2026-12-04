@@ -377,8 +377,9 @@ content hash). The session reads the monitor's own events for that only, so
 the file behind a handle older than the session is named when the monitor
 probes it, before its holders are settled. Operations on a key not named yet
 wait in a bounded queue (`UNRESOLVED_ACCESSES_MAX`). An operation through an
-object the session saw opened on a path that is not recorded goes by its key
-only to a file shown to exist then, an object of it with that key open
+object the session saw opened, under the roots in force, on a path that is
+not recorded goes by its key only to a file shown to exist when the
+operation is read, an object of it with that key open
 (`access_is_elsewhere`, `FileAccesses::observe_elsewhere`): the key may be
 one a watched file had a moment before, or the one the next watched file
 gets.
@@ -1366,11 +1367,35 @@ no recorded file (`etw_fileio_payload::access_is_elsewhere`, in
 `l7_etw::note_access`) is filed under the file its key names only when an
 object of that file, with that key, was open at the operation's time
 (`FileAccesses::observe_elsewhere`, `PathAccesses::key_alive_at`). A key is
-reused only once every object of its file is freed, so a reused key never
-passes; a file held open by its owner does. An operation waiting for an
-unnamed key is taken by the file that names it under the same condition. An
-object opened before the session, or whose open the session missed, is
-filed by its key as before.
+reused only once every object of its file is freed, so a reused key does not
+pass when the session saw the old file's objects freed (`FileIo/Close`).
+Where it did not, one can: an object whose close was lost reads as open until
+the record drops it, 40 s after its last operation (`FILE_ACCESS_TTL_SECS`),
+and a close delivered after an operation of the key's next file (the two in
+different processors' buffers) lets that operation through. Liveness is
+decided when the operation is read, not when a lookup asks: an operation
+filed stays filed. A file held open by its owner passes while the record
+holds the owner's object, that is within 40 s of its last operation; an
+object opened under another of the file's names is marked, not in the
+record, and does not count. An operation waiting for an unnamed key is taken
+by the file that names it under the same condition. An object opened before
+the session, or whose open the session missed, is filed by its key as
+before.
+
+A mark holds for the roots in force at the object's open
+(`FileObjectPaths::follow_roots`, `fim_attribution::roots_version`): a change
+of the roots (a watcher started or stopped, its store roots replaced) forgets
+every mark. The session runs from the first capture start, or the file
+monitor's first event, until the process ends; the roots exist only while a
+watcher runs. With capture on and the monitor off, after protection was
+turned off (the session keeps running) and between a capture start and the
+watcher's, every open is of a path that is not recorded. A browser started
+then holds its databases through objects marked before the watcher started:
+their operations and closes stayed out of the record for as long as it held
+them, and the close of a process that read a store in between was named the
+closer of the browser's next write, measured
+(`an_object_opened_before_the_roots_keeps_its_operations`). Forgotten, such
+an object is one whose open the session missed: filed by its key.
 
 | Event | Effect on the address's mark |
 |---|---|
@@ -1379,6 +1404,7 @@ filed by its key as before.
 | `FileIo/RenamePath` | Marked when the new name is not recorded, unmarked when it is |
 | `FileIo/Cleanup` | None: the object still takes operations after its last handle closes |
 | `FileIo/Close` | Unmarked |
+| A change of the roots | Every mark forgotten |
 | Marks full (65,536) | Marks older than 120 s go; if still full, the oldest tenth |
 
 Measured on Windows Server 2025 with the harness of the clock entry, a
