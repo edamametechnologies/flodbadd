@@ -1376,8 +1376,9 @@ different processors' buffers) lets that operation through. Liveness is
 decided when the operation is read, not when a lookup asks: an operation
 filed stays filed. A file held open by its owner passes while the record
 holds the owner's object, that is within 40 s of its last operation; an
-object opened under another of the file's names is marked, not in the
-record, and does not count. An operation waiting for an unnamed key is taken
+object opened under another of the file's names is marked and cannot by
+itself show the file alive (once one of its operations is filed while the
+file is alive, its record takes the key and keeps it alive like any other). An operation waiting for an unnamed key is taken
 by the file that names it under the same condition. An object opened before
 the session, or whose open the session missed, is filed by its key as
 before.
