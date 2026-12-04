@@ -1268,7 +1268,13 @@ earlier operation's record. The holder settling, the closer, the delivery
 mark and the comparisons with kernel creation times (the program image of a
 pid, the check that a task-access requester existed at its open) read the
 same converted times. Before 2.3.4 a lookup took the latest record of a path
-whatever its time, which no clock offset could refuse.
+whatever its time, which no clock offset could refuse: the writer lookups of
+released clients are unaffected. Their comparisons with kernel creation times
+(`process_events::start_matching_event`,
+`etw_process_payload::same_process_creation`, one second each) were exposed
+to the same offset once it passed a second, falling to unmeasured (a start
+not matched, an image not carried over), never to a wrong verdict; the
+change repairs them too.
 
 Measured on Windows Server 2025 with a harness on the file monitor and the
 session (every 45 s: a git worktree added and removed under a watched temp
@@ -1303,12 +1309,17 @@ load).
 The sessions now deliver the raw counter (`PROCESS_TRACE_MODE_RAW_TIMESTAMP`)
 and each callback converts it against the counter and the system clock read
 together at delivery (`qpc_to_filetime_now`): the time elapsed since the
-event, by the counter, before the clock's present reading. The error is the
-counter's drift over the delivery delay, microseconds. Every reader keeps
-reading the event header's time, now on the system clock: the attribution
-and namespace tables, the access record, the delivery mark, the process
-table, the program images, the task-access records, the store-writer record
-and the ring.
+event, by the counter, before the clock's present reading. The error is what
+the clock itself moves while the event waits for delivery: its adjustment
+rate times the delay (microseconds a second, milliseconds a second while
+time synchronization corrects its phase: about 50 ms over an 8 s backlog at
+the 0.6 % rate measured above), a whole step for an event in flight when the
+clock is stepped, and the skew between the counter read and the clock read
+(normally a fraction of a microsecond), which reads the event later. Every
+reader keeps reading the event header's time, now on the system clock: the
+attribution and namespace tables, the access record, the delivery mark, the
+process table, the program images, the task-access records, the store-writer
+record and the ring.
 
 ### 2026-11-29 -- a reported check is taken over on its identity; each removal measured again
 

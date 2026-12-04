@@ -156,8 +156,13 @@ pub fn filetime_to_unix_us(filetime: i64) -> Option<u64> {
 /// with the session's age, while the file monitor stamps its notifications
 /// with the system clock's present reading and takes an operation as the one
 /// behind a notification only within `EVENT_TIME_SLACK_MS` of it. Converted
-/// against the present reading, the two share one clock, within the
-/// counter's drift over the delivery delay (a few seconds).
+/// against the present reading, the two share one clock, up to what the clock
+/// itself moves while the event waits for delivery: its adjustment rate times
+/// the delay (microseconds a second, milliseconds a second while time
+/// synchronization corrects its phase), a whole step for an event in flight
+/// when the clock is stepped, and the skew between the counter read and the
+/// clock read (normally a fraction of a microsecond), which reads the event
+/// later.
 pub fn qpc_to_filetime_now(
     raw_qpc: i64,
     qpc_now: i64,
