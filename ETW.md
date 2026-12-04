@@ -60,6 +60,13 @@ On a kernel-logger session the `EnableFlags` bitmask is what selects the
 providers. The module additionally calls `EnableTraceEx2` for the TCP/IP and
 Process provider GUIDs and ignores both results.
 
+Both sessions stamp events with the performance counter (`ClientContext`
+1) and are opened with `PROCESS_TRACE_MODE_RAW_TIMESTAMP`: each callback
+converts the counter reading against the system clock as it reads at delivery
+(`qpc_to_filetime_now`, `at_system_time`), so every event time is on the
+clock the file monitor stamps its notifications with (see "2026-12-03 --
+event times on the present system clock" below).
+
 The callback dispatches on the provider GUID. Besides the four above it reads
 one class no flag selects: `RT_LostEvent`, which a real-time consumer receives
 when the session lost events before delivering them. Each one is counted
@@ -1241,6 +1248,52 @@ record's prune, which walked every file it held every thousand operations,
 and the rest to recording each operation (decoding reads, queries and
 controls, normalizing the path, the record's map). The prune now runs every
 five seconds.
+
+### 2026-12-03 -- event times on the present system clock
+
+The sessions stamp events with the performance counter, and ProcessTrace
+converted each reading to a system time from the session's start. The system
+clock is adjusted after that start (time synchronization slews it and steps
+it), the counter is not, so every converted time moved away from the system
+clock by the sum of the adjustments since the session started, growing with
+the session's age. The file monitor stamps a notification with the system
+clock as it reads then, and since 2.3.4 takes an operation as the one behind
+a notification only when its kernel time is at most `EVENT_TIME_SLACK_MS`
+(50 ms) after it (`record_explains_event`). Once the converted times ran
+more than 50 ms ahead of the system clock, the event's own record was
+refused at the notification and at both deferred lookups, and the event kept
+no writer: creates and deletes, notified a few milliseconds after their
+operation, almost always; a modify notified later than the offset took an
+earlier operation's record. The holder settling, the closer, the delivery
+mark and the comparisons with kernel creation times (the program image of a
+pid, the check that a task-access requester existed at its open) read the
+same converted times. Before 2.3.4 a lookup took the latest record of a path
+whatever its time, which no clock offset could refuse.
+
+Measured on Windows Server 2025 with a harness on the file monitor and the
+session (every 45 s: a git worktree added and removed under a watched temp
+root, a burst of creates, modifies and deletes, a node writer): on a fresh
+session the converted times were 0 to 1 ms from the system clock and every
+event was named; after the system clock was set back 300 ms, as a time
+synchronization step does, the converted times read 305 ms ahead and 3 of
+514 events were named over the next five rounds (each unnamed event's own
+record was in the table, 305 to 309 ms after its notification). The same
+harness on 2.3.3 named 813 of 813 events across the same adjustment, and with
+the change 833 of 833, the converted times staying within 1 ms of the clock;
+598 of 598 with a parallel build and 4,000 file operations a second outside
+the watch root. Without an adjustment, the load alone left 612 of 612 named.
+The routine correction that time synchronization made after the adjustment
+moved the converted times 350 ms the other way within a minute.
+
+The sessions now deliver the raw counter (`PROCESS_TRACE_MODE_RAW_TIMESTAMP`)
+and each callback converts it against the counter and the system clock read
+together at delivery (`qpc_to_filetime_now`): the time elapsed since the
+event, by the counter, before the clock's present reading. The error is the
+counter's drift over the delivery delay, microseconds. Every reader keeps
+reading the event header's time, now on the system clock: the attribution
+and namespace tables, the access record, the delivery mark, the process
+table, the program images, the task-access records, the store-writer record
+and the ring.
 
 ### 2026-11-29 -- a reported check is taken over on its identity; each removal measured again
 

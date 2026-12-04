@@ -142,6 +142,38 @@ pub fn filetime_to_unix_us(filetime: i64) -> Option<u64> {
     u64::try_from(since_epoch / 10).ok()
 }
 
+/// The system time (FILETIME) of an event the kernel stamped with the
+/// performance counter reading `raw_qpc`, against the counter and the system
+/// clock read together now (`qpc_now`, `now_filetime`) at the counter's
+/// frequency `qpc_frequency`: the system clock's present reading less the
+/// time elapsed since the event by the counter. `None` for an unstamped event
+/// or a reading that does not convert.
+///
+/// The sessions stamp events with the performance counter. Left to
+/// ProcessTrace, the counter is converted from the session's start: once the
+/// system clock has been adjusted since (time synchronization slews it and
+/// steps it), every converted time is off by the adjustment, which grows
+/// with the session's age, while the file monitor stamps its notifications
+/// with the system clock's present reading and takes an operation as the one
+/// behind a notification only within `EVENT_TIME_SLACK_MS` of it. Converted
+/// against the present reading, the two share one clock, within the
+/// counter's drift over the delivery delay (a few seconds).
+pub fn qpc_to_filetime_now(
+    raw_qpc: i64,
+    qpc_now: i64,
+    now_filetime: i64,
+    qpc_frequency: i64,
+) -> Option<i64> {
+    if raw_qpc <= 0 || qpc_frequency <= 0 || now_filetime <= 0 {
+        return None;
+    }
+    let elapsed_100ns =
+        (i128::from(qpc_now) - i128::from(raw_qpc)) * 10_000_000 / i128::from(qpc_frequency);
+    i64::try_from(i128::from(now_filetime) - elapsed_100ns)
+        .ok()
+        .filter(|filetime| *filetime > 0)
+}
+
 #[cfg(all(target_os = "windows", feature = "etw"))]
 mod win {
     use super::*;
@@ -162,8 +194,8 @@ mod win {
         EVENT_RECORD, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_FLAG_FILE_IO_INIT,
         EVENT_TRACE_FLAG_IMAGE_LOAD, EVENT_TRACE_FLAG_NETWORK_TCPIP, EVENT_TRACE_FLAG_PROCESS,
         EVENT_TRACE_LOGFILEW, EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE,
-        PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME, TRACE_LEVEL_INFORMATION,
-        WNODE_FLAG_TRACED_GUID,
+        PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_RAW_TIMESTAMP,
+        PROCESS_TRACE_MODE_REAL_TIME, TRACE_LEVEL_INFORMATION, WNODE_FLAG_TRACED_GUID,
     };
     use windows::Win32::System::Threading::GetCurrentProcessId;
 
@@ -741,8 +773,11 @@ mod win {
 
                 let mut logfile = EVENT_TRACE_LOGFILEW::default();
                 logfile.LoggerName = windows::core::PWSTR(name_wide.as_ptr() as *mut u16);
-                logfile.Anonymous1.ProcessTraceMode =
-                    PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
+                // The counter as the kernel read it: the callback converts it
+                // against the present system clock (`at_system_time`).
+                logfile.Anonymous1.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME
+                    | PROCESS_TRACE_MODE_EVENT_RECORD
+                    | PROCESS_TRACE_MODE_RAW_TIMESTAMP;
                 logfile.Anonymous2.EventRecordCallback = Some(audit_record_callback);
                 let trace_handle = OpenTraceW(&mut logfile);
                 if trace_handle.Value == u64::MAX {
@@ -936,8 +971,11 @@ mod win {
                 // Open the trace for consumption
                 let mut logfile = EVENT_TRACE_LOGFILEW::default();
                 logfile.LoggerName = windows::core::PWSTR(logger_name_wide.as_ptr() as *mut u16);
-                logfile.Anonymous1.ProcessTraceMode =
-                    PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
+                // The counter as the kernel read it: the callback converts it
+                // against the present system clock (`at_system_time`).
+                logfile.Anonymous1.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME
+                    | PROCESS_TRACE_MODE_EVENT_RECORD
+                    | PROCESS_TRACE_MODE_RAW_TIMESTAMP;
                 logfile.Anonymous2.EventRecordCallback = Some(event_record_callback);
 
                 let trace_handle = OpenTraceW(&mut logfile);
@@ -1738,11 +1776,54 @@ mod win {
     /// requesters, which are dropped as ring pre-filtering (the constant
     /// csrss / lsass / svchost / MsMpEng background). ATTACH-grade opens are
     /// forwarded regardless of the requester's path.
+    /// A copy of `record` whose timestamp, the performance counter reading
+    /// the sessions deliver (`PROCESS_TRACE_MODE_RAW_TIMESTAMP`), is the
+    /// system time of the event against the system clock's present reading
+    /// (`super::qpc_to_filetime_now`); 0, read as unstamped, when it does
+    /// not convert. Every reader of an event's time takes it from here: the
+    /// attribution tables, the access record, the delivery mark, the process
+    /// table, the task-access records and the ring.
+    fn at_system_time(record: &EVENT_RECORD) -> EVENT_RECORD {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn QueryPerformanceCounter(count: *mut i64) -> i32;
+            fn QueryPerformanceFrequency(frequency: *mut i64) -> i32;
+        }
+        static FREQUENCY: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+        let frequency = *FREQUENCY.get_or_init(|| {
+            let mut frequency = 0i64;
+            // SAFETY: the call writes one i64 to a valid location.
+            match unsafe { QueryPerformanceFrequency(&mut frequency) } {
+                0 => 0,
+                _ => frequency,
+            }
+        });
+        let mut counter = 0i64;
+        // SAFETY: the call writes one i64 to a valid location.
+        let counted = unsafe { QueryPerformanceCounter(&mut counter) } != 0;
+        // `SystemTime::now` reads GetSystemTimePreciseAsFileTime.
+        let now_filetime = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|since| i64::try_from(since.as_nanos() / 100).ok())
+            .and_then(|ticks| ticks.checked_add(FILETIME_UNIX_EPOCH));
+        let mut event = *record;
+        event.EventHeader.TimeStamp = match now_filetime {
+            Some(now) if counted => {
+                super::qpc_to_filetime_now(record.EventHeader.TimeStamp, counter, now, frequency)
+                    .unwrap_or(0)
+            }
+            _ => 0,
+        };
+        event
+    }
+
     unsafe extern "system" fn audit_record_callback(record: *mut EVENT_RECORD) {
         if record.is_null() {
             return;
         }
-        let event = &*record;
+        // The event's time on the system clock as it reads now.
+        let event = &at_system_time(&*record);
         let header = &event.EventHeader;
         if header.ProviderId != KERNEL_AUDIT_API_CALLS_GUID {
             return;
@@ -2146,7 +2227,8 @@ mod win {
         if record.is_null() {
             return;
         }
-        let event = &*record;
+        // The event's time on the system clock as it reads now.
+        let event = &at_system_time(&*record);
         let header = &event.EventHeader;
         let provider = header.ProviderId;
         let opcode = header.EventDescriptor.Opcode;
@@ -3727,6 +3809,59 @@ mod tests {
         // Before the Unix epoch, and the unset timestamp.
         assert_eq!(filetime_to_unix_ms(0), None);
         assert_eq!(filetime_to_unix_ms(i64::MIN), None);
+    }
+
+    #[test]
+    fn a_counter_reading_is_the_present_clock_less_the_time_since() {
+        // A 10 MHz counter; the event 1.5 s before the present reading.
+        let frequency = 10_000_000;
+        let now = 134_000_000_000_000_000;
+        assert_eq!(
+            qpc_to_filetime_now(1_000_000_000, 1_015_000_000, now, frequency),
+            Some(now - 15_000_000)
+        );
+        // Another frequency, the same elapsed time.
+        assert_eq!(
+            qpc_to_filetime_now(3_000_000, 7_500_000, now, 3_000_000),
+            Some(now - 15_000_000)
+        );
+        // Unstamped, no frequency, no clock.
+        assert_eq!(qpc_to_filetime_now(0, 1_015_000_000, now, frequency), None);
+        assert_eq!(qpc_to_filetime_now(1, 2, now, 0), None);
+        assert_eq!(qpc_to_filetime_now(1, 2, 0, frequency), None);
+    }
+
+    /// The system clock was set back 200 ms by time synchronization 30
+    /// minutes into the session, and a notification is handled 5 ms after
+    /// its operation. Converted from the session's start, the operation
+    /// reads 195 ms after its notification and is refused as a later one;
+    /// converted against the present clock it is the operation behind it.
+    #[test]
+    fn a_clock_adjusted_since_the_session_started_keeps_the_events_own_record() {
+        use crate::etw_fileio_payload::record_explains_event;
+        let frequency: i64 = 10_000_000;
+        let (start_counter, start_clock) = (1_000_000_i64, 134_000_000_000_000_000_i64);
+        let operation_counter = start_counter + 30 * 60 * frequency;
+        let from_start = start_clock + (operation_counter - start_counter) * 10_000_000 / frequency;
+        let operation_clock = from_start - 2_000_000;
+        let notified_ms = filetime_to_unix_ms(operation_clock + 50_000).unwrap();
+        assert!(!record_explains_event(
+            filetime_to_unix_ms(from_start).unwrap(),
+            notified_ms
+        ));
+        // Delivered 1.2 s after the operation.
+        let delivered = qpc_to_filetime_now(
+            operation_counter,
+            operation_counter + 12 * frequency / 10,
+            operation_clock + 12_000_000,
+            frequency,
+        )
+        .unwrap();
+        assert_eq!(delivered, operation_clock);
+        assert!(record_explains_event(
+            filetime_to_unix_ms(delivered).unwrap(),
+            notified_ms
+        ));
     }
 
     #[test]
