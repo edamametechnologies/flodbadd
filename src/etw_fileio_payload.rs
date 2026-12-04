@@ -359,8 +359,17 @@ fn utf16_cstring(bytes: &[u8]) -> String {
 /// service and the antivirus engine were named as the writers of a
 /// browser's `Local State` and `Preferences` for hours. Eviction by age only
 /// runs when the table is full.
+///
+/// The objects opened on a path no lookup asks about are kept apart, by
+/// address only, until they are freed ([`Self::opened_elsewhere`]): the
+/// access record files an operation through one of them by its key only
+/// under a file the key is shown to still belong to
+/// ([`FileAccesses::observe_elsewhere`]).
 pub struct FileObjectPaths {
     objects: std::collections::HashMap<u64, (String, std::time::Instant)>,
+    /// The objects opened, during the session, on a file no lookup asks
+    /// about, and when.
+    elsewhere: std::collections::HashMap<u64, std::time::Instant>,
     max_entries: usize,
     ttl: std::time::Duration,
 }
@@ -369,6 +378,7 @@ impl FileObjectPaths {
     pub fn new(max_entries: usize, ttl: std::time::Duration) -> Self {
         Self {
             objects: std::collections::HashMap::new(),
+            elsewhere: std::collections::HashMap::new(),
             max_entries: max_entries.max(1),
             ttl,
         }
@@ -387,8 +397,21 @@ impl FileObjectPaths {
             // The address now names a file nobody asks about: whatever it
             // named before is gone.
             self.objects.remove(&file_object);
+            if self.elsewhere.len() >= self.max_entries
+                && !self.elsewhere.contains_key(&file_object)
+            {
+                evict_oldest(
+                    &mut self.elsewhere,
+                    self.max_entries,
+                    self.ttl,
+                    now,
+                    |seen| *seen,
+                );
+            }
+            self.elsewhere.insert(file_object, now);
             return;
         }
+        self.elsewhere.remove(&file_object);
         if self.objects.len() >= self.max_entries && !self.objects.contains_key(&file_object) {
             self.evict(now);
         }
@@ -398,6 +421,23 @@ impl FileObjectPaths {
     /// `file_object` was closed: its path, if it was recorded.
     pub fn released(&mut self, file_object: u64) -> Option<String> {
         self.objects.remove(&file_object).map(|(path, _)| path)
+    }
+
+    /// `file_object` was freed (FileIo/Close): its address names nothing
+    /// until the next open reuses it.
+    pub fn freed(&mut self, file_object: u64) {
+        self.objects.remove(&file_object);
+        self.elsewhere.remove(&file_object);
+    }
+
+    /// Whether `file_object` was opened, during the session, on a path no
+    /// lookup asks about, and has not been freed since. The kernel reuses a
+    /// file's key as soon as the file is gone: an operation through such an
+    /// object can carry the key a watched file had a moment before, or the
+    /// key the next watched file gets; or the object is a watched file's own,
+    /// opened under another of its names.
+    pub fn opened_elsewhere(&self, file_object: u64) -> bool {
+        self.elsewhere.contains_key(&file_object)
     }
 
     /// The path `file_object` names, if its open was recorded.
@@ -417,21 +457,50 @@ impl FileObjectPaths {
     /// table is still full of live objects the oldest tenth. The newest
     /// object is the one whose write is about to arrive.
     fn evict(&mut self, now: std::time::Instant) {
-        let ttl = self.ttl;
-        self.objects
-            .retain(|_, (_, seen)| now.saturating_duration_since(*seen) < ttl);
-        if self.objects.len() >= self.max_entries {
-            let mut by_age: Vec<(u64, std::time::Instant)> = self
-                .objects
-                .iter()
-                .map(|(key, (_, seen))| (*key, *seen))
-                .collect();
-            by_age.sort_by_key(|(_, seen)| *seen);
-            for (key, _) in by_age.iter().take((self.max_entries / 10).max(1)) {
-                self.objects.remove(key);
-            }
+        evict_oldest(
+            &mut self.objects,
+            self.max_entries,
+            self.ttl,
+            now,
+            |(_, seen)| *seen,
+        );
+    }
+}
+
+/// Room for one more in a table of at most `max_entries` objects: the
+/// entries older than `ttl` go, and when the table is still full the oldest
+/// tenth.
+fn evict_oldest<V>(
+    table: &mut std::collections::HashMap<u64, V>,
+    max_entries: usize,
+    ttl: std::time::Duration,
+    now: std::time::Instant,
+    seen: impl Fn(&V) -> std::time::Instant,
+) {
+    table.retain(|_, value| now.saturating_duration_since(seen(value)) < ttl);
+    if table.len() >= max_entries {
+        let mut by_age: Vec<(u64, std::time::Instant)> = table
+            .iter()
+            .map(|(key, value)| (*key, seen(value)))
+            .collect();
+        by_age.sort_by_key(|(_, at)| *at);
+        for (key, _) in by_age.iter().take((max_entries / 10).max(1)) {
+            table.remove(key);
         }
     }
+}
+
+/// Whether an operation through `object` that names no file the record
+/// keeps (`named`) went through an object opened during the session on a
+/// path no lookup asks about ([`FileObjectPaths::opened_elsewhere`]): the
+/// access record takes it through [`FileAccesses::observe_elsewhere`], which
+/// files it only under a file its key is shown to still belong to.
+pub fn access_is_elsewhere(
+    objects: &FileObjectPaths,
+    object: Option<(u64, ObjectUse)>,
+    named: bool,
+) -> bool {
+    !named && object.is_some_and(|(file_object, _)| objects.opened_elsewhere(file_object))
 }
 
 /// How far a record's kernel time may follow the time an event was handled
@@ -658,6 +727,9 @@ pub struct ObjectRecord {
     /// The kernel time of the first operation seen through it.
     pub first_at_us: u64,
     pub recorded_at: std::time::Instant,
+    /// The file key its operations carried: the file it is an object of
+    /// (an open carries none).
+    pub key: Option<u64>,
 }
 
 impl ObjectRecord {
@@ -674,6 +746,7 @@ impl ObjectRecord {
             closed_at_us: (op.kind == ObjectUse::Close).then_some(op.at_us),
             first_at_us: op.at_us,
             recorded_at: op.recorded_at,
+            key: None,
         }
     }
 
@@ -885,6 +958,35 @@ impl PathAccesses {
             Some(record) => record.used(op),
             None => self.push(ObjectRecord::started(op)),
         }
+    }
+
+    /// Note one operation that carried the file key `key`: the object it
+    /// went through is an object of that file.
+    pub fn note_keyed(&mut self, op: &FileOperation, key: u64) {
+        self.note(op);
+        if let Some(record) = self
+            .objects
+            .iter_mut()
+            .filter(|o| {
+                o.object == op.object && o.closed_at_us.is_none_or(|closed| op.at_us <= closed)
+            })
+            .min_by_key(|o| o.first_at_us)
+        {
+            record.key.get_or_insert(key);
+        }
+    }
+
+    /// Whether the file whose key is `key` is shown to exist at `at_us`: an
+    /// object of it, as its operations carried the key, was open then (seen
+    /// first at or before that moment, freed after it). A key names one file
+    /// while any object of the file exists; the kernel reuses it only once
+    /// every object is freed.
+    pub fn key_alive_at(&self, key: u64, at_us: u64) -> bool {
+        self.objects.iter().any(|o| {
+            o.key == Some(key)
+                && o.first_at_us <= at_us
+                && o.closed_at_us.is_none_or(|closed| closed >= at_us)
+        })
     }
 
     fn push(&mut self, record: ObjectRecord) {
@@ -1235,7 +1337,9 @@ pub const UNRESOLVED_ACCESSES_MAX: usize = 8_192;
 pub struct FileAccesses {
     /// Each named key's path, when it was last named, and the file's class.
     key_paths: std::collections::HashMap<u64, (String, std::time::Instant, AccessClass)>,
-    unresolved: std::collections::VecDeque<(u64, FileOperation)>,
+    /// Operations waiting for their key to be named, and whether each went
+    /// through an object opened on a path the record does not keep.
+    unresolved: std::collections::VecDeque<(u64, FileOperation, bool)>,
     max_keys: usize,
     ttl: std::time::Duration,
     /// When the record last dropped what is older than its TTL.
@@ -1316,7 +1420,7 @@ impl FileAccesses {
         match (file_key, named) {
             (Some(key), _) => self.record(key, op, table),
             // An open carries no key: it is recorded under its path.
-            (None, Some(path_key)) => self.note_at(path_key, &op, table),
+            (None, Some(path_key)) => self.note_at(path_key, &op, None, table),
             (None, None) => {}
         }
     }
@@ -1364,20 +1468,33 @@ impl FileAccesses {
                 }
             }
             None => {
-                let waiting: Vec<FileOperation> = self
+                let waiting: Vec<(FileOperation, bool)> = self
                     .unresolved
                     .iter()
-                    .filter(|(waiting_key, _)| *waiting_key == key)
-                    .map(|(_, op)| op.clone())
+                    .filter(|(waiting_key, _, _)| *waiting_key == key)
+                    .map(|(_, op, elsewhere)| (op.clone(), *elsewhere))
                     .collect();
-                if let Some(at_us) = waiting.iter().map(|op| op.at_us).max() {
-                    self.unresolved
-                        .retain(|(waiting_key, _)| *waiting_key != key);
+                self.unresolved
+                    .retain(|(waiting_key, _, _)| *waiting_key != key);
+                let (elsewhere, own): (Vec<_>, Vec<_>) =
+                    waiting.into_iter().partition(|(_, elsewhere)| *elsewhere);
+                if let Some(at_us) = own.iter().map(|(op, _)| op.at_us).max() {
                     self.with_entry(table, path_key.clone(), at_us, now, |entry| {
-                        for op in &waiting {
-                            entry.note(op);
+                        for (op, _) in &own {
+                            entry.note_keyed(op, key);
                         }
                     });
+                }
+                // An operation through an object opened under another name
+                // is this file's only where the file is shown to exist then
+                // (`observe_elsewhere`).
+                for (op, _) in &elsewhere {
+                    let alive = table
+                        .get(&path_key)
+                        .is_some_and(|records| records.key_alive_at(key, op.at_us));
+                    if alive {
+                        self.note_at(path_key.clone(), op, Some(key), table);
+                    }
                 }
             }
         }
@@ -1430,19 +1547,78 @@ impl FileAccesses {
                 return;
             }
             let path = path.clone();
-            self.note_at(path, &op, table);
+            self.note_at(path, &op, Some(key), table);
             return;
         }
+        self.wait(key, op, false);
+    }
+
+    /// One FileIo operation of `pid` through `object`, an object the session
+    /// saw opened on a path the record does not keep
+    /// ([`FileObjectPaths::opened_elsewhere`]), naming no file the record
+    /// keeps. The kernel reuses a file's key as soon as the file is gone, so
+    /// the key may be one a recorded file had a moment before, or the one
+    /// the next recorded file gets; or the object is the recorded file's
+    /// itself, opened under another of its names. The operation is filed
+    /// under the file its key names only when that file is shown to exist
+    /// at the operation's time (an object of it open then:
+    /// [`PathAccesses::key_alive_at`]), which a reused key never is; it
+    /// waits for an unnamed key under the same condition.
+    pub fn observe_elsewhere(
+        &mut self,
+        pid: u32,
+        object: (u64, ObjectUse),
+        file_key: Option<u64>,
+        at_us: u64,
+        now: std::time::Instant,
+        table: &FileAccessTable,
+    ) {
+        let Some(key) = file_key else {
+            return;
+        };
+        let op = FileOperation {
+            pid,
+            object: object.0,
+            kind: object.1,
+            at_us,
+            recorded_at: now,
+        };
+        let Some((path, _, class)) = self.key_paths.get(&key) else {
+            self.wait(key, op, true);
+            return;
+        };
+        if *class == AccessClass::Excluded {
+            return;
+        }
+        let path = path.clone();
+        if table
+            .get(&path)
+            .is_some_and(|records| records.key_alive_at(key, at_us))
+        {
+            self.note_at(path, &op, Some(key), table);
+        }
+    }
+
+    fn wait(&mut self, key: u64, op: FileOperation, elsewhere: bool) {
         if self.unresolved.len() >= UNRESOLVED_ACCESSES_MAX {
             self.unresolved.pop_front();
         }
-        self.unresolved.push_back((key, op));
+        self.unresolved.push_back((key, op, elsewhere));
     }
 
-    fn note_at(&mut self, path_key: String, op: &FileOperation, table: &FileAccessTable) {
+    fn note_at(
+        &mut self,
+        path_key: String,
+        op: &FileOperation,
+        key: Option<u64>,
+        table: &FileAccessTable,
+    ) {
         let now = op.recorded_at;
         let ttl = self.ttl;
-        self.with_entry(table, path_key, op.at_us, now, |entry| entry.note(op));
+        self.with_entry(table, path_key, op.at_us, now, |entry| match key {
+            Some(key) => entry.note_keyed(op, key),
+            None => entry.note(op),
+        });
         let Some(pruned_at) = self.pruned_at else {
             self.pruned_at = Some(now);
             return;
@@ -1803,6 +1979,8 @@ mod tests {
         writes: dashmap::DashMap<String, PathActorRecords<u32>>,
         accesses: FileAccesses,
         access_table: FileAccessTable,
+        /// The paths no lookup asks about: those under this directory.
+        unrecorded: Option<&'static str>,
     }
 
     /// The monitor's own process in the replays.
@@ -1815,11 +1993,17 @@ mod tests {
                 writes: dashmap::DashMap::new(),
                 accesses: FileAccesses::new(64, std::time::Duration::from_secs(120)),
                 access_table: FileAccessTable::new("replay_accesses"),
+                unrecorded: None,
             }
         }
 
         fn key(path: &str) -> String {
             crate::win_path_normalize::normalize_win_path(path)
+        }
+
+        /// Whether a lookup can ask about `path` (`is_attributable`).
+        fn attributable(&self, path: &str) -> bool {
+            self.unrecorded.is_none_or(|dir| !path.starts_with(dir))
         }
 
         fn note(
@@ -1830,6 +2014,19 @@ mod tests {
             named: Option<&str>,
             at_us: u64,
         ) {
+            if access_is_elsewhere(&self.objects, object, named.is_some()) {
+                if let (Some(pid), Some(object)) = (pid, object) {
+                    self.accesses.observe_elsewhere(
+                        pid,
+                        object,
+                        file_key,
+                        at_us,
+                        std::time::Instant::now(),
+                        &self.access_table,
+                    );
+                }
+                return;
+            }
             self.accesses.observe(
                 pid,
                 object,
@@ -1856,10 +2053,16 @@ mod tests {
                         file_object: Some(fo),
                         path,
                         ..
-                    } => self.objects.opened(fo, path, true, now),
+                    } => {
+                        let attributable = self.attributable(&path);
+                        self.objects.opened(fo, path, attributable, now)
+                    }
                     FileIoAction::Release { file_object } => {
                         let path = self.objects.released(file_object);
                         self.note(None, None, file_key, path.as_deref(), 0);
+                        if opcode == FILEIO_CLOSE {
+                            self.objects.freed(file_object);
+                        }
                     }
                     FileIoAction::Access { file_object }
                     | FileIoAction::Write { file_object }
@@ -1877,7 +2080,8 @@ mod tests {
                     file_object, path, ..
                 } => {
                     if let Some(fo) = file_object {
-                        self.objects.opened(fo, path.clone(), true, now);
+                        let attributable = self.attributable(&path);
+                        self.objects.opened(fo, path.clone(), attributable, now);
                         let named = self.objects.path(fo);
                         self.note(Some(pid), reading.object, file_key, named.as_deref(), at_us);
                     }
@@ -1901,6 +2105,9 @@ mod tests {
                 FileIoAction::Release { file_object } => {
                     let path = self.objects.released(file_object);
                     self.note(Some(pid), reading.object, file_key, path.as_deref(), at_us);
+                    if opcode == FILEIO_CLOSE {
+                        self.objects.freed(file_object);
+                    }
                 }
                 FileIoAction::Access { file_object }
                 | FileIoAction::SetInfo { file_object, .. } => {
@@ -1919,8 +2126,10 @@ mod tests {
                             |_| true,
                         );
                     }
-                    self.objects.opened(fo, new_path.clone(), true, now);
-                    self.note(Some(pid), reading.object, file_key, Some(&new_path), at_us);
+                    let attributable = self.attributable(&new_path);
+                    self.objects.opened(fo, new_path.clone(), attributable, now);
+                    let named = Some(new_path.as_str()).filter(|_| attributable);
+                    self.note(Some(pid), reading.object, file_key, named, at_us);
                 }
                 _ => {}
             }
@@ -3482,6 +3691,263 @@ mod tests {
         observe(6, 0x2, ObjectUse::Use, "c:/t/new.rlib", s + 2_000);
         assert!(table.get("c:/t/new.o").is_none(), "moved");
         assert_eq!(table.get("c:/t/new.rlib").map(|r| r.len()), Some(1));
+    }
+
+    /// A service churning small files of its own outside the watched trees
+    /// gets, from the kernel, the key a watched store's file had a moment
+    /// before (the store's file gone), or the key the browser's next temp
+    /// file gets (its own file gone). Its operations go through objects the
+    /// session saw it open on its own files: they stay out of the store's
+    /// record either way. Before 2.3.4 was released they were filed under
+    /// the store by the key, and the service's close was named the store's
+    /// writer for a save no record explained (the closer).
+    #[test]
+    fn a_service_s_own_files_at_a_reused_key_are_not_a_watched_store_s() {
+        const SAVER: u32 = 3544;
+        const SERVICE: u32 = 2092;
+        // The saver's objects on the store and on its next temp file; the
+        // service's objects on two of its own files.
+        const A: u64 = 0xffff_880d_b4f9_8e70;
+        const D: u64 = 0xffff_880d_b4f9_eaa0;
+        const B: u64 = 0xffff_880d_b4fa_0b70;
+        const C: u64 = 0xffff_880d_b4fa_17f0;
+        // The store's key, reused by the service's first file; the service's
+        // second file's key, reused by the saver's temp file.
+        const K_STORE: u64 = 0xffff_cf07_a2e5_1710;
+        const K_NEXT: u64 = 0xffff_cf07_a2de_9a10;
+        let dir = r"\Device\HarddiskVolume3\Users\u\AppData\Local\Google\Chrome\User Data\Profile 1\Sync Data";
+        let store = format!(r"{dir}\Nigori.bin");
+        let temp = format!(r"{dir}\C7E0.tmp");
+        let own = r"\Device\HarddiskVolume3\ProgramData\Svc";
+        let state1 = format!(r"{own}\state1.json");
+        let state2 = format!(r"{own}\state2.json");
+        let t0 = 1_796_402_858_000u64;
+
+        let events: Vec<(u32, u64, u8, Vec<u8>)> = vec![
+            // The store written in place and closed; its file is then gone
+            // from memory and the kernel reuses its key.
+            (SAVER, 0, FILEIO_CREATE, rec_open(A, 0x0100_0060, &store)),
+            (SAVER, 1, FILEIO_WRITE, rec_rw(A, K_STORE, 0x0006_0a00)),
+            (SAVER, 2, FILEIO_CLEANUP, rec_simple(A, K_STORE)),
+            (SAVER, 3, FILEIO_CLOSE, rec_simple(A, K_STORE)),
+            // The service's own file at the reused key.
+            (
+                SERVICE,
+                200,
+                FILEIO_CREATE,
+                rec_open(B, 0x0500_0060, &state1),
+            ),
+            (SERVICE, 201, FILEIO_WRITE, rec_rw(B, K_STORE, 0x0006_0a00)),
+            (SERVICE, 202, FILEIO_CLEANUP, rec_simple(B, K_STORE)),
+            (SERVICE, 203, FILEIO_CLOSE, rec_simple(B, K_STORE)),
+            // Another of its files, gone at once; the saver's temp file gets
+            // its key.
+            (
+                SERVICE,
+                500,
+                FILEIO_CREATE,
+                rec_open(C, 0x0500_0060, &state2),
+            ),
+            (SERVICE, 501, FILEIO_WRITE, rec_rw(C, K_NEXT, 0x0006_0a00)),
+            (SERVICE, 502, FILEIO_CLEANUP, rec_simple(C, K_NEXT)),
+            (SERVICE, 503, FILEIO_CLOSE, rec_simple(C, K_NEXT)),
+            (SAVER, 600, FILEIO_CREATE, rec_open(D, 0x0500_0060, &temp)),
+            (SAVER, 601, FILEIO_WRITE, rec_rw(D, K_NEXT, 0x0006_0a00)),
+            (
+                SAVER,
+                602,
+                FILEIO_RENAME_PATH,
+                rec_path_op(D, K_NEXT, 10, &store),
+            ),
+            (SAVER, 603, FILEIO_CLEANUP, rec_simple(D, K_NEXT)),
+            (SAVER, 604, FILEIO_CLOSE, rec_simple(D, K_NEXT)),
+        ];
+        let mut replay = Replay::new();
+        replay.unrecorded = Some(r"\Device\HarddiskVolume3\ProgramData\");
+        let apply_through = |replay: &mut Replay, until_ms: u64| {
+            for (pid, at, opcode, payload) in events.iter().filter(|e| e.1 <= until_ms) {
+                replay.apply(*pid, (t0 + at) * 1_000, *opcode, payload);
+            }
+        };
+        apply_through(&mut replay, 203);
+        // A modify of the store that no record explains: the last close of
+        // the store within the window is the saver's own, measured.
+        assert_eq!(
+            replay.arbitrated(&store, t0 + 400, None),
+            Some((SAVER, true)),
+            "the service's close of its own file is not the store's"
+        );
+        assert_eq!(
+            replay.standing(&store, SERVICE, t0 + 400),
+            HolderStanding::Unseen
+        );
+
+        let mut replay = Replay::new();
+        replay.unrecorded = Some(r"\Device\HarddiskVolume3\ProgramData\");
+        apply_through(&mut replay, 604);
+        // The temp file, now the store, holds the saver's objects only:
+        // neither the service's object at the store's old key nor the one
+        // whose operations waited for the key the temp file got.
+        {
+            let records = replay
+                .access_table
+                .get(&Replay::key(&store))
+                .expect("the store's record");
+            assert!(
+                !records.objects.iter().any(|object| object.object == B),
+                "filed under the key's last name"
+            );
+            assert!(
+                !records.objects.iter().any(|object| object.object == C),
+                "handed to the next file to name the key"
+            );
+            assert!(records
+                .objects
+                .iter()
+                .all(|object| object.users.iter().all(|user| user.pid != SERVICE)));
+        }
+        assert_eq!(
+            replay.standing(&store, SAVER, t0 + 620),
+            HolderStanding::OwnObject
+        );
+        assert_eq!(
+            replay.standing(&store, SERVICE, t0 + 620),
+            HolderStanding::Unseen
+        );
+        assert_eq!(
+            replay.arbitrated(&store, t0 + 620, None),
+            Some((SAVER, true))
+        );
+        assert!(replay.access_table.get(&Replay::key(&state1)).is_none());
+        assert!(replay.access_table.get(&Replay::key(&state2)).is_none());
+    }
+
+    /// The other side of the rule above: a process that opens a watched
+    /// store under another of its names (a hard link outside the watched
+    /// trees) operates on the store itself, at the store's live key. While
+    /// the store is shown to exist (its owner holds it open, as a browser
+    /// holds its databases), the operations are the store's, and the
+    /// process that wrote and closed it is its closer, measured: whether
+    /// the store's key was already named, or named only later by the
+    /// monitor's own probe (the owner's handle older than the session).
+    #[test]
+    fn a_store_written_under_another_of_its_names_keeps_its_writer() {
+        const OWNER: u32 = 7160;
+        const WRITER: u32 = 5312;
+        // The owner's object on the store, the writer's object opened
+        // through the link, the monitor's probe.
+        const H: u64 = 0xffff_880d_b4f9_8e70;
+        const L: u64 = 0xffff_880d_b4fa_0b70;
+        const M: u64 = 0xffff_880d_b4fa_17f0;
+        const K: u64 = 0xffff_cf07_a2e5_1710;
+        let store = r"\Device\HarddiskVolume3\Users\u\AppData\Local\Google\Chrome\User Data\Default\Network\Cookies";
+        let link = r"\Device\HarddiskVolume3\ProgramData\Cache\c.db";
+        let t0 = 1_796_402_858_000u64;
+        let through_the_link = |replay: &mut Replay| {
+            for (pid, at, opcode, payload) in [
+                (WRITER, 100, FILEIO_CREATE, rec_open(L, 0x0100_0060, link)),
+                (WRITER, 101, FILEIO_WRITE, rec_rw(L, K, 0x0006_0a00)),
+                (WRITER, 102, FILEIO_CLEANUP, rec_simple(L, K)),
+                (WRITER, 103, FILEIO_CLOSE, rec_simple(L, K)),
+            ] {
+                replay.apply(pid, (t0 + at) * 1_000, opcode, &payload);
+            }
+        };
+
+        // The owner opened the store during the session and holds it.
+        let mut replay = Replay::new();
+        replay.unrecorded = Some(r"\Device\HarddiskVolume3\ProgramData\");
+        replay.apply(
+            OWNER,
+            t0 * 1_000,
+            FILEIO_CREATE,
+            &rec_open(H, 0x0100_0060, store),
+        );
+        replay.apply(
+            OWNER,
+            (t0 + 1) * 1_000,
+            FILEIO_READ,
+            &rec_rw(H, K, 0x0006_0a00),
+        );
+        through_the_link(&mut replay);
+        assert_eq!(
+            replay.arbitrated(store, t0 + 300, None),
+            Some((WRITER, true))
+        );
+        assert_eq!(
+            replay.standing(store, WRITER, t0 + 101),
+            HolderStanding::OwnObject
+        );
+
+        // The owner's handle is older than the session: the key is named
+        // by the monitor's probe after the write.
+        let mut replay = Replay::new();
+        replay.unrecorded = Some(r"\Device\HarddiskVolume3\ProgramData\");
+        replay.apply(
+            OWNER,
+            (t0 + 1) * 1_000,
+            FILEIO_READ,
+            &rec_rw(H, K, 0x0006_0a00),
+        );
+        through_the_link(&mut replay);
+        replay.apply(
+            MONITOR,
+            (t0 + 300) * 1_000,
+            FILEIO_CREATE,
+            &rec_open(M, 0x0100_0000, store),
+        );
+        replay.apply(
+            MONITOR,
+            (t0 + 301) * 1_000,
+            FILEIO_QUERY_INFO,
+            &rec_info(M, K, 5),
+        );
+        assert_eq!(
+            replay.arbitrated(store, t0 + 400, None),
+            Some((WRITER, true))
+        );
+    }
+
+    /// An object opened on a file no lookup asks about is known as such
+    /// until it is freed (FileIo/Close), not at the close of its last handle
+    /// (the object still takes operations then); an open at its address, of
+    /// any file, says what the address is now.
+    #[test]
+    fn an_object_opened_elsewhere_is_known_until_freed_or_reopened() {
+        let now = std::time::Instant::now();
+        let mut objects = FileObjectPaths::new(16, std::time::Duration::from_secs(120));
+        objects.opened(FO, "C:/w/a".to_string(), true, now);
+        objects.opened(FO, "C:/elsewhere/b".to_string(), false, now);
+        assert!(objects.opened_elsewhere(FO));
+        assert_eq!(objects.path(FO), None);
+        assert_eq!(objects.released(FO), None);
+        assert!(
+            objects.opened_elsewhere(FO),
+            "after the last handle's close"
+        );
+        assert!(access_is_elsewhere(
+            &objects,
+            Some((FO, ObjectUse::Use)),
+            false
+        ));
+        assert!(
+            !access_is_elsewhere(&objects, Some((FO, ObjectUse::Use)), true),
+            "an operation that names a recorded file is that file's"
+        );
+        assert!(!access_is_elsewhere(&objects, None, false));
+        objects.freed(FO);
+        assert!(!objects.opened_elsewhere(FO));
+        objects.opened(FO, "C:/elsewhere/c".to_string(), false, now);
+        objects.opened(FO, "C:/w/d".to_string(), true, now);
+        assert!(!objects.opened_elsewhere(FO));
+        assert_eq!(objects.path(FO), Some("C:/w/d".to_string()));
+        // Bounded like the recorded objects.
+        let mut objects = FileObjectPaths::new(10, std::time::Duration::from_secs(120));
+        for i in 0..25u64 {
+            objects.opened(i, format!("C:/elsewhere/{i}"), false, now);
+        }
+        assert!(objects.elsewhere.len() <= 10);
+        assert!(objects.opened_elsewhere(24), "the newest object kept");
     }
 
     /// A file's records are allocated for what they hold: most hold one.

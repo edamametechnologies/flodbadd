@@ -2924,6 +2924,14 @@ mod win {
         THREAD_FILE_OBJECTS.with(|objects| objects.borrow_mut().released(file_object))
     }
 
+    /// The object was freed (FileIo/Close): its address names nothing until
+    /// the next open reuses it.
+    fn free_file_object(opcode: u8, file_object: u64) {
+        if opcode == crate::etw_fileio_payload::FILEIO_CLOSE {
+            THREAD_FILE_OBJECTS.with(|objects| objects.borrow_mut().freed(file_object));
+        }
+    }
+
     fn file_object_path(file_object: u64) -> Option<String> {
         THREAD_FILE_OBJECTS.with(|objects| objects.borrow().path(file_object))
     }
@@ -2998,6 +3006,7 @@ mod win {
                 FileIoAction::Release { file_object } => {
                     let path = take_file_object(file_object);
                     note_access(None, None, file_key, path.as_deref(), 0);
+                    free_file_object(opcode, file_object);
                 }
                 FileIoAction::Access { file_object }
                 | FileIoAction::Write { file_object }
@@ -3097,6 +3106,7 @@ mod win {
                 // FileIo/Close, by the file's key.
                 let path = take_file_object(file_object);
                 note(path.as_deref());
+                free_file_object(opcode, file_object);
             }
             FileIoAction::Access { file_object } => {
                 let path = file_object_path(file_object);
@@ -3173,7 +3183,11 @@ mod win {
     /// `None` for the monitor's own events, which only name files. Only
     /// attributable paths are named: the file-object table keeps no other
     /// (`remember_file_object`), and a rename's new name is checked by the
-    /// caller, so the path is not checked again for every operation.
+    /// caller, so the path is not checked again for every operation. An
+    /// operation through an object opened on a path that is not recorded
+    /// goes by its key only to a file the key is shown to still belong to
+    /// (`etw_fileio_payload::access_is_elsewhere`,
+    /// `FileAccesses::observe_elsewhere`).
     fn note_access(
         pid: Option<u32>,
         object: Option<(u64, crate::etw_fileio_payload::ObjectUse)>,
@@ -3181,6 +3195,13 @@ mod win {
         named: Option<&str>,
         at_us: u64,
     ) {
+        let elsewhere = THREAD_FILE_OBJECTS.with(|objects| {
+            crate::etw_fileio_payload::access_is_elsewhere(
+                &objects.borrow(),
+                object,
+                named.is_some(),
+            )
+        });
         let named = named.map(normalize_win_path);
         if file_key.is_none() && named.is_none() {
             return;
@@ -3191,15 +3212,21 @@ mod win {
                 return;
             };
             THREAD_FILE_ACCESSES.with(|accesses| {
-                accesses.borrow_mut().observe(
-                    pid,
-                    object,
-                    file_key,
-                    named,
-                    at_us,
-                    Instant::now(),
-                    table,
-                );
+                let mut accesses = accesses.borrow_mut();
+                match (elsewhere, pid, object) {
+                    (true, Some(pid), Some(object)) => accesses.observe_elsewhere(
+                        pid,
+                        object,
+                        file_key,
+                        at_us,
+                        Instant::now(),
+                        table,
+                    ),
+                    (true, _, _) => {}
+                    (false, _, _) => {
+                        accesses.observe(pid, object, file_key, named, at_us, Instant::now(), table)
+                    }
+                }
             });
         });
     }
