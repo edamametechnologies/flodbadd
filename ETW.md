@@ -1321,6 +1321,17 @@ attribution and namespace tables, the access record, the delivery mark, the
 process table, the program images, the task-access records, the store-writer
 record and the ring.
 
+A mismatch between the two counters would put every event off again, so it
+is counted. A conversion whose counter reading lands more than
+`QPC_AHEAD_TOLERANCE_MS` (5 ms) after the present clock, or more than
+`QPC_BEHIND_TOLERANCE_MS` (ten minutes) before it, is still made, counted
+(`clock_conversion_anomalies`, `implausible_counter_elapsed_ms`) and the
+first one logged as a warning: an event is stamped before it is delivered,
+and a delivery backlog is seconds. Each session's clock, as `OpenTraceW`
+reports it (`LogfileHeader.ReservedFlags`), is checked when it opens and
+logged once if it is not the performance counter both sessions ask for; the
+kernel session's is kept (`kernel_session_clock`).
+
 ### 2026-11-29 -- a reported check is taken over on its identity; each removal measured again
 
 A third pass (2026-11-29) reads the creator only from the start record of

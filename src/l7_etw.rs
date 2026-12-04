@@ -179,6 +179,39 @@ pub fn qpc_to_filetime_now(
         .filter(|filetime| *filetime > 0)
 }
 
+/// How far after the present clock an event's counter reading may convert
+/// before the counter the session stamps with and the one read at delivery
+/// are taken not to share one timeline: an event is stamped before it is
+/// delivered, so only the skew between the two reads of the conversion puts
+/// it later, normally by a fraction of a microsecond.
+pub const QPC_AHEAD_TOLERANCE_MS: i64 = 5;
+
+/// How long before the present clock an event's counter reading may convert
+/// before the same: a delivery backlog is seconds.
+pub const QPC_BEHIND_TOLERANCE_MS: i64 = 600_000;
+
+/// The time elapsed since an event by the counter, in milliseconds (negative
+/// when the reading is after the present one), when it says the counter the
+/// session stamped `raw_qpc` with and the one read at delivery (`qpc_now`,
+/// at `qpc_frequency`) do not share one timeline: more than
+/// [`QPC_AHEAD_TOLERANCE_MS`] after the present, or more than
+/// [`QPC_BEHIND_TOLERANCE_MS`] before it. `None` for a plausible reading, and
+/// for an unstamped event or no frequency, which do not convert at all.
+pub fn implausible_counter_elapsed_ms(
+    raw_qpc: i64,
+    qpc_now: i64,
+    qpc_frequency: i64,
+) -> Option<i64> {
+    if raw_qpc <= 0 || qpc_frequency <= 0 {
+        return None;
+    }
+    let elapsed_ms =
+        (i128::from(qpc_now) - i128::from(raw_qpc)) * 1_000 / i128::from(qpc_frequency);
+    let plausible = (-i128::from(QPC_AHEAD_TOLERANCE_MS)..=i128::from(QPC_BEHIND_TOLERANCE_MS))
+        .contains(&elapsed_ms);
+    (!plausible).then(|| i64::try_from(elapsed_ms).unwrap_or(i64::MAX))
+}
+
 #[cfg(all(target_os = "windows", feature = "etw"))]
 mod win {
     use super::*;
@@ -189,7 +222,7 @@ mod win {
     use std::sync::Arc;
     use tracing::{debug, error, warn};
 
-    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::{AtomicU32, AtomicU64};
     use std::time::Instant;
 
     use windows::core::{GUID, PCWSTR};
@@ -257,6 +290,13 @@ mod win {
     const RT_LOST_EVENT_GUID: GUID = GUID::from_u128(0x6a399ae0_4bc6_4de9_870b_3657f8947e7e);
     /// Lost-event reports the kernel session delivered.
     static LOST_EVENT_REPORTS: AtomicU64 = AtomicU64::new(0);
+    /// Events whose counter reading converted implausibly far from the
+    /// present clock (`super::implausible_counter_elapsed_ms`).
+    static CLOCK_CONVERSION_ANOMALIES: AtomicU64 = AtomicU64::new(0);
+    /// The clock the kernel session reported when it was opened
+    /// (`LogfileHeader.ReservedFlags`, 1 for the performance counter); 0
+    /// before.
+    static KERNEL_SESSION_CLOCK: AtomicU32 = AtomicU32::new(0);
 
     // Task access (cross-process memory access monitoring) on Windows: the
     // kernel's Microsoft-Windows-Kernel-Audit-API-Calls manifest provider
@@ -796,6 +836,7 @@ mod win {
                     );
                     return;
                 }
+                note_session_clock("audit", logfile.LogfileHeader.ReservedFlags);
                 info!("ETW audit-api-calls session open (PsOpenProcess task-access stream)");
                 let handles = [trace_handle];
                 let _ = ProcessTrace(&handles, None, None);
@@ -996,6 +1037,8 @@ mod win {
                     return;
                 }
 
+                KERNEL_SESSION_CLOCK.store(logfile.LogfileHeader.ReservedFlags, Ordering::Relaxed);
+                note_session_clock("kernel", logfile.LogfileHeader.ReservedFlags);
                 available.store(true, Ordering::Release);
                 outcome.report(true);
                 info!("ETW trace session open and consuming events");
@@ -1797,6 +1840,25 @@ mod win {
         let mut counter = 0i64;
         // SAFETY: the call writes one i64 to a valid location.
         let counted = unsafe { QueryPerformanceCounter(&mut counter) } != 0;
+        if let Some(elapsed_ms) = counted
+            .then(|| {
+                super::implausible_counter_elapsed_ms(
+                    record.EventHeader.TimeStamp,
+                    counter,
+                    frequency,
+                )
+            })
+            .flatten()
+        {
+            // The event is still converted; the count says the times can be
+            // off, the log names it once (a condition of the host).
+            if CLOCK_CONVERSION_ANOMALIES.fetch_add(1, Ordering::Relaxed) == 0 {
+                warn!(
+                    "ETW: an event's counter reading converts {elapsed_ms} ms from the present clock; \
+                     the session's event times may not match the file monitor's"
+                );
+            }
+        }
         // `SystemTime::now` reads GetSystemTimePreciseAsFileTime.
         let now_filetime = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2277,6 +2339,29 @@ mod win {
 
     pub fn lost_event_reports() -> u64 {
         LOST_EVENT_REPORTS.load(Ordering::Relaxed)
+    }
+
+    pub fn clock_conversion_anomalies() -> u64 {
+        CLOCK_CONVERSION_ANOMALIES.load(Ordering::Relaxed)
+    }
+
+    pub fn kernel_session_clock() -> Option<u32> {
+        Some(KERNEL_SESSION_CLOCK.load(Ordering::Relaxed)).filter(|clock| *clock != 0)
+    }
+
+    /// The clock a session reported when it was opened
+    /// (`LogfileHeader.ReservedFlags`). Its events are converted as
+    /// performance counter readings, which they are only with clock 1, the
+    /// one both sessions ask for: another is logged once (a condition of the
+    /// host).
+    fn note_session_clock(session: &str, clock: u32) {
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        if clock != 1 && !WARNED.swap(true, Ordering::Relaxed) {
+            warn!(
+                "ETW: the {session} session reports clock type {clock}, not the performance \
+                 counter; its event times are converted as counter readings"
+            );
+        }
     }
 
     /// Feed the store-writer record (`crate::store_writers`) with one
@@ -3488,6 +3573,14 @@ mod win {
         0
     }
 
+    pub fn clock_conversion_anomalies() -> u64 {
+        0
+    }
+
+    pub fn kernel_session_clock() -> Option<u32> {
+        None
+    }
+
     pub fn shutdown() {}
 }
 
@@ -3693,6 +3786,21 @@ pub fn lost_event_reports() -> u64 {
     win::lost_event_reports()
 }
 
+/// Events whose counter reading converted implausibly far from the present
+/// clock since the process started ([`implausible_counter_elapsed_ms`]): the
+/// counter the session stamps with and the one read at delivery do not share
+/// one timeline, and the event times may not match the file monitor's. The
+/// first is logged. 0 without a session.
+pub fn clock_conversion_anomalies() -> u64 {
+    win::clock_conversion_anomalies()
+}
+
+/// The clock the kernel session reported when it was opened (1: the
+/// performance counter, the one it asks for). `None` without a session.
+pub fn kernel_session_clock() -> Option<u32> {
+    win::kernel_session_clock()
+}
+
 pub fn file_event_stats() -> u64 {
     win::global().file_event_stats()
 }
@@ -3836,6 +3944,44 @@ mod tests {
         assert_eq!(qpc_to_filetime_now(1, 2, 0, frequency), None);
     }
 
+    #[test]
+    fn a_counter_reading_far_from_the_present_is_implausible() {
+        // A 10 MHz counter, 5,000 s after boot.
+        let frequency = 10_000_000;
+        let now = 50_000_000_000;
+        // Delivered 1.5 s and 9 minutes after the event: plausible.
+        assert_eq!(
+            implausible_counter_elapsed_ms(now - 15_000_000, now, frequency),
+            None
+        );
+        assert_eq!(
+            implausible_counter_elapsed_ms(now - 9 * 60 * frequency, now, frequency),
+            None
+        );
+        // 4 ms after the present reading: the skew between the two reads.
+        assert_eq!(
+            implausible_counter_elapsed_ms(now + 40_000, now, frequency),
+            None
+        );
+        // 6 ms after it, or 11 minutes before it: not one timeline.
+        assert_eq!(
+            implausible_counter_elapsed_ms(now + 60_000, now, frequency),
+            Some(-6)
+        );
+        assert_eq!(
+            implausible_counter_elapsed_ms(now - 11 * 60 * frequency, now, frequency),
+            Some(660_000)
+        );
+        // A FILETIME read as a counter value: centuries ahead.
+        assert!(
+            implausible_counter_elapsed_ms(134_000_000_000_000_000, now, frequency)
+                .is_some_and(|elapsed_ms| elapsed_ms < 0)
+        );
+        // Unstamped, no frequency: nothing converts, nothing to count.
+        assert_eq!(implausible_counter_elapsed_ms(0, now, frequency), None);
+        assert_eq!(implausible_counter_elapsed_ms(now, now, 0), None);
+    }
+
     /// The system clock was set back 200 ms by time synchronization 30
     /// minutes into the session, and a notification is handled 5 ms after
     /// its operation. Converted from the session's start, the operation
@@ -3904,6 +4050,9 @@ mod tests {
             eprintln!("the kernel trace session is not available (not elevated); the test cannot run here");
             return;
         }
+        // The session runs on the clock it asked for, the counter its
+        // events are converted from.
+        assert_eq!(kernel_session_clock(), Some(1));
         let base: PathBuf =
             std::env::temp_dir().join(format!("flodbadd-etw-stores-{}", std::process::id()));
         let root = base.join("projects");
