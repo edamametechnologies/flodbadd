@@ -7855,3 +7855,7 @@ mod merge_tests {
         assert_eq!(info.endpoints.len(), 2);
     }
 }
+
+#[cfg(test)]
+#[path = "whitelists_review_hf_tests.rs"]
+mod review_hf_tests;
