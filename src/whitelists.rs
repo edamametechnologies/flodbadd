@@ -1015,14 +1015,36 @@ impl Whitelists {
     /// across runs. The entries a person wrote are kept as they are: process
     /// bindings and inheritance survive.
     ///
-    /// Returns the new whitelist, the entries it allows that the base did not,
-    /// the number of egress sessions evaluated and how many did not conform.
+    /// The base is read under the policy in force first: a learned family it
+    /// would not form is dropped before the sessions are matched
+    /// ([`Whitelists::fold_host_families`]), so the sessions under it in this
+    /// run do not conform and are learned under the policy. A dropped family
+    /// whose names this run does not meet leaves the result without them, and
+    /// `added` does not show it: a caller that counts runs without change
+    /// compares the endpoints it stored with the result.
+    ///
+    /// Returns the new whitelist, the entries it allows that the base, read
+    /// under the policy in force, did not (the names learned in place of a
+    /// dropped family included), the number of egress sessions evaluated and
+    /// how many did not conform to that base.
     pub fn augment_with_sessions(
         base: &WhitelistsJSON,
         sessions: &[SessionInfo],
         ownership: Option<&HostOwnership>,
     ) -> Result<AugmentOutcome> {
-        let base_model = Whitelists::new_from_json(base.clone());
+        // The base as the policy in force reads it: a learned family it would
+        // not form is dropped before the sessions are matched, so this run's
+        // sessions under it do not conform, are learned under the policy and
+        // are reported in `added`.
+        let mut kept = base.clone();
+        for info in kept
+            .whitelists
+            .iter_mut()
+            .filter(|info| info.name == CUSTOM_WHITELIST_NAME)
+        {
+            *info = Whitelists::drop_disallowed_families(info, ownership);
+        }
+        let base_model = Whitelists::new_from_json(kept.clone());
         let mut evaluated = 0usize;
         let mut non_conforming: Vec<SessionInfo> = Vec::new();
         for session in sessions.iter().filter(|s| is_egress_session(s)) {
@@ -1039,8 +1061,8 @@ impl Whitelists {
             .map(|info| info.endpoints.clone())
             .unwrap_or_default();
 
-        let mut whitelists = Vec::with_capacity(base.whitelists.len());
-        for info in &base.whitelists {
+        let mut whitelists = Vec::with_capacity(kept.whitelists.len());
+        for info in &kept.whitelists {
             if info.name == CUSTOM_WHITELIST_NAME {
                 let mut endpoints = info.endpoints.clone();
                 endpoints.extend(learned_endpoints.iter().cloned());
@@ -1060,7 +1082,9 @@ impl Whitelists {
             signature: None,
             whitelists,
         };
-        let added = augmented.entries_not_in(base);
+        // Against the base the policy in force reads: a dropped family allows
+        // nothing, so the names learned in its place are reported.
+        let added = augmented.entries_not_in(&kept);
         Ok(AugmentOutcome {
             whitelist: augmented,
             added,
@@ -1458,6 +1482,42 @@ impl Whitelists {
         }
     }
 
+    /// The whitelist without the learned families the measured policy in
+    /// force would not form ([`policy_keeps_family`]: no family at the
+    /// family's label, or `<chars>` where only digits may vary). Their names
+    /// no longer conform, so a learning run that meets them learns them
+    /// again under the policy. Without a policy nothing is dropped: a reading
+    /// that was not measured neither narrows nor widens. Families a person
+    /// wrote and every other entry are kept. [`Whitelists::fold_host_families`]
+    /// and [`Whitelists::augment_with_sessions`] (before it matches the
+    /// sessions) both call it.
+    fn drop_disallowed_families(
+        input: &WhitelistInfo,
+        ownership: Option<&HostOwnership>,
+    ) -> WhitelistInfo {
+        let endpoints = input
+            .endpoints
+            .iter()
+            .enumerate()
+            .filter(
+                |(index, endpoint)| match family_candidate(*index, endpoint) {
+                    Some(FamilyCandidate {
+                        labels,
+                        kind: CandidateKind::Family { varying, span, .. },
+                        ..
+                    }) => policy_keeps_family(&labels, varying, span, ownership),
+                    _ => true,
+                },
+            )
+            .map(|(_, endpoint)| endpoint.clone())
+            .collect();
+        WhitelistInfo {
+            name: input.name.clone(),
+            extends: input.extends.clone(),
+            endpoints,
+        }
+    }
+
     /// Fold the learned names of a whitelist into host families.
     ///
     /// Members are the entries the learner wrote for one plain name (their
@@ -1495,8 +1555,9 @@ impl Whitelists {
     ///
     /// With ownership facts, a learned family the policy in force would not
     /// form (no family at its label, or `<chars>` where only digits may vary)
-    /// is dropped: its names no longer conform, and the next learning run
-    /// learns them again under the policy. Without them no family is dropped.
+    /// is dropped first: its names no longer conform, and a learning run that
+    /// meets them learns them again under the policy. Without them no family
+    /// is dropped.
     ///
     /// Learning paths call it after [`Whitelists::factorize_whitelist`];
     /// loading a whitelist ([`set_custom_whitelists`]) never does.
@@ -1504,6 +1565,7 @@ impl Whitelists {
         input: &WhitelistInfo,
         ownership: Option<&HostOwnership>,
     ) -> WhitelistInfo {
+        let input = &Whitelists::drop_disallowed_families(input, ownership);
         let candidates: Vec<FamilyCandidate> = input
             .endpoints
             .iter()
@@ -1511,23 +1573,6 @@ impl Whitelists {
             .filter_map(|(index, endpoint)| family_candidate(index, endpoint))
             .collect();
         let mut folded = vec![false; input.endpoints.len()];
-        // A learned family the measured policy in force would not form (no
-        // family at its label, or `<chars>` where only digits may vary) is
-        // dropped: its names come back as exceptions and are learned again
-        // under the policy. Without a policy nothing is dropped: a reading
-        // that was not measured neither narrows nor widens.
-        if ownership.is_some() {
-            for candidate in &candidates {
-                if let CandidateKind::Family { varying, span, .. } = &candidate.kind {
-                    folded[candidate.index] =
-                        match family_form(&candidate.labels, *varying, ownership) {
-                            FamilyForm::NoFamily => true,
-                            FamilyForm::Digits { .. } => *span == FamilySpan::Chars,
-                            FamilyForm::OneLabel => false,
-                        };
-                }
-            }
-        }
         let mut families: Vec<WhitelistEndpoint> = Vec::new();
         let longest = candidates.iter().map(|c| c.labels.len()).max().unwrap_or(0);
         // Leftmost label first: a name is folded on its deepest varying
@@ -1747,6 +1792,28 @@ fn fold_group(
         .into_iter()
         .map(|cluster| family_endpoint(key, &form, cluster, input))
         .collect()
+}
+
+/// Whether the measured policy in force keeps a family whose pattern has the
+/// lowercase `labels`, varying at `varying` by `span`: the form it gives the
+/// pattern's labels ([`family_form`], which reads a family's label as every
+/// label its span can take) must allow the span. No family refuses it, and
+/// digits refuse a `<chars>` span. Without a policy every family is kept.
+/// The drop of a learned family reads it.
+fn policy_keeps_family(
+    labels: &[String],
+    varying: usize,
+    span: FamilySpan,
+    ownership: Option<&HostOwnership>,
+) -> bool {
+    if ownership.is_none() {
+        return true;
+    }
+    match family_form(labels, varying, ownership) {
+        FamilyForm::NoFamily => false,
+        FamilyForm::Digits { .. } => span != FamilySpan::Chars,
+        FamilyForm::OneLabel => true,
+    }
 }
 
 /// A run of a label: ASCII digits, other characters, or a family's digit span.
@@ -2127,11 +2194,14 @@ fn family_endpoint(
 pub struct AugmentOutcome {
     /// The base whitelist plus the learned entries, factorized.
     pub whitelist: WhitelistsJSON,
-    /// Entries of the new `custom_whitelist` that allow something the base did not.
+    /// Entries of the new `custom_whitelist` that allow something the base,
+    /// read under the policy in force, did not: a learned family the policy
+    /// drops allows nothing there, so the names learned in its place count.
     pub added: Vec<WhitelistEndpoint>,
     /// Egress sessions evaluated.
     pub evaluated: usize,
-    /// Egress sessions that did not conform to the base whitelist.
+    /// Egress sessions that did not conform to the base whitelist, read under
+    /// the policy in force.
     pub non_conforming: usize,
 }
 
@@ -5500,9 +5570,10 @@ mod tests {
             "nothing is dropped without a policy"
         );
 
-        // Through the augment: the run that drops the family learns nothing
-        // (its names still conform to the base), the next one learns them
-        // again under the policy.
+        // Through the augment: the family is dropped before the sessions are
+        // matched, so the run that drops it learns its names it meets under
+        // the policy, and reports them; a run that meets none of them leaves
+        // the result without the family and reports nothing added.
         let base = WhitelistsJSON {
             date: "x".to_string(),
             signature: None,
@@ -5528,23 +5599,41 @@ mod tests {
         ];
         let first =
             Whitelists::augment_with_sessions(&base, &sessions, Some(&ownership())).unwrap();
-        assert_eq!(first.non_conforming, 0);
-        assert!(first.whitelist.whitelists[0].endpoints.is_empty());
+        assert_eq!(first.non_conforming, 2);
+        let relearned = vec![
+            "resultsone.blob.core.windows.net",
+            "resultstwo.blob.core.windows.net",
+        ];
+        assert_eq!(domains_of(&first.whitelist.whitelists[0]), relearned);
+        let mut added: Vec<String> = first
+            .added
+            .iter()
+            .filter_map(|e| e.domain.clone())
+            .collect();
+        added.sort();
+        assert_eq!(added, relearned, "the names learned in place of the family");
+        assert!(!conforms(
+            &first.whitelist.whitelists[0],
+            "resultsevil.blob.core.windows.net"
+        ));
+        // The next run meets the same names: nothing new.
         let second =
             Whitelists::augment_with_sessions(&first.whitelist, &sessions, Some(&ownership()))
                 .unwrap();
-        assert_eq!(second.non_conforming, 2);
+        assert_eq!(second.non_conforming, 0);
+        assert!(second.added.is_empty());
+        // A run that meets none of the family's names drops it all the same,
+        // and adds nothing: only the endpoints the caller stored show it.
+        let unseen = Whitelists::augment_with_sessions(&base, &[], Some(&ownership())).unwrap();
+        assert!(unseen.whitelist.whitelists[0].endpoints.is_empty());
+        assert!(unseen.added.is_empty());
+        // Without a policy the family stays and its names conform.
+        let unmeasured = Whitelists::augment_with_sessions(&base, &sessions, None).unwrap();
+        assert_eq!(unmeasured.non_conforming, 0);
         assert_eq!(
-            domains_of(&second.whitelist.whitelists[0]),
-            vec![
-                "resultsone.blob.core.windows.net",
-                "resultstwo.blob.core.windows.net"
-            ]
+            domains_of(&unmeasured.whitelist.whitelists[0]),
+            vec!["results<chars>.blob.core.windows.net"]
         );
-        assert!(!conforms(
-            &second.whitelist.whitelists[0],
-            "resultsevil.blob.core.windows.net"
-        ));
     }
 
     /// The new pattern forms: one span, within one label; anything else holding
