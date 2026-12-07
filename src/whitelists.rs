@@ -317,7 +317,7 @@ fn family_form(labels: &[String], varying: usize, ownership: Option<&HostOwnersh
 enum FamilySpan {
     /// 1 to N ASCII digits.
     Digits(usize),
-    /// One or more characters of the same label.
+    /// One or more ASCII letters, digits, `-` or `_` of the same label.
     Chars,
 }
 
@@ -436,8 +436,9 @@ fn plain_host_labels(name: &str) -> Option<Vec<String>> {
 ///
 ///   The learner writes them when it folds learned names into a family (see
 ///   [`Whitelists::fold_host_families`]). A release that predates the forms
-///   compares such a pattern as a plain name: no resolved name equals it, so
-///   it matches nothing there.
+///   compares such a pattern as a plain name: only a name equal to the
+///   pattern string itself matches it there, and the learner never folds such
+///   a name.
 /// - IPs can be a single `ip` or a list in `ips`. Each entry can be an IP, CIDR,
 ///   or explicit inclusive range in the form `start-end` for IPv4/IPv6.
 /// - Ports can be a single `port` or a list/ranges via `ports`.

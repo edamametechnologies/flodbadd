@@ -206,9 +206,10 @@ It reports the entries that allow something new.
 `WhitelistsJSON::compare_whitelist` compares on what entries allow: domains
 (or addresses and network for entries without a domain), ports, protocol and
 process. A new address on a known domain, or a new description, is not a
-change, nor is an entry whose names a learned host family of the old
-whitelist already matches with the same ports, protocol and process
-(`WhitelistsJSON::entries_not_in` reads entries the same way).
+change, nor is an entry whose names a family pattern of an old entry (written
+or learned) already matches with the same ports, protocol, process and
+`unresolved_only` (`WhitelistsJSON::entries_not_in` reads entries the same
+way).
 
 ### Learned host families
 
@@ -230,7 +231,13 @@ one entry. The learning paths call it after factorizing:
   `_`. A pattern, an address, an entry bound to a process and any entry whose
   description was written or edited by a person stay as they are; when
   factorizing merges an entry a person wrote with a learned one, the person's
-  description is kept, none included.
+  description is kept, none included. The learner tells its entries apart by
+  their description only: an entry a person copied from a learned list, or a
+  learned entry whose name a person edited, keeps the learned description and
+  folds. `FlodbaddCapture::augment_custom_whitelists*` drops `process` from
+  every entry before learning, the loaded list's included (process labels from
+  sessions are not reliable for whitelists): an entry's process binding
+  survives an augment through `Whitelists::augment_with_sessions` only.
 - **Members.** Candidates with the same protocol and ports, the same number of
   labels, differing in exactly one label. AS fields are not compared: matching
   a named session reads its name only. A family needs at least two names, at
@@ -283,7 +290,8 @@ for a dot:
 
 A pattern holds at most one of them, and no `*` beside it; a pattern with
 any other `<` or `>` matches nothing. Releases before these forms compare
-such a pattern as a plain name, so it matches nothing there.
+such a pattern as a plain name, so only a name equal to the pattern string
+itself matches it there (the learner never folds such a name).
 
 ### Loading a custom whitelist
 
