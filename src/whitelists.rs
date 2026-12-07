@@ -5210,16 +5210,20 @@ mod tests {
         // One entry that is not a lowercase host name or label makes the
         // policy unread: an entry skipped would widen what folds.
         let labels = ["co".to_string(), "com".to_string()];
-        for bad in [" ", ".", "*.queue.core.windows.net", "queue..core.windows.net",
-            ".blob.core.windows.net", "Blob.core.windows.net", "blob.core.windows.net ",
-            "-x.example.net", "blob.core.windows.net/x"]
-        {
+        for bad in [
+            " ",
+            ".",
+            "*.queue.core.windows.net",
+            "queue..core.windows.net",
+            ".blob.core.windows.net",
+            "Blob.core.windows.net",
+            "blob.core.windows.net ",
+            "-x.example.net",
+            "blob.core.windows.net/x",
+        ] {
             assert!(
-                HostOwnership::from_lists(
-                    &["amazonaws.com".to_string(), bad.to_string()],
-                    &labels
-                )
-                .is_none(),
+                HostOwnership::from_lists(&["amazonaws.com".to_string(), bad.to_string()], &labels)
+                    .is_none(),
                 "{bad:?}"
             );
         }
@@ -5444,7 +5448,10 @@ mod tests {
             None,
             vec![learned_entry.clone(), learned_entry.clone()],
         ));
-        assert_eq!(factorized.endpoints[0].description, learned_entry.description);
+        assert_eq!(
+            factorized.endpoints[0].description,
+            learned_entry.description
+        );
     }
 
     /// A learned family the measured policy in force would not form is
@@ -5472,8 +5479,11 @@ mod tests {
             // A span that could complete a shared-hosting suffix.
             "acct.<chars>.core.windows.net",
         ];
-        let mut endpoints: Vec<WhitelistEndpoint> =
-            kept.iter().chain(dropped.iter()).map(|p| family(p)).collect();
+        let mut endpoints: Vec<WhitelistEndpoint> = kept
+            .iter()
+            .chain(dropped.iter())
+            .map(|p| family(p))
+            .collect();
         let mut written = family("store<chars>.blob.core.windows.net");
         written.description = Some("storage accounts".to_string());
         endpoints.push(written);
@@ -5503,10 +5513,21 @@ mod tests {
             )],
         };
         let sessions = [
-            learner_session([192, 0, 2, 7], 443, Some("resultsone.blob.core.windows.net"), None),
-            learner_session([192, 0, 2, 8], 443, Some("resultstwo.blob.core.windows.net"), None),
+            learner_session(
+                [192, 0, 2, 7],
+                443,
+                Some("resultsone.blob.core.windows.net"),
+                None,
+            ),
+            learner_session(
+                [192, 0, 2, 8],
+                443,
+                Some("resultstwo.blob.core.windows.net"),
+                None,
+            ),
         ];
-        let first = Whitelists::augment_with_sessions(&base, &sessions, Some(&ownership())).unwrap();
+        let first =
+            Whitelists::augment_with_sessions(&base, &sessions, Some(&ownership())).unwrap();
         assert_eq!(first.non_conforming, 0);
         assert!(first.whitelist.whitelists[0].endpoints.is_empty());
         let second =
@@ -5520,7 +5541,10 @@ mod tests {
                 "resultstwo.blob.core.windows.net"
             ]
         );
-        assert!(!conforms(&second.whitelist.whitelists[0], "resultsevil.blob.core.windows.net"));
+        assert!(!conforms(
+            &second.whitelist.whitelists[0],
+            "resultsevil.blob.core.windows.net"
+        ));
     }
 
     /// The new pattern forms: one span, within one label; anything else holding
