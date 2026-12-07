@@ -200,13 +200,77 @@ the way matching reads it:
 
 `Whitelists::augment_with_sessions` learns on top of a given whitelist: the
 sessions that do not conform to it become entries, the given entries are kept
-as they are, and the result is factorized. It reports the entries that allow
-something new.
+as they are, and the result is factorized and its host families folded (below).
+It reports the entries that allow something new.
 
 `WhitelistsJSON::compare_whitelist` compares on what entries allow: domains
 (or addresses and network for entries without a domain), ports, protocol and
 process. A new address on a known domain, or a new description, is not a
-change.
+change, nor is an entry whose names a learned host family of the old
+whitelist already matches with the same ports, protocol and process
+(`WhitelistsJSON::entries_not_in` reads entries the same way).
+
+### Learned host families
+
+Some services answer under a name that changes from one connection to the
+next (a numbered storage account, a per-region or per-role front end). An
+entry per name keeps a learned whitelist from settling: every run meets a
+name it has not seen. `Whitelists::fold_host_families` folds such names into
+one entry. The learning paths call it after factorizing:
+`FlodbaddCapture::create_custom_whitelists_with_options`,
+`FlodbaddCapture::augment_custom_whitelists_with_ownership` and
+`Whitelists::augment_with_sessions`. Loading a whitelist
+(`set_custom_whitelists`) never folds: a list is enforced as written.
+
+- **Candidates.** Only entries the learner wrote and that name one plain host:
+  a `description` starting with `Learned from ` (`LEARNED_ENTRY_DESCRIPTION_PREFIX`)
+  or a family the learner wrote (`Learned family `,
+  `LEARNED_FAMILY_DESCRIPTION_PREFIX`), no `domains` list, no `process`, no
+  `unresolved_only`, a name of at least two labels of letters, digits, `-` and
+  `_`. A pattern, an address, an entry bound to a process and any entry whose
+  description was written or edited by a person stay as they are.
+- **Members.** Candidates with the same protocol and ports, the same number of
+  labels, differing in exactly one label. AS fields are not compared: matching
+  a named session reads its name only. A family needs at least two names, at
+  least one of them a plain learned name: two families never merge, and a
+  family never widens, without a name it does not match yet.
+- **Who owns the varying label** decides the form, from a `HostOwnership`
+  the caller passes (built from two lists: shared-hosting suffixes, and the
+  second-level labels that make a registrable domain three labels long under a
+  two-letter top-level label):
+  - in the public suffix or the registrable domain: no family;
+  - in or left of the label directly below a shared-hosting suffix: the
+    label may vary by its digits only, as one run of 1 to N digits, N the
+    longest run observed (`<digits:1-N>`); it grows only when a longer run is
+    observed;
+  - otherwise, below one registrable domain: the label may vary between the
+    members' longest common prefix and suffix within that label (`<chars>`).
+  The fixed part of the label is at least `MIN_FAMILY_FIXED_CHARS` (4)
+  characters, and the varying part is never empty.
+- **Without a policy** (`None`, or a list that is empty): digit families only,
+  never in the last two labels (three under a two-letter top-level label).
+- **The family entry** keeps the members' ports and protocol, the union of
+  their stand-in addresses, the AS fields they all agree on, and a description
+  naming the pattern and its member count (`Learned family <pattern> from <n>
+  names`), plus, for a digit family, the shared-hosting suffix or that host
+  ownership was not measured.
+
+### Family pattern forms
+
+Two forms, distinct from `*`, each standing for part of one label and never
+for a dot:
+
+- `<digits:1-N>`: 1 to N ASCII digits (N from 1 to 63, written without a
+  leading zero): `store<digits:1-2>.blob.core.windows.net` matches
+  `store7.blob.core.windows.net` and `store42...`, not `store123...` or
+  `storex...`;
+- `<chars>`: one or more characters of the same label:
+  `node-<chars>.example.com` matches `node-a1.example.com`, not
+  `node-.example.com` or `node-a.b.example.com`.
+
+A pattern holds at most one of them, and no `*` beside it; a pattern with
+any other `<` or `>` matches nothing. Releases before these forms compare
+such a pattern as a plain name, so it matches nothing there.
 
 ### Loading a custom whitelist
 
@@ -253,6 +317,11 @@ fn single_domain_matches(session_domain: &str, pattern: &str) -> bool {
     // Case-insensitive
     let domain = session_domain.to_lowercase();
     let pattern = pattern.to_lowercase();
+
+    // Learned host family forms (`<digits:1-N>`, `<chars>`), see above
+    if pattern.contains(['<', '>']) {
+        return family_pattern_matches(&domain, &pattern);
+    }
 
     if pattern.contains('*') {
         // Prefix wildcard: *.example.com
@@ -550,6 +619,8 @@ println!("Match result: {}", result);
 
 - `is_session_in_whitelist()` - Main matching function
 - `new_from_sessions()` - Generate whitelist from traffic
+- `augment_with_sessions()` - Learn on top of a given whitelist
+- `fold_host_families()` - Fold learned rotating host names into families (`HostOwnership`)
 - `merge_custom_whitelists()` - Combine multiple whitelists
 - `get_all_endpoints()` - Resolve inheritance chain
 

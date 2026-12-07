@@ -8,8 +8,10 @@ use dashmap::DashSet;
 use ipnet::IpNet;
 use lazy_static::lazy_static;
 use serde::{Deserialize, Serialize};
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::{BTreeMap, BinaryHeap};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -93,11 +95,310 @@ pub fn is_egress_session(session: &SessionInfo) -> bool {
     session.is_self_src || (session.is_local_src && !session.is_local_dst)
 }
 
+// -------------------------------------------------------------------------------------------------
+// Learned host families
+// -------------------------------------------------------------------------------------------------
+
+/// Start of the description the learner writes on an entry learned from one
+/// destination (see [`Whitelists::new_from_sessions_with_options`]). Folding
+/// reads it to tell a learned entry from one a person wrote.
+pub const LEARNED_ENTRY_DESCRIPTION_PREFIX: &str = "Learned from ";
+
+/// Start of the description of a learned host family, followed by its
+/// pattern and `from <count> names` (see [`Whitelists::fold_host_families`]).
+pub const LEARNED_FAMILY_DESCRIPTION_PREFIX: &str = "Learned family ";
+
+/// Characters a learned family keeps fixed in the label that varies, around
+/// the span. A label with fewer fixed characters is mostly an identifier
+/// (`o12345`, `a1`), and a family of it would admit names nobody in
+/// particular controls.
+pub const MIN_FAMILY_FIXED_CHARS: usize = 4;
+
+/// Longest digit run a `<digits:1-N>` span may name: a DNS label holds at
+/// most 63 characters.
+const MAX_FAMILY_DIGITS: usize = 63;
+const FAMILY_CHARS_SPAN: &str = "<chars>";
+const FAMILY_DIGITS_SPAN_START: &str = "<digits:1-";
+
+/// Who owns the labels of a host name, as far as two published lists tell:
+/// the shared-hosting suffixes (under one of them every name belongs to
+/// whoever registered it with the provider: a storage account, an app, a
+/// bucket) and the second-level labels that make a registrable domain three
+/// labels long under a two-letter top-level label (`example.co.uk`).
+///
+/// The whitelist learner reads it to decide how widely one label of learned
+/// names may vary in a family ([`Whitelists::fold_host_families`]). A learner
+/// without it (`None`) folds by digits only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostOwnership {
+    /// Each suffix as its labels, lowercase.
+    shared_hosting_suffixes: Vec<Vec<String>>,
+    registrable_second_level_labels: HashSet<String>,
+}
+
+impl HostOwnership {
+    /// The ownership facts read from the two lists (case and surrounding dots
+    /// ignored), or `None` when either holds no usable entry: an empty list is
+    /// a list that was not read, never a fact that nothing is shared.
+    pub fn from_lists(
+        shared_hosting_suffixes: &[String],
+        registrable_second_level_labels: &[String],
+    ) -> Option<Self> {
+        let shared_hosting_suffixes: Vec<Vec<String>> = shared_hosting_suffixes
+            .iter()
+            .map(|suffix| suffix.trim().trim_matches('.').to_ascii_lowercase())
+            .filter(|suffix| !suffix.is_empty())
+            .map(|suffix| suffix.split('.').map(str::to_string).collect::<Vec<_>>())
+            .filter(|labels| labels.iter().all(|label| !label.is_empty()))
+            .collect();
+        let registrable_second_level_labels: HashSet<String> = registrable_second_level_labels
+            .iter()
+            .map(|label| label.trim().trim_matches('.').to_ascii_lowercase())
+            .filter(|label| !label.is_empty() && !label.contains('.'))
+            .collect();
+        if shared_hosting_suffixes.is_empty() || registrable_second_level_labels.is_empty() {
+            return None;
+        }
+        Some(HostOwnership {
+            shared_hosting_suffixes,
+            registrable_second_level_labels,
+        })
+    }
+
+    /// The label count of the longest shared-hosting suffix the name (its
+    /// lowercase labels) is, or sits under.
+    fn shared_hosting_suffix_len(&self, labels: &[String]) -> Option<usize> {
+        self.shared_hosting_suffixes
+            .iter()
+            .filter(|suffix| {
+                suffix.len() <= labels.len() && labels[labels.len() - suffix.len()..] == suffix[..]
+            })
+            .map(Vec::len)
+            .max()
+    }
+
+    /// The label count of the registrable domain of a name that sits under no
+    /// shared-hosting suffix: three under a two-letter top-level label whose
+    /// second-level label is listed, two otherwise.
+    fn registrable_domain_len(&self, labels: &[String]) -> usize {
+        let n = labels.len();
+        if n >= 3
+            && is_two_letter_label(&labels[n - 1])
+            && self
+                .registrable_second_level_labels
+                .contains(&labels[n - 2])
+        {
+            3
+        } else {
+            2
+        }
+    }
+}
+
+fn is_two_letter_label(label: &str) -> bool {
+    label.len() == 2 && label.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+/// How widely the label at one position of a group of learned names may vary.
+/// Ordered from the most to the least restrictive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FamilyForm {
+    /// The label belongs to the public suffix or is the registrant's own
+    /// label: different values are different owners.
+    NoFamily,
+    /// One run of digits may vary. `shared_suffix` is the shared-hosting
+    /// suffix the label sits under, `None` when ownership was not measured.
+    Digits { shared_suffix: Option<String> },
+    /// The label sits below one owner's registrable domain.
+    OneLabel,
+}
+
+impl FamilyForm {
+    fn rank(&self) -> u8 {
+        match self {
+            FamilyForm::NoFamily => 0,
+            FamilyForm::Digits { .. } => 1,
+            FamilyForm::OneLabel => 2,
+        }
+    }
+
+    fn stricter(self, other: FamilyForm) -> FamilyForm {
+        if other.rank() < self.rank() {
+            other
+        } else {
+            self
+        }
+    }
+}
+
+/// The form a family may take when the label at `varying` of `labels` (a
+/// plain learned name, lowercase) varies.
+///
+/// - Ownership not measured: digits only, and never in the last two labels,
+///   nor the third from the end under a two-letter top-level label (where the
+///   registrable domain may be three labels long).
+/// - Under a shared-hosting suffix: no family in the suffix; digits only in
+///   the tenant label and in any label left of it. The curated list names a
+///   provider's broadest suffix (`amazonaws.com` covers buckets two and three
+///   labels further left), so a label left of the one next to the suffix is
+///   not known to belong to a single tenant.
+/// - Otherwise: no family in the registrable domain's labels (its public
+///   suffix and the registrant's label); one label below it.
+fn family_form(labels: &[String], varying: usize, ownership: Option<&HostOwnership>) -> FamilyForm {
+    let n = labels.len();
+    let Some(ownership) = ownership else {
+        let fixed = if is_two_letter_label(&labels[n - 1]) {
+            3
+        } else {
+            2
+        };
+        return if varying + fixed >= n {
+            FamilyForm::NoFamily
+        } else {
+            FamilyForm::Digits {
+                shared_suffix: None,
+            }
+        };
+    };
+    if let Some(k) = ownership.shared_hosting_suffix_len(labels) {
+        return if varying + k >= n {
+            FamilyForm::NoFamily
+        } else {
+            FamilyForm::Digits {
+                shared_suffix: Some(labels[n - k..].join(".")),
+            }
+        };
+    }
+    if varying + ownership.registrable_domain_len(labels) >= n {
+        FamilyForm::NoFamily
+    } else {
+        FamilyForm::OneLabel
+    }
+}
+
+/// The span of a family pattern.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FamilySpan {
+    /// 1 to N ASCII digits.
+    Digits(usize),
+    /// One or more characters of the same label.
+    Chars,
+}
+
+impl FamilySpan {
+    fn token(&self) -> String {
+        match self {
+            FamilySpan::Digits(max) => format!("{FAMILY_DIGITS_SPAN_START}{max}>"),
+            FamilySpan::Chars => FAMILY_CHARS_SPAN.to_string(),
+        }
+    }
+}
+
+/// A family pattern split at its span: what comes before it, the span, what
+/// comes after it.
+struct FamilyPattern<'a> {
+    head: &'a str,
+    span: FamilySpan,
+    tail: &'a str,
+}
+
+/// Parse a family pattern (lowercase). `None` unless the pattern holds
+/// exactly one well-formed span and no other `<`, `>` or `*`.
+fn parse_family_pattern(pattern: &str) -> Option<FamilyPattern<'_>> {
+    let open = pattern.find('<')?;
+    let close = open + pattern[open..].find('>')?;
+    let head = &pattern[..open];
+    let token = &pattern[open..=close];
+    let tail = &pattern[close + 1..];
+    if [head, tail]
+        .iter()
+        .any(|part| part.contains(['<', '>', '*']))
+    {
+        return None;
+    }
+    let span = if token == FAMILY_CHARS_SPAN {
+        FamilySpan::Chars
+    } else {
+        let max = token
+            .strip_prefix(FAMILY_DIGITS_SPAN_START)?
+            .strip_suffix('>')?;
+        if max.is_empty() || max.starts_with('0') || !max.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let max: usize = max.parse().ok()?;
+        if max > MAX_FAMILY_DIGITS {
+            return None;
+        }
+        FamilySpan::Digits(max)
+    };
+    Some(FamilyPattern { head, span, tail })
+}
+
+/// Whether `domain` matches the family pattern `pattern` (both lowercase).
+/// The span takes what lies between the pattern's head and tail: at least
+/// one character, never a dot; for a digit span, only digits, at most N.
+fn family_pattern_matches(domain: &str, pattern: &str) -> bool {
+    let Some(family) = parse_family_pattern(pattern) else {
+        return false;
+    };
+    let Some(rest) = domain.strip_prefix(family.head) else {
+        return false;
+    };
+    let Some(middle) = rest.strip_suffix(family.tail) else {
+        return false;
+    };
+    if middle.is_empty() || middle.contains('.') {
+        return false;
+    }
+    match family.span {
+        FamilySpan::Chars => true,
+        FamilySpan::Digits(max) => {
+            middle.len() <= max && middle.bytes().all(|b| b.is_ascii_digit())
+        }
+    }
+}
+
+/// Whether a label holds only the characters a learned name is folded on.
+fn is_plain_label(label: &str) -> bool {
+    !label.is_empty()
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// The lowercase labels of a name the learner may fold: two labels or more,
+/// each of ASCII letters, digits, `-` and `_`, and not an address.
+fn plain_host_labels(name: &str) -> Option<Vec<String>> {
+    if name.parse::<IpAddr>().is_ok() {
+        return None;
+    }
+    let labels: Vec<String> = name.split('.').map(|l| l.to_ascii_lowercase()).collect();
+    if labels.len() < 2 || !labels.iter().all(|l| is_plain_label(l)) {
+        return None;
+    }
+    Some(labels)
+}
+
 /// Endpoint rule supporting domain(s), IPs and ports with list/range semantics.
 ///
 /// Notes:
 /// - Domains can be expressed as a single `domain` or a list in `domains`.
-///   Each entry supports wildcards (e.g. `*.example.com`, `example.*`, or `api.*.example.com`).
+///   Each entry supports wildcards (e.g. `*.example.com`, `example.*`, or `api.*.example.com`);
+///   `*` may stand for several labels.
+/// - Two family forms vary one label of a name and never cross a dot. Each
+///   holds exactly one span, the rest of the name is matched exactly, and a
+///   pattern that holds `<` or `>` in any other shape matches nothing:
+///   - `<digits:1-N>` stands for a run of 1 to N ASCII digits:
+///     `store<digits:1-2>.blob.core.windows.net` matches `store6` and `store18`,
+///     not `store123` or `storeab`;
+///   - `<chars>` stands for one or more characters of the same label:
+///     `node-<chars>.example.com` matches `node-eu-01.example.com`, not
+///     `node-.example.com` or `node-a.b.example.com`.
+///
+///   The learner writes them when it folds learned names into a family (see
+///   [`Whitelists::fold_host_families`]). A release that predates the forms
+///   compares such a pattern as a plain name: no resolved name equals it, so
+///   it matches nothing there.
 /// - IPs can be a single `ip` or a list in `ips`. Each entry can be an IP, CIDR,
 ///   or explicit inclusive range in the form `start-end` for IPv4/IPv6.
 /// - Ports can be a single `port` or a list/ranges via `ports`.
@@ -138,11 +439,8 @@ impl WhitelistEndpoint {
         self.unresolved_only == Some(true)
     }
 
-    /// What an entry allows, for comparing whitelists: the domain set when it
-    /// has one (its addresses only stand in for unnamed sessions and rotate on
-    /// CDNs), otherwise its addresses and network; plus ports, protocol and
-    /// process. The description is not part of it.
-    fn identity(&self) -> String {
+    /// The entry's domain patterns, lowercase, sorted, without duplicates.
+    fn domain_set(&self) -> Vec<String> {
         let mut domains: Vec<String> = self
             .domain
             .iter()
@@ -151,6 +449,11 @@ impl WhitelistEndpoint {
             .collect();
         domains.sort();
         domains.dedup();
+        domains
+    }
+
+    /// The entry's ports as sorted inclusive ranges, without duplicates.
+    fn port_ranges(&self) -> Vec<(u16, u16)> {
         let mut ports: Vec<(u16, u16)> = self
             .port
             .iter()
@@ -162,6 +465,52 @@ impl WhitelistEndpoint {
             .collect();
         ports.sort();
         ports.dedup();
+        ports
+    }
+
+    /// What an entry with domains allows besides its names: ports, protocol,
+    /// process and `unresolved_only`.
+    fn identity_beside_names(&self) -> String {
+        serde_json::json!({
+            "ports": self.port_ranges(),
+            "protocol": self.protocol.as_ref().map(|p| p.to_uppercase()),
+            "process": self.process.as_ref().map(|p| p.to_lowercase()),
+            "unresolved_only": self.is_unresolved_only(),
+        })
+        .to_string()
+    }
+
+    /// Whether an entry with plain names only allows what family entries of
+    /// `old` allow: every one of its names matches a family pattern of an old
+    /// entry that allows the same ports, protocol and process. A session
+    /// covered by an existing family is then nothing new.
+    fn covered_by_family(&self, old: &[&WhitelistEndpoint]) -> bool {
+        let names = self.domain_set();
+        if names.is_empty() || names.iter().any(|name| name.contains(['<', '>', '*'])) {
+            return false;
+        }
+        let beside = self.identity_beside_names();
+        let families: Vec<String> = old
+            .iter()
+            .filter(|o| o.identity_beside_names() == beside)
+            .flat_map(|o| o.domain_set())
+            .filter(|pattern| parse_family_pattern(pattern).is_some())
+            .collect();
+        !families.is_empty()
+            && names.iter().all(|name| {
+                families
+                    .iter()
+                    .any(|pattern| family_pattern_matches(name, pattern))
+            })
+    }
+
+    /// What an entry allows, for comparing whitelists: the domain set when it
+    /// has one (its addresses only stand in for unnamed sessions and rotate on
+    /// CDNs), otherwise its addresses and network; plus ports, protocol and
+    /// process. The description is not part of it.
+    fn identity(&self) -> String {
+        let domains = self.domain_set();
+        let ports = self.port_ranges();
         let (ips, as_number) = if domains.is_empty() {
             let mut ips: Vec<String> = self
                 .ip
@@ -218,7 +567,9 @@ impl WhitelistsJSON {
     ///
     /// Entries are compared on what they allow (see
     /// `WhitelistEndpoint::identity`), not field for field: a new address on a
-    /// known domain (CDN rotation) or a different description is not a change.
+    /// known domain (CDN rotation) or a different description is not a change,
+    /// nor is an entry whose names a learned host family of the old whitelist
+    /// already matches with the same ports, protocol and process.
     /// Removals are not counted.
     ///
     /// # Arguments
@@ -230,16 +581,21 @@ impl WhitelistsJSON {
         let mut different = 0;
         let mut total = 0;
         for new_whitelist in &self.whitelists {
-            let old_identities: HashSet<String> = old_whitelist_json
+            let old_endpoints: Vec<&WhitelistEndpoint> = old_whitelist_json
                 .whitelists
                 .iter()
                 .filter(|old_whitelist| old_whitelist.name == new_whitelist.name)
                 .flat_map(|old_whitelist| old_whitelist.endpoints.iter())
-                .map(WhitelistEndpoint::identity)
+                .collect();
+            let old_identities: HashSet<String> = old_endpoints
+                .iter()
+                .map(|endpoint| endpoint.identity())
                 .collect();
             for new_endpoint in &new_whitelist.endpoints {
                 total += 1;
-                if !old_identities.contains(&new_endpoint.identity()) {
+                if !old_identities.contains(&new_endpoint.identity())
+                    && !new_endpoint.covered_by_family(&old_endpoints)
+                {
                     different += 1;
                 }
             }
@@ -255,18 +611,23 @@ impl WhitelistsJSON {
     /// something `custom_whitelist` in `old` does not (see
     /// [`WhitelistsJSON::compare_whitelist`]).
     pub fn entries_not_in(&self, old: &WhitelistsJSON) -> Vec<WhitelistEndpoint> {
-        let old_identities: HashSet<String> = old
+        let old_endpoints: Vec<&WhitelistEndpoint> = old
             .whitelists
             .iter()
             .filter(|w| w.name == CUSTOM_WHITELIST_NAME)
             .flat_map(|w| w.endpoints.iter())
-            .map(WhitelistEndpoint::identity)
+            .collect();
+        let old_identities: HashSet<String> = old_endpoints
+            .iter()
+            .map(|endpoint| endpoint.identity())
             .collect();
         self.whitelists
             .iter()
             .filter(|w| w.name == CUSTOM_WHITELIST_NAME)
             .flat_map(|w| w.endpoints.iter())
-            .filter(|ep| !old_identities.contains(&ep.identity()))
+            .filter(|ep| {
+                !old_identities.contains(&ep.identity()) && !ep.covered_by_family(&old_endpoints)
+            })
             .cloned()
             .collect()
     }
@@ -443,7 +804,8 @@ impl Whitelists {
                     Some(session.session.dst_ip.to_string())
                 };
                 let description = format!(
-                    "Learned from {} ({})",
+                    "{}{} ({})",
+                    LEARNED_ENTRY_DESCRIPTION_PREFIX,
                     name.as_deref().unwrap_or_default(),
                     destination
                 );
@@ -455,7 +817,8 @@ impl Whitelists {
                 // for unnamed sessions only. A named destination on it still
                 // needs a domain entry.
                 let description = format!(
-                    "Learned from unnamed traffic to AS{} {} (e.g. {})",
+                    "{}unnamed traffic to AS{} {} (e.g. {})",
+                    LEARNED_ENTRY_DESCRIPTION_PREFIX,
                     ep_as_number.unwrap_or_default(),
                     ep_as_owner.as_deref().unwrap_or_default(),
                     destination
@@ -465,7 +828,10 @@ impl Whitelists {
                 // Unnamed session to an address that is not shared
                 // infrastructure (or whose network is unknown): the address
                 // is the identity.
-                let description = format!("Learned from unnamed destination {}", destination);
+                let description = format!(
+                    "{}unnamed destination {}",
+                    LEARNED_ENTRY_DESCRIPTION_PREFIX, destination
+                );
                 (
                     None,
                     Some(session.session.dst_ip.to_string()),
@@ -602,15 +968,19 @@ impl Whitelists {
     /// `base` is the whitelist to extend (it must define
     /// `custom_whitelist`). Every egress session in `sessions` that does not
     /// conform to it becomes an entry (see
-    /// [`Whitelists::new_from_sessions_with_options`], without process), and
-    /// the result is factorized. The base entries are kept as they are:
-    /// process bindings and inheritance survive.
+    /// [`Whitelists::new_from_sessions_with_options`], without process), the
+    /// result is factorized, and its learned names are folded into host
+    /// families under `ownership` ([`Whitelists::fold_host_families`]): the
+    /// learned entries of the base fold with the new ones, so a family forms
+    /// across runs. The entries a person wrote are kept as they are: process
+    /// bindings and inheritance survive.
     ///
     /// Returns the new whitelist, the entries it allows that the base did not,
     /// the number of egress sessions evaluated and how many did not conform.
     pub fn augment_with_sessions(
         base: &WhitelistsJSON,
         sessions: &[SessionInfo],
+        ownership: Option<&HostOwnership>,
     ) -> Result<AugmentOutcome> {
         let base_model = Whitelists::new_from_json(base.clone());
         let mut evaluated = 0usize;
@@ -634,11 +1004,12 @@ impl Whitelists {
             if info.name == CUSTOM_WHITELIST_NAME {
                 let mut endpoints = info.endpoints.clone();
                 endpoints.extend(learned_endpoints.iter().cloned());
-                whitelists.push(Whitelists::factorize_whitelist(&WhitelistInfo {
+                let factorized = Whitelists::factorize_whitelist(&WhitelistInfo {
                     name: info.name.clone(),
                     extends: info.extends.clone(),
                     endpoints,
-                }));
+                });
+                whitelists.push(Whitelists::fold_host_families(&factorized, ownership));
             } else {
                 whitelists.push(info.clone());
             }
@@ -1036,6 +1407,638 @@ impl Whitelists {
             extends: input.extends.clone(),
             endpoints,
         }
+    }
+
+    /// Fold the learned names of a whitelist into host families.
+    ///
+    /// Members are the entries the learner wrote for one plain name (their
+    /// description starts with [`LEARNED_ENTRY_DESCRIPTION_PREFIX`]; `domain`
+    /// set, no `domains`, no process, not `unresolved_only`) that agree on
+    /// what gates a named session besides its name: protocol and ports. The AS
+    /// fields are not compared: a session with a name matches an entry with
+    /// domains by name alone, and one host answers from several networks. A
+    /// learned family (description starting with
+    /// [`LEARNED_FAMILY_DESCRIPTION_PREFIX`] and naming its pattern and count)
+    /// grows when a new member fits its template, and only then. Entries a
+    /// person wrote, patterns, process-bound and address-only entries are never
+    /// touched.
+    ///
+    /// The members have the same number of labels and differ in one label.
+    /// Who owns that label decides the form ([`HostOwnership`]):
+    /// - in the public suffix, or the registrant's own label: no family;
+    /// - under a shared-hosting suffix: the members differ only in one run of
+    ///   ASCII digits, matched as `<digits:1-N>` where N is the longest run
+    ///   seen;
+    /// - below one owner's registrable domain: the members' longest common
+    ///   prefix and suffix in that label are kept and `<chars>` stands for the
+    ///   rest of the label.
+    ///
+    /// The label keeps at least [`MIN_FAMILY_FIXED_CHARS`] fixed characters,
+    /// and a family has at least two distinct members. Without ownership facts
+    /// (`ownership` is `None`) only digit families form, never in the last
+    /// two labels (three under a two-letter top-level label).
+    ///
+    /// The family entry carries its members' addresses (their stand-in for
+    /// unnamed sessions), their ports and protocol, their AS fields where they
+    /// all agree, and a description naming the pattern, the member count and,
+    /// for a digit family, why only digits vary. Folding the result again
+    /// changes nothing.
+    ///
+    /// Learning paths call it after [`Whitelists::factorize_whitelist`];
+    /// loading a whitelist ([`set_custom_whitelists`]) never does.
+    pub fn fold_host_families(
+        input: &WhitelistInfo,
+        ownership: Option<&HostOwnership>,
+    ) -> WhitelistInfo {
+        let candidates: Vec<FamilyCandidate> = input
+            .endpoints
+            .iter()
+            .enumerate()
+            .filter_map(|(index, endpoint)| family_candidate(index, endpoint))
+            .collect();
+        let mut folded = vec![false; input.endpoints.len()];
+        let mut families: Vec<WhitelistEndpoint> = Vec::new();
+        let longest = candidates.iter().map(|c| c.labels.len()).max().unwrap_or(0);
+        // Leftmost label first: a name is folded on its deepest varying
+        // label, and an entry folded at one position is not folded again.
+        for varying in 0..longest {
+            let mut groups: BTreeMap<FamilyGroupKey, Vec<usize>> = BTreeMap::new();
+            for (position, candidate) in candidates.iter().enumerate() {
+                if folded[candidate.index] || candidate.labels.len() <= varying {
+                    continue;
+                }
+                if let CandidateKind::Family { varying: own, .. } = candidate.kind {
+                    if own != varying {
+                        continue;
+                    }
+                }
+                let endpoint = &input.endpoints[candidate.index];
+                let mut labels = candidate.labels.clone();
+                labels[varying].clear();
+                groups
+                    .entry(FamilyGroupKey {
+                        protocol: endpoint.protocol.as_ref().map(|p| p.to_uppercase()),
+                        ports: endpoint.port_ranges(),
+                        labels,
+                        varying,
+                    })
+                    .or_default()
+                    .push(position);
+            }
+            for (key, members) in &groups {
+                for family in fold_group(key, members, &candidates, input, ownership) {
+                    for &index in &family.sources {
+                        folded[index] = true;
+                    }
+                    families.push(family.endpoint);
+                }
+            }
+        }
+
+        let mut endpoints: Vec<WhitelistEndpoint> = input
+            .endpoints
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !folded[*index])
+            .map(|(_, endpoint)| endpoint.clone())
+            .collect();
+        endpoints.extend(families);
+        WhitelistInfo {
+            name: input.name.clone(),
+            extends: input.extends.clone(),
+            endpoints,
+        }
+    }
+}
+
+/// A learned entry that may take part in a host family.
+struct FamilyCandidate {
+    /// Index of the entry in the whitelist.
+    index: usize,
+    /// The name's lowercase labels; a family's pattern label stays in place.
+    labels: Vec<String>,
+    kind: CandidateKind,
+}
+
+enum CandidateKind {
+    /// A name learned from one destination.
+    Plain,
+    /// A learned family: its varying label is `head`, the span, `tail`.
+    Family {
+        varying: usize,
+        head: String,
+        span: FamilySpan,
+        tail: String,
+        count: usize,
+    },
+}
+
+/// Characters a family's head or tail may hold (none is fine).
+fn is_plain_label_part(part: &str) -> bool {
+    part.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// The member count a learned family's description gives, when the
+/// description is the learner's own for this pattern.
+fn learned_family_count(description: &str, pattern: &str) -> Option<usize> {
+    let rest = description
+        .strip_prefix(LEARNED_FAMILY_DESCRIPTION_PREFIX)?
+        .strip_prefix(pattern)?
+        .strip_prefix(" from ")?;
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    let count: usize = rest[..digits].parse().ok()?;
+    (rest[digits..].starts_with(" names") && count >= 2).then_some(count)
+}
+
+fn family_candidate(index: usize, endpoint: &WhitelistEndpoint) -> Option<FamilyCandidate> {
+    if endpoint.process.is_some()
+        || endpoint.is_unresolved_only()
+        || endpoint.domains.as_ref().map_or(false, |d| !d.is_empty())
+    {
+        return None;
+    }
+    let name = endpoint.domain.as_deref()?;
+    let description = endpoint.description.as_deref().unwrap_or_default();
+    if description.starts_with(LEARNED_ENTRY_DESCRIPTION_PREFIX) {
+        return Some(FamilyCandidate {
+            index,
+            labels: plain_host_labels(name)?,
+            kind: CandidateKind::Plain,
+        });
+    }
+    let count = learned_family_count(description, name)?;
+    let labels: Vec<String> = name.split('.').map(|l| l.to_ascii_lowercase()).collect();
+    if labels.len() < 2 {
+        return None;
+    }
+    let mut varying = None;
+    for (position, label) in labels.iter().enumerate() {
+        if label.contains(['<', '>']) {
+            if varying.is_some() {
+                return None;
+            }
+            varying = Some(position);
+        } else if !is_plain_label(label) {
+            return None;
+        }
+    }
+    let varying = varying?;
+    let family = parse_family_pattern(&labels[varying])?;
+    if !is_plain_label_part(family.head) || !is_plain_label_part(family.tail) {
+        return None;
+    }
+    let kind = CandidateKind::Family {
+        varying,
+        head: family.head.to_string(),
+        span: family.span,
+        tail: family.tail.to_string(),
+        count,
+    };
+    Some(FamilyCandidate {
+        index,
+        labels,
+        kind,
+    })
+}
+
+/// Learned entries that may fold together: same protocol and ports, same
+/// labels but the one at `varying`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct FamilyGroupKey {
+    protocol: Option<String>,
+    ports: Vec<(u16, u16)>,
+    /// The name's labels, the varying one left empty.
+    labels: Vec<String>,
+    varying: usize,
+}
+
+/// A family formed (or grown) from some members of a group.
+struct FamilyCluster {
+    head: String,
+    span: FamilySpan,
+    tail: String,
+    count: usize,
+    /// Indices of the entries it replaces.
+    sources: Vec<usize>,
+}
+
+/// A family entry and the entries it replaces.
+struct FoldedFamily {
+    sources: Vec<usize>,
+    endpoint: WhitelistEndpoint,
+}
+
+fn fold_group(
+    key: &FamilyGroupKey,
+    members: &[usize],
+    candidates: &[FamilyCandidate],
+    input: &WhitelistInfo,
+    ownership: Option<&HostOwnership>,
+) -> Vec<FoldedFamily> {
+    // The distinct values of the varying label, each with its entries (one
+    // name can be learned under several networks), and the learned families.
+    let mut plain: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut families: Vec<&FamilyCandidate> = Vec::new();
+    let mut form = FamilyForm::OneLabel;
+    for &member in members {
+        let candidate = &candidates[member];
+        match candidate.kind {
+            CandidateKind::Plain => {
+                form = form.stricter(family_form(&candidate.labels, key.varying, ownership));
+                plain
+                    .entry(candidate.labels[key.varying].clone())
+                    .or_default()
+                    .push(candidate.index);
+            }
+            CandidateKind::Family { .. } => families.push(candidate),
+        }
+    }
+    // A family grows only from a new observation.
+    if plain.is_empty() {
+        return Vec::new();
+    }
+    let clusters = match &form {
+        FamilyForm::NoFamily => return Vec::new(),
+        FamilyForm::Digits { .. } => digit_families(&plain, &families),
+        FamilyForm::OneLabel => label_families(&plain, &families),
+    };
+    clusters
+        .into_iter()
+        .map(|cluster| family_endpoint(key, &form, cluster, input))
+        .collect()
+}
+
+/// A run of a label: ASCII digits, other characters, or a family's digit span.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum LabelRun {
+    Text(String),
+    Digits(String),
+    Span(usize),
+}
+
+impl LabelRun {
+    fn text(&self) -> &str {
+        match self {
+            LabelRun::Text(text) | LabelRun::Digits(text) => text,
+            LabelRun::Span(_) => "",
+        }
+    }
+}
+
+/// A label split into maximal runs of ASCII digits and of other characters.
+fn label_runs(label: &str) -> Vec<LabelRun> {
+    let mut runs = Vec::new();
+    let mut current = String::new();
+    let mut digits = false;
+    for c in label.chars() {
+        let is_digit = c.is_ascii_digit();
+        if !current.is_empty() && is_digit != digits {
+            let text = std::mem::take(&mut current);
+            runs.push(if digits {
+                LabelRun::Digits(text)
+            } else {
+                LabelRun::Text(text)
+            });
+        }
+        digits = is_digit;
+        current.push(c);
+    }
+    if !current.is_empty() {
+        runs.push(if digits {
+            LabelRun::Digits(current)
+        } else {
+            LabelRun::Text(current)
+        });
+    }
+    runs
+}
+
+/// One value of the varying label in a digit group.
+struct DigitValue {
+    runs: Vec<LabelRun>,
+    /// The runs that may vary: every digit run of a name, a family's span.
+    positions: Vec<usize>,
+    plain: bool,
+    count: usize,
+    sources: Vec<usize>,
+}
+
+/// Digit families of a group: values identical outside one run of digits.
+/// The largest set of values that agree at one position folds first.
+fn digit_families(
+    plain: &BTreeMap<String, Vec<usize>>,
+    families: &[&FamilyCandidate],
+) -> Vec<FamilyCluster> {
+    let mut values: Vec<DigitValue> = Vec::new();
+    for (label, sources) in plain {
+        let runs = label_runs(label);
+        let positions = runs
+            .iter()
+            .enumerate()
+            .filter(|(_, run)| matches!(run, LabelRun::Digits(_)))
+            .map(|(position, _)| position)
+            .collect();
+        values.push(DigitValue {
+            runs,
+            positions,
+            plain: true,
+            count: 1,
+            sources: sources.clone(),
+        });
+    }
+    for family in families {
+        let CandidateKind::Family {
+            head,
+            span: FamilySpan::Digits(max),
+            tail,
+            count,
+            ..
+        } = &family.kind
+        else {
+            // A `<chars>` family is wider than digits allow here: left as it is.
+            continue;
+        };
+        let mut runs = label_runs(head);
+        let tail_runs = label_runs(tail);
+        // A span next to a digit run is not one run of digits.
+        if matches!(runs.last(), Some(LabelRun::Digits(_)))
+            || matches!(tail_runs.first(), Some(LabelRun::Digits(_)))
+        {
+            continue;
+        }
+        let position = runs.len();
+        runs.push(LabelRun::Span(*max));
+        runs.extend(tail_runs);
+        values.push(DigitValue {
+            runs,
+            positions: vec![position],
+            plain: false,
+            count: *count,
+            sources: vec![family.index],
+        });
+    }
+
+    let mut taken = vec![false; values.len()];
+    let mut clusters = Vec::new();
+    loop {
+        let mut groups: BTreeMap<(usize, Vec<LabelRun>), Vec<usize>> = BTreeMap::new();
+        for (index, value) in values.iter().enumerate() {
+            if taken[index] {
+                continue;
+            }
+            for &position in &value.positions {
+                let mut shape = value.runs.clone();
+                shape[position] = LabelRun::Span(0);
+                groups.entry((position, shape)).or_default().push(index);
+            }
+        }
+        let longest_run = |members: &[usize], position: usize| -> usize {
+            members
+                .iter()
+                .map(|&m| match &values[m].runs[position] {
+                    LabelRun::Digits(digits) => digits.len(),
+                    LabelRun::Span(max) => *max,
+                    LabelRun::Text(_) => 0,
+                })
+                .max()
+                .unwrap_or(0)
+        };
+        let best = groups
+            .into_iter()
+            .filter(|((position, shape), members)| {
+                let fixed: usize = shape.iter().map(|run| run.text().len()).sum();
+                members.len() >= 2
+                    && members.iter().any(|&m| values[m].plain)
+                    && fixed >= MIN_FAMILY_FIXED_CHARS
+                    && longest_run(members, *position) <= MAX_FAMILY_DIGITS
+            })
+            .max_by(|a, b| a.1.len().cmp(&b.1.len()).then_with(|| b.0.cmp(&a.0)));
+        let Some(((position, shape), members)) = best else {
+            break;
+        };
+        let head: String = shape[..position].iter().map(LabelRun::text).collect();
+        let tail: String = shape[position + 1..].iter().map(LabelRun::text).collect();
+        clusters.push(FamilyCluster {
+            head,
+            span: FamilySpan::Digits(longest_run(&members, position)),
+            tail,
+            count: members.iter().map(|&m| values[m].count).sum(),
+            sources: members
+                .iter()
+                .flat_map(|&m| values[m].sources.iter().copied())
+                .collect(),
+        });
+        for m in members {
+            taken[m] = true;
+        }
+    }
+    clusters
+}
+
+/// One cluster of the varying label in a one-label group.
+struct LabelCluster {
+    prefix: String,
+    suffix: String,
+    /// The length of the shortest member, or a lower bound for a family's.
+    min_len: usize,
+    count: usize,
+    values: usize,
+    plain: bool,
+    alive: bool,
+    sources: Vec<usize>,
+}
+
+fn common_prefix(a: &str, b: &str) -> String {
+    let n = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
+    a[..n].to_string()
+}
+
+fn common_suffix(a: &str, b: &str) -> String {
+    let n = a
+        .bytes()
+        .rev()
+        .zip(b.bytes().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    a[a.len() - n..].to_string()
+}
+
+/// The prefix and suffix two clusters would keep together, or `None` when
+/// they keep fewer than [`MIN_FAMILY_FIXED_CHARS`] characters or neither
+/// holds a new observation. Every member keeps at least one character for
+/// the span.
+fn merged_ends(a: &LabelCluster, b: &LabelCluster) -> Option<(String, String)> {
+    if !(a.plain || b.plain) {
+        return None;
+    }
+    let mut prefix = common_prefix(&a.prefix, &b.prefix);
+    let mut suffix = common_suffix(&a.suffix, &b.suffix);
+    let min_len = a.min_len.min(b.min_len);
+    while prefix.len() + suffix.len() >= min_len {
+        if prefix.len() >= suffix.len() {
+            prefix.pop();
+        } else {
+            suffix.remove(0);
+        }
+    }
+    (prefix.len() + suffix.len() >= MIN_FAMILY_FIXED_CHARS).then_some((prefix, suffix))
+}
+
+/// One-label families of a group: clusters merge, the pair keeping the
+/// most fixed characters first, while they keep at least
+/// [`MIN_FAMILY_FIXED_CHARS`].
+fn label_families(
+    plain: &BTreeMap<String, Vec<usize>>,
+    families: &[&FamilyCandidate],
+) -> Vec<FamilyCluster> {
+    let mut clusters: Vec<LabelCluster> = plain
+        .iter()
+        .map(|(label, sources)| LabelCluster {
+            prefix: label.clone(),
+            suffix: label.clone(),
+            min_len: label.len(),
+            count: 1,
+            values: 1,
+            plain: true,
+            alive: true,
+            sources: sources.clone(),
+        })
+        .collect();
+    for family in families {
+        if let CandidateKind::Family {
+            head, tail, count, ..
+        } = &family.kind
+        {
+            clusters.push(LabelCluster {
+                prefix: head.clone(),
+                suffix: tail.clone(),
+                min_len: head.len() + tail.len() + 1,
+                count: *count,
+                values: 1,
+                plain: false,
+                alive: true,
+                sources: vec![family.index],
+            });
+        }
+    }
+
+    let mut heap: BinaryHeap<(usize, Reverse<(String, String, usize, usize)>)> = BinaryHeap::new();
+    for a in 0..clusters.len() {
+        for b in a + 1..clusters.len() {
+            if let Some((prefix, suffix)) = merged_ends(&clusters[a], &clusters[b]) {
+                heap.push((prefix.len() + suffix.len(), Reverse((prefix, suffix, a, b))));
+            }
+        }
+    }
+    while let Some((_, Reverse((prefix, suffix, a, b)))) = heap.pop() {
+        if !clusters[a].alive || !clusters[b].alive {
+            continue;
+        }
+        clusters[a].alive = false;
+        clusters[b].alive = false;
+        let mut sources = std::mem::take(&mut clusters[a].sources);
+        sources.extend(std::mem::take(&mut clusters[b].sources));
+        let merged = LabelCluster {
+            prefix,
+            suffix,
+            min_len: clusters[a].min_len.min(clusters[b].min_len),
+            count: clusters[a].count + clusters[b].count,
+            values: clusters[a].values + clusters[b].values,
+            plain: clusters[a].plain || clusters[b].plain,
+            alive: true,
+            sources,
+        };
+        let new = clusters.len();
+        clusters.push(merged);
+        for other in 0..new {
+            if !clusters[other].alive {
+                continue;
+            }
+            if let Some((prefix, suffix)) = merged_ends(&clusters[other], &clusters[new]) {
+                heap.push((
+                    prefix.len() + suffix.len(),
+                    Reverse((prefix, suffix, other, new)),
+                ));
+            }
+        }
+    }
+    clusters
+        .into_iter()
+        .filter(|cluster| cluster.alive && cluster.values >= 2)
+        .map(|cluster| FamilyCluster {
+            head: cluster.prefix,
+            span: FamilySpan::Chars,
+            tail: cluster.suffix,
+            count: cluster.count,
+            sources: cluster.sources,
+        })
+        .collect()
+}
+
+/// The value every one of `values` holds, if they all hold the same one.
+fn agreed<T: PartialEq>(mut values: impl Iterator<Item = Option<T>>) -> Option<T> {
+    let first = values.next()??;
+    values.all(|v| v.as_ref() == Some(&first)).then_some(first)
+}
+
+fn family_endpoint(
+    key: &FamilyGroupKey,
+    form: &FamilyForm,
+    cluster: FamilyCluster,
+    input: &WhitelistInfo,
+) -> FoldedFamily {
+    let mut labels = key.labels.clone();
+    labels[key.varying] = format!("{}{}{}", cluster.head, cluster.span.token(), cluster.tail);
+    let pattern = labels.join(".");
+    let sources: Vec<&WhitelistEndpoint> = cluster
+        .sources
+        .iter()
+        .map(|&index| &input.endpoints[index])
+        .collect();
+    let mut addresses: Vec<String> = sources
+        .iter()
+        .flat_map(|e| e.ip.iter().chain(e.ips.iter().flatten()).cloned())
+        .collect();
+    addresses.sort();
+    addresses.dedup();
+    let (ip, ips) = match addresses.len() {
+        0 => (None, None),
+        1 => (addresses.pop(), None),
+        _ => (None, Some(addresses)),
+    };
+    let mut description = format!(
+        "{}{} from {} names",
+        LEARNED_FAMILY_DESCRIPTION_PREFIX, pattern, cluster.count
+    );
+    if let FamilyForm::Digits { shared_suffix } = form {
+        match shared_suffix {
+            Some(suffix) => description.push_str(&format!(
+                ": {} is shared hosting, only the digits vary",
+                suffix
+            )),
+            None => description.push_str(": host ownership not measured, only the digits vary"),
+        }
+    }
+    let first = sources[0];
+    let endpoint = WhitelistEndpoint {
+        domain: Some(pattern),
+        domains: None,
+        ip,
+        ips,
+        port: first.port,
+        ports: first.ports.clone(),
+        protocol: first.protocol.clone(),
+        as_number: agreed(sources.iter().map(|e| e.as_number)),
+        as_country: agreed(sources.iter().map(|e| e.as_country.clone())),
+        as_owner: agreed(sources.iter().map(|e| e.as_owner.clone())),
+        process: None,
+        description: Some(description),
+        unresolved_only: None,
+    };
+    FoldedFamily {
+        sources: cluster.sources,
+        endpoint,
     }
 }
 
@@ -1546,6 +2549,11 @@ fn single_domain_matches(session_domain: &str, pattern: &str) -> bool {
     let domain = session_domain.to_lowercase();
     let pattern = pattern.to_lowercase();
 
+    // A family form varies one label (see `WhitelistEndpoint`); a pattern
+    // holding `<` or `>` in any other shape matches nothing.
+    if pattern.contains(['<', '>']) {
+        return family_pattern_matches(&domain, &pattern);
+    }
     if pattern.contains('*') {
         // Prefix wildcard (*.example.com)
         if pattern.starts_with("*.") {
@@ -3763,7 +4771,8 @@ mod tests {
         inbound.is_local_src = false;
         inbound.is_local_dst = true;
 
-        let outcome = Whitelists::augment_with_sessions(&base, &[git, npm, gist, inbound]).unwrap();
+        let outcome =
+            Whitelists::augment_with_sessions(&base, &[git, npm, gist, inbound], None).unwrap();
         assert_eq!(outcome.evaluated, 3, "the inbound session is not egress");
         assert_eq!(outcome.non_conforming, 1);
         assert_eq!(outcome.added.len(), 1, "{:?}", outcome.added);
@@ -3783,6 +4792,1256 @@ mod tests {
             .any(|e| e.domain.as_deref() == Some("api.github.com")
                 && e.process.as_deref() == Some("git")));
         assert_eq!(custom.endpoints.len(), 3);
+    }
+
+    //--------------------------------------------------------------------
+    // Learned host families
+    //--------------------------------------------------------------------
+
+    /// The two published ownership lists, in the shape the params carry them
+    /// (a subset of the shared-hosting suffixes).
+    fn ownership() -> HostOwnership {
+        HostOwnership::from_lists(
+            &[
+                "amazonaws.com",
+                "azurewebsites.net",
+                "blob.core.windows.net",
+                "cloudapp.azure.com",
+                "githubusercontent.com",
+            ]
+            .map(String::from),
+            &["ac", "co", "com", "edu", "gov", "net", "org"].map(String::from),
+        )
+        .expect("both lists hold entries")
+    }
+
+    /// An entry as the learner writes it for one named destination.
+    fn learned(name: &str) -> WhitelistEndpoint {
+        WhitelistEndpoint {
+            domain: Some(name.to_string()),
+            port: Some(443),
+            protocol: Some("TCP".to_string()),
+            as_number: Some(36459),
+            as_country: Some("US".to_string()),
+            as_owner: Some("GITHUB".to_string()),
+            description: Some(format!(
+                "{}{} (192.0.2.1:443)",
+                LEARNED_ENTRY_DESCRIPTION_PREFIX, name
+            )),
+            ..ep()
+        }
+    }
+
+    fn learned_all(names: &[&str]) -> WhitelistInfo {
+        wl(
+            CUSTOM_WHITELIST_NAME,
+            None,
+            names.iter().map(|name| learned(name)).collect(),
+        )
+    }
+
+    fn domains_of(info: &WhitelistInfo) -> Vec<String> {
+        let mut domains: Vec<String> = info
+            .endpoints
+            .iter()
+            .flat_map(|e| e.domain.iter().chain(e.domains.iter().flatten()).cloned())
+            .collect();
+        domains.sort();
+        domains
+    }
+
+    fn conforms(info: &WhitelistInfo, domain: &str) -> bool {
+        let model = Whitelists::new_from_json(WhitelistsJSON {
+            date: "x".to_string(),
+            signature: None,
+            whitelists: vec![info.clone()],
+        });
+        model
+            .match_session(
+                CUSTOM_WHITELIST_NAME,
+                &learner_session([192, 0, 2, 10], 443, Some(domain), Some((36459, "GITHUB"))),
+            )
+            .0
+    }
+
+    const STORAGE_TENANTS: [&str; 5] = [
+        "productionresultssa19.blob.core.windows.net",
+        "productionresultssa11.blob.core.windows.net",
+        "productionresultssa6.blob.core.windows.net",
+        "productionresultssa18.blob.core.windows.net",
+        "productionresultssa1.blob.core.windows.net",
+    ];
+
+    const ORCHESTRATORS: [&str; 9] = [
+        "hosted-compute-request-orchestrator-prod-iad-01.githubapp.com",
+        "hosted-compute-request-orchestrator-gccus02-01.githubapp.com",
+        "hosted-compute-request-orchestrator-prod-iad-02.githubapp.com",
+        "hosted-compute-request-orchestrator-prod-eus-02.githubapp.com",
+        "hosted-compute-request-orchestrator-gccus02-02.githubapp.com",
+        "hosted-compute-watchdog-prod-iad-01.githubapp.com",
+        "hosted-compute-watchdog-gccus02-01.githubapp.com",
+        "hosted-compute-watchdog-prod-iad-02.githubapp.com",
+        "hosted-compute-watchdog-prod-eus-02.githubapp.com",
+    ];
+
+    /// Under a shared-hosting suffix the tenant label varies by digits only:
+    /// one run, at most as long as the longest seen, the rest exact.
+    #[test]
+    fn test_fold_shared_hosting_tenants_vary_by_digits_only() {
+        let folded =
+            Whitelists::fold_host_families(&learned_all(&STORAGE_TENANTS), Some(&ownership()));
+        assert_eq!(
+            domains_of(&folded),
+            vec!["productionresultssa<digits:1-2>.blob.core.windows.net"]
+        );
+        assert_eq!(
+            folded.endpoints[0].description.as_deref(),
+            Some(
+                "Learned family productionresultssa<digits:1-2>.blob.core.windows.net from 5 names: \
+                 blob.core.windows.net is shared hosting, only the digits vary"
+            )
+        );
+        assert_eq!(folded.endpoints[0].port, Some(443));
+        assert_eq!(folded.endpoints[0].protocol.as_deref(), Some("TCP"));
+        for name in [
+            "productionresultssa2.blob.core.windows.net",
+            "productionresultssa47.blob.core.windows.net",
+            "PRODUCTIONRESULTSSA8.blob.core.windows.net",
+        ] {
+            assert!(conforms(&folded, name), "{name}");
+        }
+        for name in [
+            "productionresultssaevil.blob.core.windows.net",
+            "productionresultssa123.blob.core.windows.net",
+            "productionresultssa.blob.core.windows.net",
+            "productionresultssa6x.blob.core.windows.net",
+            "productionresultssa6.blob.core.windows.net.example.org",
+            "x.productionresultssa6.blob.core.windows.net",
+            "productionresultssa6.blob.core.windows.com",
+        ] {
+            assert!(!conforms(&folded, name), "{name}");
+        }
+
+        // Tenants whose letters vary are different registrants: no family,
+        // whatever they share.
+        for names in [
+            [
+                "alpha-results.blob.core.windows.net",
+                "beta-results.blob.core.windows.net",
+            ],
+            [
+                "results1a.blob.core.windows.net",
+                "results2b.blob.core.windows.net",
+            ],
+            [
+                "bucket-one.s3.eu-west-1.amazonaws.com",
+                "bucket-two.s3.eu-west-1.amazonaws.com",
+            ],
+            [
+                "webapp-east.azurewebsites.net",
+                "webapp-west.azurewebsites.net",
+            ],
+        ] {
+            let folded = Whitelists::fold_host_families(&learned_all(&names), Some(&ownership()));
+            assert_eq!(domains_of(&folded), names.to_vec(), "{names:?}");
+        }
+        // Left of the label next to a listed suffix, digits only too: the
+        // list names a provider's broadest suffix.
+        let names = [
+            "results-a.westeurope.cloudapp.azure.com",
+            "results-b.westeurope.cloudapp.azure.com",
+        ];
+        let folded = Whitelists::fold_host_families(&learned_all(&names), Some(&ownership()));
+        assert_eq!(domains_of(&folded), names.to_vec());
+        let folded = Whitelists::fold_host_families(
+            &learned_all(&[
+                "vm1.westeurope.cloudapp.azure.com",
+                "vm22.westeurope.cloudapp.azure.com",
+            ]),
+            Some(&ownership()),
+        );
+        assert_eq!(
+            domains_of(&folded),
+            [
+                "vm1.westeurope.cloudapp.azure.com",
+                "vm22.westeurope.cloudapp.azure.com"
+            ]
+            .to_vec(),
+            "two fixed characters are too few"
+        );
+        let folded = Whitelists::fold_host_families(
+            &learned_all(&[
+                "node1.westeurope.cloudapp.azure.com",
+                "node22.westeurope.cloudapp.azure.com",
+            ]),
+            Some(&ownership()),
+        );
+        assert_eq!(
+            domains_of(&folded),
+            vec!["node<digits:1-2>.westeurope.cloudapp.azure.com"]
+        );
+    }
+
+    /// Below one owner's registrable domain one label varies: the members'
+    /// common prefix and suffix are kept, the span stays within the label.
+    #[test]
+    fn test_fold_one_label_below_one_owner() {
+        let mut info = learned_all(&ORCHESTRATORS);
+        // One of them answers from another network: the AS is not compared.
+        info.endpoints[3].as_number = Some(8075);
+        info.endpoints[3].as_owner = Some("MICROSOFT-CORP-MSN-AS-BLOCK".to_string());
+        info.endpoints[0].ip = Some("140.82.114.23".to_string());
+        info.endpoints[5].ips = Some(vec![
+            "140.82.113.24".to_string(),
+            "140.82.114.23".to_string(),
+        ]);
+        let folded = Whitelists::fold_host_families(&info, Some(&ownership()));
+        assert_eq!(
+            domains_of(&folded),
+            vec!["hosted-compute-<chars>.githubapp.com"]
+        );
+        let family = &folded.endpoints[0];
+        assert_eq!(
+            family.description.as_deref(),
+            Some("Learned family hosted-compute-<chars>.githubapp.com from 9 names")
+        );
+        assert_eq!(
+            family.ips,
+            Some(vec![
+                "140.82.113.24".to_string(),
+                "140.82.114.23".to_string()
+            ]),
+            "the members' stand-in addresses are kept"
+        );
+        assert_eq!(family.as_number, None, "the members' networks differ");
+        assert_eq!(family.as_country.as_deref(), Some("US"));
+        for name in [
+            "hosted-compute-request-orchestrator-prod-eus-01.githubapp.com",
+            "hosted-compute-watchdog-prod-eus-01.githubapp.com",
+        ] {
+            assert!(conforms(&folded, name), "{name}");
+        }
+        for name in [
+            "hosted-compute-.githubapp.com",
+            "hosted-compute-evil.example.githubapp.com",
+            "hosted-compute-x.githubapp.com.example.org",
+            "evil.hosted-compute-x.githubapp.com",
+            "hosted-compute-x.githubapp.co",
+            "hosted-computex.githubapp.com",
+        ] {
+            assert!(!conforms(&folded, name), "{name}");
+        }
+
+        // Hex-named front ends: four fixed characters are enough.
+        let folded = Whitelists::fold_host_families(
+            &learned_all(&[
+                "glb-db52c2cf8be544.github.com",
+                "glb-2a3c35e1f0aa11.github.com",
+            ]),
+            Some(&ownership()),
+        );
+        assert_eq!(domains_of(&folded), vec!["glb-<chars>.github.com"]);
+        assert!(conforms(&folded, "glb-77aa01.github.com"));
+        assert!(!conforms(&folded, "glb-.github.com"));
+        assert!(!conforms(&folded, "api.github.com"));
+        // Nothing in common, or another registrable domain: no family.
+        for names in [
+            ["api.github.com", "glb-db52c2cf8be544.github.com"],
+            [
+                "glb-db52c2cf8be544.github.com",
+                "glb-2a3c35-public-internal.githubapp.com",
+            ],
+            ["dns.quad9.net", "dns9.quad9.net"],
+        ] {
+            let folded = Whitelists::fold_host_families(&learned_all(&names), Some(&ownership()));
+            assert_eq!(
+                domains_of(&folded),
+                {
+                    let mut v = names.to_vec();
+                    v.sort();
+                    v
+                },
+                "{names:?}"
+            );
+        }
+        // Two groups that share fewer than four characters stay apart.
+        let folded = Whitelists::fold_host_families(
+            &learned_all(&[
+                "backend-alpha-prod.example.net",
+                "backend-beta-prod.example.net",
+                "edge-01.example.net",
+                "edge-02.example.net",
+            ]),
+            Some(&ownership()),
+        );
+        assert_eq!(
+            domains_of(&folded),
+            vec![
+                "backend-<chars>a-prod.example.net",
+                "edge-0<chars>.example.net"
+            ]
+        );
+        // Under a three-label registrable domain the registrant's label stays
+        // exact; a label below it may vary.
+        let folded = Whitelists::fold_host_families(
+            &learned_all(&["node-a.shop.co.uk", "node-b.shop.co.uk"]),
+            Some(&ownership()),
+        );
+        assert_eq!(domains_of(&folded), vec!["node-<chars>.shop.co.uk"]);
+    }
+
+    /// The registrant's label and the public suffix never vary: different
+    /// values are different owners.
+    #[test]
+    fn test_fold_never_varies_the_registrant_or_the_public_suffix() {
+        for names in [
+            vec!["foo1.com", "foo2.com"],
+            vec!["foo1.co.uk", "foo2.co.uk"],
+            vec!["shop.example1.com", "shop.example2.com"],
+            vec!["shop.example.com", "shop.example.net"],
+            vec![
+                "store1.blob.core.windows.net",
+                "store1.blob.core.windows.com",
+            ],
+            vec!["x.blob.core.windows.net", "x.blub.core.windows.net"],
+        ] {
+            for ownership in [Some(ownership()), None] {
+                let folded =
+                    Whitelists::fold_host_families(&learned_all(&names), ownership.as_ref());
+                let mut expected = names.clone();
+                expected.sort();
+                assert_eq!(domains_of(&folded), expected, "{names:?} {ownership:?}");
+            }
+        }
+        let folded = Whitelists::fold_host_families(
+            &learned_all(&["foo1.com", "foo2.com"]),
+            Some(&ownership()),
+        );
+        assert!(!conforms(&folded, "foo3.com"));
+    }
+
+    /// Without ownership facts only digit families form, never in the last
+    /// two labels (three under a two-letter top-level label).
+    #[test]
+    fn test_fold_without_ownership_is_digits_only() {
+        assert!(HostOwnership::from_lists(&[], &["co".to_string()]).is_none());
+        assert!(HostOwnership::from_lists(&["blob.core.windows.net".to_string()], &[]).is_none());
+        assert!(
+            HostOwnership::from_lists(&[" ".to_string(), ".".to_string()], &["co".to_string()])
+                .is_none(),
+            "a list of unusable entries is an empty list"
+        );
+
+        let folded = Whitelists::fold_host_families(&learned_all(&STORAGE_TENANTS), None);
+        assert_eq!(
+            domains_of(&folded),
+            vec!["productionresultssa<digits:1-2>.blob.core.windows.net"]
+        );
+        assert_eq!(
+            folded.endpoints[0].description.as_deref(),
+            Some(
+                "Learned family productionresultssa<digits:1-2>.blob.core.windows.net from 5 names: \
+                 host ownership not measured, only the digits vary"
+            )
+        );
+        // The front ends differ in letters: only the names that differ in
+        // their digits alone fold.
+        let folded = Whitelists::fold_host_families(&learned_all(&ORCHESTRATORS), None);
+        assert_eq!(
+            domains_of(&folded),
+            vec![
+                "hosted-compute-request-orchestrator-gccus02-<digits:1-2>.githubapp.com",
+                "hosted-compute-request-orchestrator-prod-eus-02.githubapp.com",
+                "hosted-compute-request-orchestrator-prod-iad-<digits:1-2>.githubapp.com",
+                "hosted-compute-watchdog-gccus02-01.githubapp.com",
+                "hosted-compute-watchdog-prod-eus-02.githubapp.com",
+                "hosted-compute-watchdog-prod-iad-<digits:1-2>.githubapp.com",
+            ]
+        );
+        let folded = Whitelists::fold_host_families(
+            &learned_all(&["node1.example.com", "node2.example.com"]),
+            None,
+        );
+        assert_eq!(domains_of(&folded), vec!["node<digits:1-1>.example.com"]);
+        for names in [
+            ["node1.com", "node2.com"],
+            ["node1.co.uk", "node2.co.uk"],
+            [
+                "glb-db52c2cf8be544.github.com",
+                "glb-2a3c35e1f0aa11.github.com",
+            ],
+        ] {
+            let folded = Whitelists::fold_host_families(&learned_all(&names), None);
+            let mut expected = names.to_vec();
+            expected.sort();
+            assert_eq!(domains_of(&folded), expected, "{names:?}");
+        }
+    }
+
+    /// Only plain names the learner wrote fold: patterns, entries bound to a
+    /// process, address and network entries, and entries a person wrote are
+    /// left as they are.
+    #[test]
+    fn test_fold_leaves_patterns_bound_unnamed_and_written_entries() {
+        let mut endpoints = vec![learned("productionresultssa4.blob.core.windows.net")];
+        let mut pattern = learned("*.blob.core.windows.net");
+        pattern.description = Some(format!(
+            "{}*.blob.core.windows.net",
+            LEARNED_ENTRY_DESCRIPTION_PREFIX
+        ));
+        endpoints.push(pattern);
+        let mut bound = learned("productionresultssa1.blob.core.windows.net");
+        bound.process = Some("azcopy".to_string());
+        endpoints.push(bound);
+        let mut several = learned("productionresultssa2.blob.core.windows.net");
+        several.domain = None;
+        several.domains = Some(vec![
+            "productionresultssa2.blob.core.windows.net".to_string(),
+            "productionresultssa3.blob.core.windows.net".to_string(),
+        ]);
+        endpoints.push(several);
+        let mut written = learned("productionresultssa5.blob.core.windows.net");
+        written.description = None;
+        endpoints.push(written);
+        let mut described = learned("productionresultssa6.blob.core.windows.net");
+        described.description = Some("CI result storage".to_string());
+        endpoints.push(described);
+        let mut network = learned("x.example.com");
+        network.domain = None;
+        network.unresolved_only = Some(true);
+        endpoints.push(network);
+        for address in ["192.0.2.1", "192.0.2.2"] {
+            let mut entry = learned(address);
+            entry.description = Some(format!(
+                "{}{} (192.0.2.1:443)",
+                LEARNED_ENTRY_DESCRIPTION_PREFIX, address
+            ));
+            endpoints.push(entry);
+        }
+        let info = wl(CUSTOM_WHITELIST_NAME, None, endpoints);
+        for ownership in [Some(ownership()), None] {
+            let folded = Whitelists::fold_host_families(&info, ownership.as_ref());
+            assert_eq!(folded.endpoints, info.endpoints, "{ownership:?}");
+        }
+    }
+
+    /// A family grows only from a new name, and folding again changes nothing.
+    #[test]
+    fn test_fold_grows_only_from_a_new_observation() {
+        let ownership = ownership();
+        let family =
+            Whitelists::fold_host_families(&learned_all(&STORAGE_TENANTS[..2]), Some(&ownership));
+        assert_eq!(
+            domains_of(&family),
+            vec!["productionresultssa<digits:1-2>.blob.core.windows.net"]
+        );
+        assert_eq!(
+            Whitelists::fold_host_families(&family, Some(&ownership)).endpoints,
+            family.endpoints
+        );
+
+        let mut grown = family.clone();
+        grown
+            .endpoints
+            .push(learned("productionresultssa123.blob.core.windows.net"));
+        let grown = Whitelists::fold_host_families(&grown, Some(&ownership));
+        assert_eq!(
+            domains_of(&grown),
+            vec!["productionresultssa<digits:1-3>.blob.core.windows.net"]
+        );
+        assert!(grown.endpoints[0]
+            .description
+            .as_deref()
+            .unwrap()
+            .contains(" from 3 names"));
+        assert_eq!(
+            Whitelists::fold_host_families(&grown, Some(&ownership)).endpoints,
+            grown.endpoints
+        );
+
+        // A one-label family widens to take a new member in, and stays.
+        let first = Whitelists::fold_host_families(
+            &learned_all(&ORCHESTRATORS[..1]).clone(),
+            Some(&ownership),
+        );
+        let mut two = first.clone();
+        two.endpoints.push(learned(ORCHESTRATORS[5]));
+        let two = Whitelists::fold_host_families(&two, Some(&ownership));
+        assert_eq!(
+            domains_of(&two),
+            vec!["hosted-compute-<chars>-prod-iad-01.githubapp.com"]
+        );
+        let mut more = two.clone();
+        more.endpoints.push(learned(ORCHESTRATORS[1]));
+        more.endpoints.push(learned(ORCHESTRATORS[6]));
+        let more = Whitelists::fold_host_families(&more, Some(&ownership));
+        assert_eq!(
+            domains_of(&more),
+            vec!["hosted-compute-<chars>-01.githubapp.com"]
+        );
+        assert!(more.endpoints[0]
+            .description
+            .as_deref()
+            .unwrap()
+            .contains(" from 4 names"));
+        assert_eq!(
+            Whitelists::fold_host_families(&more, Some(&ownership)).endpoints,
+            more.endpoints
+        );
+        // A family alone never widens, and two families never merge without a
+        // new name.
+        let mut pair = Whitelists::fold_host_families(
+            &learned_all(&["edge-a-east.example.net", "edge-b-east.example.net"]),
+            Some(&ownership),
+        );
+        pair.endpoints.extend(
+            Whitelists::fold_host_families(
+                &learned_all(&["edge-a-west.example.net", "edge-b-west.example.net"]),
+                Some(&ownership),
+            )
+            .endpoints,
+        );
+        assert_eq!(
+            Whitelists::fold_host_families(&pair, Some(&ownership)).endpoints,
+            pair.endpoints
+        );
+        // A family's description edited by a person makes it theirs.
+        let mut edited = family.clone();
+        edited.endpoints[0].description = Some("storage".to_string());
+        edited
+            .endpoints
+            .push(learned("productionresultssa123.blob.core.windows.net"));
+        let edited_folded = Whitelists::fold_host_families(&edited, Some(&ownership));
+        assert_eq!(edited_folded.endpoints, edited.endpoints);
+    }
+
+    /// The new pattern forms: one span, within one label; anything else holding
+    /// `<` or `>` matches nothing.
+    #[test]
+    fn test_family_patterns_match_one_label_only() {
+        assert!(single_domain_matches(
+            "a12b.example.com",
+            "a<digits:1-2>b.example.com"
+        ));
+        assert!(!single_domain_matches(
+            "a123b.example.com",
+            "a<digits:1-2>b.example.com"
+        ));
+        assert!(single_domain_matches(
+            "a-x_y-b.example.com",
+            "a<chars>b.example.com"
+        ));
+        assert!(!single_domain_matches(
+            "ab.example.com",
+            "a<chars>b.example.com"
+        ));
+        for pattern in [
+            "a<digits:1-0>b.example.com",
+            "a<digits:1-02>b.example.com",
+            "a<digits:1-64>b.example.com",
+            "a<digits:1-x>b.example.com",
+            "a<digits:0-2>b.example.com",
+            "a<chars><chars>b.example.com",
+            "a<chars>b.*.example.com",
+            "a<any>b.example.com",
+            "a<charsb.example.com",
+            "a>b.example.com",
+            "<chars",
+        ] {
+            for domain in [
+                "a1b.example.com",
+                "axb.example.com",
+                "a<charsb.example.com",
+                pattern,
+            ] {
+                assert!(
+                    !single_domain_matches(domain, pattern),
+                    "{domain} {pattern}"
+                );
+            }
+        }
+        // `*` keeps its meaning: it may stand for several labels.
+        assert!(single_domain_matches("a.b.example.com", "*.example.com"));
+    }
+
+    /// A name an existing family covers is nothing new to the comparison.
+    #[test]
+    fn test_compare_sees_a_name_covered_by_a_family_as_nothing_new() {
+        let family =
+            Whitelists::fold_host_families(&learned_all(&STORAGE_TENANTS), Some(&ownership()));
+        let old = WhitelistsJSON {
+            date: "x".to_string(),
+            signature: None,
+            whitelists: vec![family.clone()],
+        };
+        let mut new = old.clone();
+        new.whitelists[0]
+            .endpoints
+            .push(learned("productionresultssa7.blob.core.windows.net"));
+        assert_eq!(new.clone().compare_whitelist(old.clone()), 0.0);
+        assert!(new.entries_not_in(&old).is_empty());
+
+        for outside in [
+            "productionresultssa123.blob.core.windows.net",
+            "productionresultssaevil.blob.core.windows.net",
+        ] {
+            let mut new = old.clone();
+            new.whitelists[0].endpoints.push(learned(outside));
+            assert_eq!(
+                new.clone().compare_whitelist(old.clone()),
+                50.0,
+                "{outside}"
+            );
+            assert_eq!(new.entries_not_in(&old).len(), 1, "{outside}");
+        }
+        // Another port is something new.
+        let mut new = old.clone();
+        let mut http = learned("productionresultssa7.blob.core.windows.net");
+        http.port = Some(80);
+        new.whitelists[0].endpoints.push(http);
+        assert_eq!(new.entries_not_in(&old).len(), 1);
+    }
+
+    fn replay_session(
+        (domain, dst, port, udp, asn): (Option<&str>, [u8; 4], u16, bool, (u32, &str)),
+    ) -> SessionInfo {
+        let mut session = learner_session(dst, port, domain, Some(asn));
+        if udp {
+            session.session.protocol = crate::sessions::Protocol::UDP;
+        }
+        session
+    }
+
+    type ReplaySession = (
+        Option<&'static str>,
+        [u8; 4],
+        u16,
+        bool,
+        (u32, &'static str),
+    );
+
+    /// The sessions behind the entries a hosted CI runner's learning lifecycle
+    /// added, iteration by iteration (the job's own backends renamed).
+    const LIFECYCLE: [&[ReplaySession]; 7] = [
+        // Iteration 1: 25 entries added.
+        &[
+            (
+                Some("api.ipify.org"),
+                [104, 26, 12, 205],
+                443,
+                false,
+                (13335, "CLOUDFLARENET"),
+            ),
+            (
+                Some("ip-api.com"),
+                [208, 95, 112, 1],
+                80,
+                false,
+                (53334, "TUT-AS"),
+            ),
+            (
+                None,
+                [20, 85, 130, 105],
+                80,
+                false,
+                (8075, "MICROSOFT-CORP-MSN-AS-BLOCK"),
+            ),
+            (
+                None,
+                [20, 85, 130, 105],
+                443,
+                false,
+                (8075, "MICROSOFT-CORP-MSN-AS-BLOCK"),
+            ),
+            (
+                None,
+                [20, 85, 130, 105],
+                23456,
+                false,
+                (8075, "MICROSOFT-CORP-MSN-AS-BLOCK"),
+            ),
+            (
+                None,
+                [20, 85, 130, 105],
+                32526,
+                false,
+                (8075, "MICROSOFT-CORP-MSN-AS-BLOCK"),
+            ),
+            (
+                Some("launch.actions.githubusercontent.com"),
+                [140, 82, 114, 22],
+                443,
+                false,
+                (36459, "GITHUB"),
+            ),
+            (
+                Some("github.com"),
+                [140, 82, 112, 3],
+                443,
+                false,
+                (36459, "GITHUB"),
+            ),
+            (
+                Some("backend-alpha-prod.example.net"),
+                [108, 132, 38, 76],
+                443,
+                false,
+                (16509, "AMAZON-02"),
+            ),
+            (
+                Some("registry.npmjs.org"),
+                [104, 16, 1, 34],
+                443,
+                false,
+                (13335, "CLOUDFLARENET"),
+            ),
+            (
+                Some("dns.quad9.net"),
+                [149, 112, 112, 112],
+                53,
+                true,
+                (19281, "QUAD9-AS-1"),
+            ),
+            (None, [140, 82, 112, 21], 443, false, (36459, "GITHUB")),
+            (None, [140, 82, 113, 23], 443, false, (36459, "GITHUB")),
+            (
+                Some("raw.githubusercontent.com"),
+                [185, 199, 108, 133],
+                443,
+                false,
+                (54113, "FASTLY"),
+            ),
+            (
+                Some("backend-beta-prod.example.net"),
+                [40, 180, 19, 199],
+                443,
+                false,
+                (16509, "AMAZON-02"),
+            ),
+            (
+                Some("bucket.s3.eu-west-1.amazonaws.com"),
+                [3, 5, 66, 8],
+                443,
+                false,
+                (16509, "AMAZON-02"),
+            ),
+            (
+                Some("hosted-compute-watchdog-prod-iad-01.githubapp.com"),
+                [140, 82, 114, 23],
+                443,
+                false,
+                (36459, "GITHUB"),
+            ),
+            (
+                Some("productionresultssa19.blob.core.windows.net"),
+                [57, 150, 4, 193],
+                443,
+                false,
+                (8075, "MICROSOFT-CORP-MSN-AS-BLOCK"),
+            ),
+            (
+                Some("s3-r-w.eu-west-1.amazonaws.com"),
+                [3, 5, 72, 105],
+                443,
+                false,
+                (16509, "AMAZON-02"),
+            ),
+            (
+                Some("one.one.one.one"),
+                [1, 1, 1, 1],
+                53,
+                true,
+                (13335, "CLOUDFLARENET"),
+            ),
+            (
+                Some("hosted-compute-request-orchestrator-prod-iad-01.githubapp.com"),
+                [140, 82, 113, 23],
+                443,
+                false,
+                (36459, "GITHUB"),
+            ),
+            (
+                Some("hosted-compute-request-orchestrator-prod-iad-01.githubapp.com"),
+                [140, 82, 113, 24],
+                443,
+                false,
+                (36459, "GITHUB"),
+            ),
+            (
+                Some("hosted-compute-request-orchestrator-prod-iad-01.githubapp.com"),
+                [140, 82, 114, 24],
+                443,
+                false,
+                (36459, "GITHUB"),
+            ),
+            (
+                Some("dns9.quad9.net"),
+                [9, 9, 9, 9],
+                53,
+                true,
+                (19281, "QUAD9-AS-1"),
+            ),
+            (
+                Some("api-eu.telemetry.example.com"),
+                [34, 96, 125, 79],
+                443,
+                false,
+                (396982, "GOOGLE-CLOUD-PLATFORM"),
+            ),
+            (
+                Some("api.github.com"),
+                [140, 82, 112, 6],
+                443,
+                false,
+                (36459, "GITHUB"),
+            ),
+            (
+                Some("api.github.com"),
+                [140, 82, 113, 5],
+                443,
+                false,
+                (36459, "GITHUB"),
+            ),
+            (
+                Some("api.github.com"),
+                [140, 82, 114, 6],
+                443,
+                false,
+                (36459, "GITHUB"),
+            ),
+            (
+                Some("dns.google"),
+                [8, 8, 4, 4],
+                53,
+                true,
+                (15169, "GOOGLE"),
+            ),
+            (
+                None,
+                [168, 63, 129, 16],
+                53,
+                true,
+                (8075, "MICROSOFT-CORP-MSN-AS-BLOCK"),
+            ),
+            (None, [185, 199, 108, 133], 443, false, (54113, "FASTLY")),
+            (
+                Some("results-receiver.actions.githubusercontent.com"),
+                [140, 82, 112, 22],
+                443,
+                false,
+                (36459, "GITHUB"),
+            ),
+            (
+                None,
+                [34, 96, 125, 79],
+                443,
+                false,
+                (396982, "GOOGLE-CLOUD-PLATFORM"),
+            ),
+        ],
+        // Iteration 2: 9 entries added.
+        &[
+            (None, [140, 82, 112, 21], 443, false, (36459, "GITHUB")),
+            (None, [140, 82, 112, 24], 443, false, (36459, "GITHUB")),
+            (None, [140, 82, 113, 22], 443, false, (36459, "GITHUB")),
+            (None, [140, 82, 113, 23], 443, false, (36459, "GITHUB")),
+            (None, [140, 82, 114, 21], 443, false, (36459, "GITHUB")),
+            (
+                Some("hosted-compute-watchdog-gccus02-01.githubapp.com"),
+                [140, 82, 114, 23],
+                443,
+                false,
+                (36459, "GITHUB"),
+            ),
+            (
+                Some("hosted-compute-request-orchestrator-gccus02-01.githubapp.com"),
+                [140, 82, 113, 24],
+                443,
+                false,
+                (36459, "GITHUB"),
+            ),
+            (
+                Some("hosted-compute-request-orchestrator-gccus02-01.githubapp.com"),
+                [140, 82, 114, 23],
+                443,
+                false,
+                (36459, "GITHUB"),
+            ),
+            (
+                Some("hosted-compute-request-orchestrator-gccus02-01.githubapp.com"),
+                [140, 82, 114, 24],
+                443,
+                false,
+                (36459, "GITHUB"),
+            ),
+            (None, [98, 90, 149, 73], 443, false, (14618, "AMAZON-AES")),
+            (
+                Some("lb1.platformio.org"),
+                [88, 198, 170, 159],
+                443,
+                false,
+                (24940, "HETZNER-AS"),
+            ),
+            (
+                Some("productionresultssa11.blob.core.windows.net"),
+                [20, 209, 52, 65],
+                443,
+                false,
+                (8075, "MICROSOFT-CORP-MSN-AS-BLOCK"),
+            ),
+            (
+                None,
+                [168, 119, 107, 249],
+                443,
+                false,
+                (24940, "HETZNER-AS"),
+            ),
+            (None, [13, 249, 141, 97], 443, false, (16509, "AMAZON-02")),
+            (
+                Some("www.npmjs.com"),
+                [104, 17, 135, 117],
+                443,
+                false,
+                (13335, "CLOUDFLARENET"),
+            ),
+        ],
+        // Iteration 3: 5 entries added.
+        &[
+            (
+                Some("glb-db52c2cf8be544.github.com"),
+                [140, 82, 113, 21],
+                443,
+                false,
+                (36459, "GITHUB"),
+            ),
+            (
+                Some("hosted-compute-request-orchestrator-prod-iad-02.githubapp.com"),
+                [140, 82, 112, 23],
+                443,
+                false,
+                (36459, "GITHUB"),
+            ),
+            (
+                Some("hosted-compute-request-orchestrator-prod-iad-02.githubapp.com"),
+                [140, 82, 114, 23],
+                443,
+                false,
+                (36459, "GITHUB"),
+            ),
+            (
+                Some("s3-eu-west-1-r-w.amazonaws.com"),
+                [52, 92, 32, 90],
+                443,
+                false,
+                (16509, "AMAZON-02"),
+            ),
+            (
+                Some("productionresultssa6.blob.core.windows.net"),
+                [57, 150, 75, 161],
+                443,
+                false,
+                (8075, "MICROSOFT-CORP-MSN-AS-BLOCK"),
+            ),
+            (
+                Some("hosted-compute-watchdog-prod-iad-02.githubapp.com"),
+                [140, 82, 114, 23],
+                443,
+                false,
+                (36459, "GITHUB"),
+            ),
+        ],
+        // Iteration 4: 4 entries added.
+        &[
+            (
+                Some("hosted-compute-request-orchestrator-prod-eus-02.githubapp.com"),
+                [20, 75, 202, 224],
+                443,
+                false,
+                (8075, "MICROSOFT-CORP-MSN-AS-BLOCK"),
+            ),
+            (
+                Some("hosted-compute-watchdog-prod-eus-02.githubapp.com"),
+                [20, 75, 202, 224],
+                443,
+                false,
+                (8075, "MICROSOFT-CORP-MSN-AS-BLOCK"),
+            ),
+            (
+                Some("productionresultssa18.blob.core.windows.net"),
+                [52, 239, 172, 36],
+                443,
+                false,
+                (8075, "MICROSOFT-CORP-MSN-AS-BLOCK"),
+            ),
+            (
+                None,
+                [104, 19, 192, 177],
+                443,
+                false,
+                (13335, "CLOUDFLARENET"),
+            ),
+        ],
+        // Iteration 5: 4 entries added.
+        &[
+            (None, [142, 251, 147, 7], 443, false, (15169, "GOOGLE")),
+            (
+                Some("productionresultssa1.blob.core.windows.net"),
+                [135, 130, 36, 161],
+                443,
+                false,
+                (8075, "MICROSOFT-CORP-MSN-AS-BLOCK"),
+            ),
+            (None, [185, 199, 108, 133], 80, false, (54113, "FASTLY")),
+            (None, [185, 199, 108, 133], 443, false, (54113, "FASTLY")),
+            (
+                Some("hosted-compute-request-orchestrator-gccus02-02.githubapp.com"),
+                [140, 82, 113, 24],
+                443,
+                false,
+                (36459, "GITHUB"),
+            ),
+            (
+                Some("hosted-compute-request-orchestrator-gccus02-02.githubapp.com"),
+                [140, 82, 114, 24],
+                443,
+                false,
+                (36459, "GITHUB"),
+            ),
+        ],
+        // Iteration 6: 4 entries added.
+        &[
+            (None, [217, 160, 0, 215], 80, false, (8560, "IONOS-AS")),
+            (None, [217, 160, 0, 215], 443, false, (8560, "IONOS-AS")),
+            (
+                Some("park-8d750cc5.hosting.ch"),
+                [128, 65, 195, 180],
+                80,
+                false,
+                (29222, "INFOMANIAK-AS"),
+            ),
+            (
+                Some("glb-2a3c35-public-internal.githubapp.com"),
+                [140, 82, 114, 24],
+                443,
+                false,
+                (36459, "GITHUB"),
+            ),
+            (
+                None,
+                [104, 19, 192, 177],
+                80,
+                false,
+                (13335, "CLOUDFLARENET"),
+            ),
+            (
+                None,
+                [104, 19, 192, 177],
+                443,
+                false,
+                (13335, "CLOUDFLARENET"),
+            ),
+        ],
+        // Iteration 7: the sessions the enforcing run found non-conforming.
+        &[
+            (None, [1, 1, 1, 1], 53, true, (13335, "CLOUDFLARENET")),
+            (
+                Some("hosted-compute-watchdog-prod-eus-01.githubapp.com"),
+                [20, 75, 202, 224],
+                443,
+                false,
+                (8075, "MICROSOFT-CORP-MSN-AS-BLOCK"),
+            ),
+            (
+                Some("hosted-compute-request-orchestrator-prod-eus-01.githubapp.com"),
+                [20, 75, 202, 224],
+                443,
+                false,
+                (8075, "MICROSOFT-CORP-MSN-AS-BLOCK"),
+            ),
+            (
+                Some("gist.githubusercontent.com"),
+                [185, 199, 108, 133],
+                443,
+                false,
+                (54113, "FASTLY"),
+            ),
+            (
+                Some("productionresultssa2.blob.core.windows.net"),
+                [135, 130, 13, 193],
+                443,
+                false,
+                (8075, "MICROSOFT-CORP-MSN-AS-BLOCK"),
+            ),
+        ],
+    ];
+
+    /// Learning in order through the augment path: names from rotating
+    /// families fold, and a family covers the members later runs reach.
+    #[test]
+    fn test_augment_replay_of_a_learning_lifecycle() {
+        let ownership = ownership();
+        let mut base: WhitelistsJSON = serde_json::from_str(
+            r#"{"date":"x","signature":null,"whitelists":[{"name":"custom_whitelist","extends":null,"endpoints":[]}]}"#,
+        )
+        .unwrap();
+        let mut added_per_iteration = Vec::new();
+        for (iteration, sessions) in LIFECYCLE.iter().enumerate() {
+            let sessions: Vec<SessionInfo> = sessions.iter().copied().map(replay_session).collect();
+            let outcome =
+                Whitelists::augment_with_sessions(&base, &sessions, Some(&ownership)).unwrap();
+            println!(
+                "iteration {}: {} added, {} entries",
+                iteration + 1,
+                outcome.added.len(),
+                outcome.whitelist.whitelists[0].endpoints.len()
+            );
+            for entry in &outcome.added {
+                println!(
+                    "    + {:?} {:?} {:?}",
+                    entry.domain, entry.port, entry.ports
+                );
+            }
+            added_per_iteration.push(outcome.added.len());
+            base = outcome.whitelist;
+        }
+        let custom = base.whitelists[0].clone();
+        let families: Vec<String> = domains_of(&custom)
+            .into_iter()
+            .filter(|d| d.contains('<'))
+            .collect();
+        assert_eq!(
+            families,
+            vec![
+                "backend-<chars>a-prod.example.net",
+                "hosted-compute-<chars>.githubapp.com",
+                "productionresultssa<digits:1-2>.blob.core.windows.net",
+            ]
+        );
+        // The names the next run reached are covered; the others are not.
+        // Without families the runs added 25, 9, 5, 4, 4 and 4 entries, and
+        // the enforcing run met 5 more: the rotating names were most of them.
+        // Its storage tenant and its two front ends were covered by then;
+        // what is left is a name and a network port never seen before.
+        assert_eq!(added_per_iteration, vec![23, 8, 3, 1, 2, 4, 2]);
+        for name in [
+            "hosted-compute-watchdog-prod-eus-01.githubapp.com",
+            "hosted-compute-request-orchestrator-prod-eus-01.githubapp.com",
+            "productionresultssa2.blob.core.windows.net",
+        ] {
+            assert!(conforms(&custom, name), "{name}");
+        }
+        for name in [
+            "productionresultssaevil.blob.core.windows.net",
+            "productionresultssa123.blob.core.windows.net",
+            "glb-2a3c35-public-internal.example.githubapp.com",
+            "hosted-compute-x.githubapp.com.example.org",
+        ] {
+            assert!(!conforms(&custom, name), "{name}");
+        }
+
+        // A later run that meets other members of the families adds nothing.
+        let members: Vec<SessionInfo> = [
+            (
+                Some("hosted-compute-request-orchestrator-prod-weu-03.githubapp.com"),
+                [20, 75, 202, 224],
+                443,
+                false,
+                (8075, "MICROSOFT-CORP-MSN-AS-BLOCK"),
+            ),
+            (
+                Some("hosted-compute-watchdog-gccus02-02.githubapp.com"),
+                [20, 75, 202, 224],
+                443,
+                false,
+                (8075, "MICROSOFT-CORP-MSN-AS-BLOCK"),
+            ),
+            (
+                Some("productionresultssa14.blob.core.windows.net"),
+                [135, 130, 13, 193],
+                443,
+                false,
+                (8075, "MICROSOFT-CORP-MSN-AS-BLOCK"),
+            ),
+        ]
+        .into_iter()
+        .map(replay_session)
+        .collect();
+        let outcome = Whitelists::augment_with_sessions(&base, &members, Some(&ownership)).unwrap();
+        assert_eq!(outcome.non_conforming, 0);
+        assert!(outcome.added.is_empty(), "{:?}", outcome.added);
+        assert_eq!(
+            outcome.whitelist.clone().compare_whitelist(base.clone()),
+            0.0
+        );
+    }
+
+    /// A person's whitelist is loaded as written: loading never folds.
+    #[tokio::test]
+    #[serial]
+    async fn test_set_custom_whitelists_does_not_fold() {
+        let info = learned_all(&["node1.example.com", "node2.example.com"]);
+        assert_eq!(
+            domains_of(&Whitelists::fold_host_families(&info, None)),
+            vec!["node<digits:1-1>.example.com"],
+            "the list would fold on a learning path"
+        );
+        let json = serde_json::to_string(&WhitelistsJSON {
+            date: "x".to_string(),
+            signature: None,
+            whitelists: vec![info],
+        })
+        .unwrap();
+        set_custom_whitelists(&json).await.expect("set ok");
+        let loaded = current_json().await;
+        let custom = loaded
+            .whitelists
+            .iter()
+            .find(|w| w.name == CUSTOM_WHITELIST_NAME)
+            .unwrap();
+        assert_eq!(
+            domains_of(custom),
+            vec!["node1.example.com", "node2.example.com"]
+        );
+        set_custom_whitelists("").await.unwrap();
+    }
+
+    /// The capture's augment folds the loaded list's learned names with the
+    /// new ones under the ownership it is given.
+    #[cfg(all(
+        any(target_os = "macos", target_os = "linux", target_os = "windows"),
+        feature = "packetcapture"
+    ))]
+    #[tokio::test]
+    #[serial]
+    async fn test_capture_augment_folds_under_the_given_ownership() {
+        let json = serde_json::to_string(&WhitelistsJSON {
+            date: "x".to_string(),
+            signature: None,
+            whitelists: vec![learned_all(&ORCHESTRATORS)],
+        })
+        .unwrap();
+        set_custom_whitelists(&json).await.expect("set ok");
+        let cap = crate::capture::FlodbaddCapture::new();
+
+        let (out, _) = cap
+            .augment_custom_whitelists_with_ownership(Some(&ownership()))
+            .await
+            .expect("augment ok");
+        let parsed: WhitelistsJSON = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            domains_of(&parsed.whitelists[0]),
+            vec!["hosted-compute-<chars>.githubapp.com"]
+        );
+        // Without ownership facts the letters may not vary.
+        let (out, _) = cap.augment_custom_whitelists().await.expect("augment ok");
+        let parsed: WhitelistsJSON = serde_json::from_str(&out).unwrap();
+        let domains = domains_of(&parsed.whitelists[0]);
+        assert_eq!(domains.len(), 6, "{domains:?}");
+        assert!(
+            !domains.iter().any(|d| d.contains("<chars>")),
+            "{domains:?}"
+        );
+        set_custom_whitelists("").await.unwrap();
     }
 
     #[tokio::test]

@@ -12,7 +12,7 @@ use crate::resolver::FlodbaddResolver;
 use crate::sessions::session_macros::*;
 use crate::sessions::*;
 use crate::task::TaskHandle;
-use crate::whitelists::{self, is_valid_whitelist, Whitelists, WhitelistsJSON};
+use crate::whitelists::{self, is_valid_whitelist, HostOwnership, Whitelists, WhitelistsJSON};
 use anyhow::{anyhow, Context, Result};
 use arc_swap::ArcSwap;
 use chrono::{DateTime, Utc};
@@ -889,22 +889,32 @@ impl FlodbaddCapture {
         }
     }
 
+    /// Create a custom whitelist from the captured sessions, its learned names
+    /// folded without ownership facts (digit families only, see
+    /// [`Whitelists::fold_host_families`]). A caller that holds the published
+    /// ownership lists passes them to
+    /// [`FlodbaddCapture::create_custom_whitelists_with_options`].
     pub async fn create_custom_whitelists(&self) -> Result<String> {
-        self.create_custom_whitelists_with_options(false).await
+        self.create_custom_whitelists_with_options(false, None)
+            .await
     }
 
     /// Create custom whitelists with process information included.
     /// This provides stricter matching (connections must come from the same process)
     /// but may cause whitelist instability if process names change between runs.
+    /// Entries bound to a process are never folded into host families.
     pub async fn create_custom_whitelists_with_process(&self) -> Result<String> {
-        self.create_custom_whitelists_with_options(true).await
+        self.create_custom_whitelists_with_options(true, None).await
     }
 
     /// Create custom whitelists with configurable options.
     /// If include_process is true, process names will be included in whitelist entries.
+    /// The learned names are folded into host families under `ownership`
+    /// (see [`Whitelists::fold_host_families`]; `None` folds by digits only).
     pub async fn create_custom_whitelists_with_options(
         &self,
         include_process: bool,
+        ownership: Option<&HostOwnership>,
     ) -> Result<String> {
         // First update all sessions
         self.update_sessions().await;
@@ -923,12 +933,15 @@ impl FlodbaddCapture {
 
         // Factorize each whitelist to merge endpoints with same domain/protocol/AS/process
         // This is consistent with augment_custom_whitelists() and set_custom_whitelists()
-        // which also factorize, ensuring file and daemon endpoint counts match
+        // which also factorize, ensuring file and daemon endpoint counts match.
+        // Then fold the learned names into host families, as augmenting does.
         let mut whitelist_json = WhitelistsJSON::from(whitelist);
         whitelist_json.whitelists = whitelist_json
             .whitelists
             .into_iter()
-            .map(|info| Whitelists::factorize_whitelist(&info))
+            .map(|info| {
+                Whitelists::fold_host_families(&Whitelists::factorize_whitelist(&info), ownership)
+            })
             .collect();
         match serde_json::to_string_pretty(&whitelist_json) {
             Ok(json) => Ok(json),
@@ -941,12 +954,31 @@ impl FlodbaddCapture {
 
     /// Augment custom whitelists by merging new whitelist with the existing custom whitelist
     ///
+    /// The learned names are folded without ownership facts (digit families
+    /// only); see [`FlodbaddCapture::augment_custom_whitelists_with_ownership`].
+    ///
     /// # Arguments
     /// * `self` - Reference to the FlodbaddCapture instance
     ///
     /// # Returns
     /// * `Result<(String, f64)>` - Returns a tuple containing the new whitelist JSON string and the pourcentage of differences found between the old and the new custom
     pub async fn augment_custom_whitelists(&self) -> Result<(String, f64)> {
+        self.augment_custom_whitelists_with_ownership(None).await
+    }
+
+    /// Augment the loaded custom whitelist with the sessions that do not
+    /// conform to it, and fold its learned names, those of the loaded list
+    /// included, into host families under `ownership` (see
+    /// [`Whitelists::fold_host_families`]; `None` folds by digits only).
+    /// Entries a person wrote are kept as they are.
+    ///
+    /// # Returns
+    /// * `Result<(String, f64)>` - The new whitelist JSON and the percentage of
+    ///   its entries that allow something the loaded one did not
+    pub async fn augment_custom_whitelists_with_ownership(
+        &self,
+        ownership: Option<&HostOwnership>,
+    ) -> Result<(String, f64)> {
         let old_whitelist_json = crate::whitelists::current_json().await;
         // Ensure sessions are up to date so that exceptions have latest data
         self.update_sessions().await;
@@ -1017,8 +1049,9 @@ impl FlodbaddCapture {
             extends: current_extends, // preserve any existing inheritance chain
             endpoints: combined_endpoints,
         };
-        // Factorize the whitelist prior to returning
-        let whitelist_info = Whitelists::factorize_whitelist(&raw_info);
+        // Factorize the whitelist, then fold its learned names into host families
+        let whitelist_info =
+            Whitelists::fold_host_families(&Whitelists::factorize_whitelist(&raw_info), ownership);
 
         let whitelists = Whitelists {
             date: Local::now().format("%B %dth %Y").to_string(),
