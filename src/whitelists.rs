@@ -5097,6 +5097,7 @@ mod tests {
         for names in [
             vec!["foo1.com", "foo2.com"],
             vec!["foo1.co.uk", "foo2.co.uk"],
+            vec!["store-east.co.uk", "store-west.co.uk"],
             vec!["shop.example1.com", "shop.example2.com"],
             vec!["shop.example.com", "shop.example.net"],
             vec![
