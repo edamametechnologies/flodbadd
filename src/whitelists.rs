@@ -537,13 +537,15 @@ impl WhitelistEndpoint {
         self.unresolved_only == Some(true)
     }
 
-    /// The entry's domain patterns, lowercase, sorted, without duplicates.
+    /// The entry's domain patterns, ASCII lowercase, sorted, without
+    /// duplicates.
     fn domain_set(&self) -> Vec<String> {
         let mut domains: Vec<String> = self
             .domain
             .iter()
             .chain(self.domains.iter().flatten())
-            .map(|d| d.to_lowercase())
+            // ASCII case only, as the matcher compares names.
+            .map(|d| d.to_ascii_lowercase())
             .collect();
         domains.sort();
         domains.dedup();
@@ -2772,9 +2774,11 @@ fn domains_match(
 }
 
 fn single_domain_matches(session_domain: &str, pattern: &str) -> bool {
-    // Case-insensitive
-    let domain = session_domain.to_lowercase();
-    let pattern = pattern.to_lowercase();
+    // Case-insensitive for ASCII letters only: Unicode case folding maps
+    // some other characters onto ASCII letters (U+212A KELVIN SIGN onto `k`),
+    // and a name that is not the pattern's must not equal it.
+    let domain = session_domain.to_ascii_lowercase();
+    let pattern = pattern.to_ascii_lowercase();
 
     // A family form varies one label (see `WhitelistEndpoint`); a pattern
     // holding `<` or `>` in any other shape matches nothing.
@@ -6447,6 +6451,77 @@ mod tests {
             note_ownership_refusal(&readable, &labels),
             "from_lists does not log lists it read"
         );
+    }
+
+    /// Names compare without ASCII case only: a character that Unicode case
+    /// folding maps onto an ASCII letter (U+212A KELVIN SIGN onto `k`) keeps
+    /// a name apart from the pattern, exact, family or wildcard.
+    #[test]
+    fn test_domain_match_folds_ascii_case_only() {
+        assert!(single_domain_matches(
+            "KUBE.Example.COM",
+            "kube.example.com"
+        ));
+        assert!(single_domain_matches(
+            "kube.example.com",
+            "KUBE.example.com"
+        ));
+        assert!(single_domain_matches(
+            "KUBE-A1.example.com",
+            "kube-<chars>.example.com"
+        ));
+        assert!(single_domain_matches(
+            "node.KUBE.example.com",
+            "*.kube.example.com"
+        ));
+        assert!(!single_domain_matches(
+            "\u{212A}ube.example.com",
+            "kube.example.com"
+        ));
+        assert!(!single_domain_matches(
+            "kube.example.com",
+            "\u{212A}ube.example.com"
+        ));
+        assert!(!single_domain_matches(
+            "\u{212A}ube-a1.example.com",
+            "kube-<chars>.example.com"
+        ));
+        assert!(!single_domain_matches(
+            "node.\u{212A}ube.example.com",
+            "*.kube.example.com"
+        ));
+        // Compare reads names as the matcher does: such a name is not covered
+        // by the family it does not match, so it is new.
+        let family = WhitelistEndpoint {
+            description: Some(format!(
+                "{}kube-<chars>.example.com from 2 names",
+                LEARNED_FAMILY_DESCRIPTION_PREFIX
+            )),
+            ..learned("kube-<chars>.example.com")
+        };
+        let old = WhitelistsJSON {
+            date: "x".to_string(),
+            signature: None,
+            whitelists: vec![wl(CUSTOM_WHITELIST_NAME, None, vec![family])],
+        };
+        let new = WhitelistsJSON {
+            date: "x".to_string(),
+            signature: None,
+            whitelists: vec![wl(
+                CUSTOM_WHITELIST_NAME,
+                None,
+                vec![
+                    learned("KUBE-A1.example.com"),
+                    learned("\u{212A}ube-a2.example.com"),
+                ],
+            )],
+        };
+        let added: Vec<Option<String>> = new
+            .entries_not_in(&old)
+            .into_iter()
+            .map(|e| e.domain)
+            .collect();
+        assert_eq!(added, vec![Some("\u{212A}ube-a2.example.com".to_string())]);
     }
 
     /// A person's whitelist is loaded as written: loading never folds.
