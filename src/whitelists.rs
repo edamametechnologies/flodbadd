@@ -1556,8 +1556,9 @@ impl Whitelists {
     /// With ownership facts, a learned family the policy in force would not
     /// form (no family at its label, or `<chars>` where only digits may vary)
     /// is dropped first: its names no longer conform, and a learning run that
-    /// meets them learns them again under the policy. Without them no family
-    /// is dropped.
+    /// meets them learns them again under the policy. A family is formed by
+    /// the same rule, read on its pattern: a family the fold forms is never
+    /// one the next fold drops. Without them no family is dropped.
     ///
     /// Learning paths call it after [`Whitelists::factorize_whitelist`];
     /// loading a whitelist ([`set_custom_whitelists`]) never does.
@@ -1788,8 +1789,20 @@ fn fold_group(
         FamilyForm::Digits { .. } => digit_families(&plain, &families),
         FamilyForm::OneLabel => label_families(&plain, &families),
     };
+    // The members' form allows the cluster; its pattern must too, by the rule
+    // the drop reads: a pattern that could complete a listed suffix (or
+    // reach the registrable domain) is refused here rather than formed and
+    // dropped by the next fold.
     clusters
         .into_iter()
+        .filter(|cluster| {
+            policy_keeps_family(
+                &cluster_pattern_labels(key, cluster),
+                key.varying,
+                cluster.span,
+                ownership,
+            )
+        })
         .map(|cluster| family_endpoint(key, &form, cluster, input))
         .collect()
 }
@@ -1799,7 +1812,8 @@ fn fold_group(
 /// pattern's labels ([`family_form`], which reads a family's label as every
 /// label its span can take) must allow the span. No family refuses it, and
 /// digits refuse a `<chars>` span. Without a policy every family is kept.
-/// The drop of a learned family reads it.
+/// The drop of a learned family and the formation of a new one read this
+/// one rule.
 fn policy_keeps_family(
     labels: &[String],
     varying: usize,
@@ -1814,6 +1828,13 @@ fn policy_keeps_family(
         FamilyForm::Digits { .. } => span != FamilySpan::Chars,
         FamilyForm::OneLabel => true,
     }
+}
+
+/// The lowercase labels of the pattern a cluster would write.
+fn cluster_pattern_labels(key: &FamilyGroupKey, cluster: &FamilyCluster) -> Vec<String> {
+    let mut labels = key.labels.clone();
+    labels[key.varying] = format!("{}{}{}", cluster.head, cluster.span.token(), cluster.tail);
+    labels
 }
 
 /// A run of a label: ASCII digits, other characters, or a family's digit span.
@@ -2135,9 +2156,7 @@ fn family_endpoint(
     cluster: FamilyCluster,
     input: &WhitelistInfo,
 ) -> FoldedFamily {
-    let mut labels = key.labels.clone();
-    labels[key.varying] = format!("{}{}{}", cluster.head, cluster.span.token(), cluster.tail);
-    let pattern = labels.join(".");
+    let pattern = cluster_pattern_labels(key, &cluster).join(".");
     let sources: Vec<&WhitelistEndpoint> = cluster
         .sources
         .iter()
@@ -6300,6 +6319,52 @@ mod tests {
             outcome.whitelist.clone().compare_whitelist(base.clone()),
             0.0
         );
+    }
+
+    /// Under one policy, folding a fold's output again changes nothing: at
+    /// every run of the replayed lifecycle, under the lists and without them,
+    /// and for all its names learned at once.
+    #[test]
+    fn test_fold_is_idempotent_on_the_lifecycle_replay() {
+        let published = ownership();
+        for policy in [Some(&published), None] {
+            let mut base: WhitelistsJSON = serde_json::from_str(
+                r#"{"date":"x","signature":null,"whitelists":[{"name":"custom_whitelist","extends":null,"endpoints":[]}]}"#,
+            )
+            .unwrap();
+            let mut all: Vec<SessionInfo> = Vec::new();
+            for (iteration, sessions) in LIFECYCLE.iter().enumerate() {
+                let sessions: Vec<SessionInfo> =
+                    sessions.iter().copied().map(replay_session).collect();
+                all.extend(sessions.iter().cloned());
+                let outcome = Whitelists::augment_with_sessions(&base, &sessions, policy).unwrap();
+                let custom = &outcome.whitelist.whitelists[0];
+                assert_eq!(
+                    Whitelists::fold_host_families(custom, policy).endpoints,
+                    custom.endpoints,
+                    "run {} under {:?}",
+                    iteration + 1,
+                    policy
+                );
+                base = outcome.whitelist;
+            }
+            let learned = Whitelists::new_from_sessions(&all)
+                .whitelists
+                .get(CUSTOM_WHITELIST_NAME)
+                .map(|info| info.endpoints.clone())
+                .unwrap_or_default();
+            let info = Whitelists::factorize_whitelist(&wl(CUSTOM_WHITELIST_NAME, None, learned));
+            let once = Whitelists::fold_host_families(&info, policy);
+            assert!(
+                domains_of(&once).iter().any(|d| d.contains('<')),
+                "the names fold under {policy:?}"
+            );
+            let twice = Whitelists::fold_host_families(&once, policy);
+            assert_eq!(
+                twice.endpoints, once.endpoints,
+                "all names under {policy:?}"
+            );
+        }
     }
 
     /// A person's whitelist is loaded as written: loading never folds.
