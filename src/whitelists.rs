@@ -243,16 +243,20 @@ impl FamilyForm {
 ///   labels further left), so a label left of the one next to the suffix is
 ///   not known to belong to a single tenant.
 /// - Otherwise: no family in the registrable domain's labels (its public
-///   suffix and the registrant's label); one label below it.
+///   suffix and the registrant's label); one label below it. The lists name
+///   the facts they know: under a two-letter top-level label, a second-level
+///   label they do not list keeps the unmeasured floor (three labels never
+///   vary), so the measured policy is never wider than no policy there.
 fn family_form(labels: &[String], varying: usize, ownership: Option<&HostOwnership>) -> FamilyForm {
     let n = labels.len();
+    // The labels that never vary when ownership is not measured.
+    let floor = if is_two_letter_label(&labels[n - 1]) {
+        3
+    } else {
+        2
+    };
     let Some(ownership) = ownership else {
-        let fixed = if is_two_letter_label(&labels[n - 1]) {
-            3
-        } else {
-            2
-        };
-        return if varying + fixed >= n {
+        return if varying + floor >= n {
             FamilyForm::NoFamily
         } else {
             FamilyForm::Digits {
@@ -269,7 +273,7 @@ fn family_form(labels: &[String], varying: usize, ownership: Option<&HostOwnersh
             }
         };
     }
-    if varying + ownership.registrable_domain_len(labels) >= n {
+    if varying + ownership.registrable_domain_len(labels).max(floor) >= n {
         FamilyForm::NoFamily
     } else {
         FamilyForm::OneLabel

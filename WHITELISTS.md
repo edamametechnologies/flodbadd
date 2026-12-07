@@ -238,7 +238,10 @@ one entry. The learning paths call it after factorizing:
   the caller passes (built from two lists: shared-hosting suffixes, and the
   second-level labels that make a registrable domain three labels long under a
   two-letter top-level label):
-  - in the public suffix or the registrable domain: no family;
+  - in the public suffix or the registrable domain: no family. Under a
+    two-letter top-level label the last three labels never vary, as without a
+    policy: the lists name the second-level labels they know, and a label
+    they do not list (`ne.jp`, `or.kr`) is not read as one owner's;
   - in or left of the label directly below a shared-hosting suffix: the
     label may vary by its digits only, as one run of 1 to N digits, N the
     longest run observed (`<digits:1-N>`); it grows only when a longer run is
