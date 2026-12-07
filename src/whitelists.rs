@@ -1267,9 +1267,11 @@ impl Whitelists {
             out
         }
 
+        // Ports, addresses, the description, and whether an entry a person
+        // wrote is in the group.
         let mut groups: std::collections::HashMap<
             Key,
-            (Vec<PortSpec>, Vec<String>, Option<String>),
+            (Vec<PortSpec>, Vec<String>, Option<String>, bool),
         > = std::collections::HashMap::new();
 
         for ep in &input.endpoints {
@@ -1324,18 +1326,25 @@ impl Whitelists {
 
             let entry = groups
                 .entry(key)
-                .or_insert_with(|| (Vec::new(), Vec::new(), None));
+                .or_insert_with(|| (Vec::new(), Vec::new(), None, false));
             entry.0.extend(ports);
             entry.1.extend(ips);
-            // Keep first description if present
-            if entry.2.is_none() {
+            // Keep the first description present, but a learned description
+            // never replaces the description of an entry a person wrote, none
+            // included: the fold reads a learned description as the
+            // learner's own entry (`fold_host_families`).
+            let written = !is_learned_description(ep.description.as_deref());
+            if written && !entry.3 {
+                entry.3 = true;
+                entry.2 = ep.description.clone();
+            } else if entry.2.is_none() && (written || !entry.3) {
                 entry.2 = ep.description.clone();
             }
         }
 
         // Post-process to dedup and merge port ranges per group
         let mut endpoints: Vec<WhitelistEndpoint> = Vec::with_capacity(groups.len());
-        for (key, (ports, mut ips, description)) in groups {
+        for (key, (ports, mut ips, description, _written)) in groups {
             // Merge port ranges again (in case multiple endpoints added overlapping specs)
             let merged_ports = {
                 // Convert to Option<u16> + list and reuse normalize
@@ -1595,6 +1604,15 @@ enum CandidateKind {
 fn is_plain_label_part(part: &str) -> bool {
     part.bytes()
         .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Whether a description is one the learner writes (an entry for one
+/// destination, or a family).
+fn is_learned_description(description: Option<&str>) -> bool {
+    description.map_or(false, |d| {
+        d.starts_with(LEARNED_ENTRY_DESCRIPTION_PREFIX)
+            || d.starts_with(LEARNED_FAMILY_DESCRIPTION_PREFIX)
+    })
 }
 
 /// The member count a learned family's description gives, when the
@@ -5394,6 +5412,35 @@ mod tests {
             .push(learned("productionresultssa123.blob.core.windows.net"));
         let edited_folded = Whitelists::fold_host_families(&edited, Some(&ownership));
         assert_eq!(edited_folded.endpoints, edited.endpoints);
+    }
+
+    /// Factorizing keeps the description of an entry a person wrote, none
+    /// included, whatever learned entry it merges with, so the fold never
+    /// reads it as learned.
+    #[test]
+    fn test_factorize_keeps_a_written_description() {
+        let learned_entry = learned("node1.example.com");
+        for written in [None, Some("build farm".to_string())] {
+            let mut person = learned("node1.example.com");
+            person.port = Some(8443);
+            person.description = written.clone();
+            for order in [
+                vec![learned_entry.clone(), person.clone()],
+                vec![person.clone(), learned_entry.clone()],
+            ] {
+                let factorized =
+                    Whitelists::factorize_whitelist(&wl(CUSTOM_WHITELIST_NAME, None, order));
+                assert_eq!(factorized.endpoints.len(), 1);
+                assert_eq!(factorized.endpoints[0].description, written, "{written:?}");
+            }
+        }
+        // Learned entries alone keep the first learned description.
+        let factorized = Whitelists::factorize_whitelist(&wl(
+            CUSTOM_WHITELIST_NAME,
+            None,
+            vec![learned_entry.clone(), learned_entry.clone()],
+        ));
+        assert_eq!(factorized.endpoints[0].description, learned_entry.description);
     }
 
     /// A learned family the measured policy in force would not form is

@@ -228,7 +228,9 @@ one entry. The learning paths call it after factorizing:
   `LEARNED_FAMILY_DESCRIPTION_PREFIX`), no `domains` list, no `process`, no
   `unresolved_only`, a name of at least two labels of letters, digits, `-` and
   `_`. A pattern, an address, an entry bound to a process and any entry whose
-  description was written or edited by a person stay as they are.
+  description was written or edited by a person stay as they are; when
+  factorizing merges an entry a person wrote with a learned one, the person's
+  description is kept, none included.
 - **Members.** Candidates with the same protocol and ports, the same number of
   labels, differing in exactly one label. AS fields are not compared: matching
   a named session reads its name only. A family needs at least two names, at
