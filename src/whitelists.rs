@@ -372,7 +372,9 @@ fn parse_family_pattern(pattern: &str) -> Option<FamilyPattern<'_>> {
 
 /// Whether `domain` matches the family pattern `pattern` (both lowercase).
 /// The span takes what lies between the pattern's head and tail: at least
-/// one character, never a dot; for a digit span, only digits, at most N.
+/// one character, never a dot; for a `<chars>` span, only the characters a
+/// learned label holds (ASCII letters, digits, `-`, `_`); for a digit span,
+/// only digits, at most N.
 fn family_pattern_matches(domain: &str, pattern: &str) -> bool {
     let Some(family) = parse_family_pattern(pattern) else {
         return false;
@@ -387,7 +389,7 @@ fn family_pattern_matches(domain: &str, pattern: &str) -> bool {
         return false;
     }
     match family.span {
-        FamilySpan::Chars => true,
+        FamilySpan::Chars => is_plain_label_part(middle),
         FamilySpan::Digits(max) => {
             middle.len() <= max && middle.bytes().all(|b| b.is_ascii_digit())
         }
@@ -427,9 +429,10 @@ fn plain_host_labels(name: &str) -> Option<Vec<String>> {
 ///   - `<digits:1-N>` stands for a run of 1 to N ASCII digits:
 ///     `store<digits:1-2>.blob.core.windows.net` matches `store6` and `store18`,
 ///     not `store123` or `storeab`;
-///   - `<chars>` stands for one or more characters of the same label:
-///     `node-<chars>.example.com` matches `node-eu-01.example.com`, not
-///     `node-.example.com` or `node-a.b.example.com`.
+///   - `<chars>` stands for one or more ASCII letters, digits, `-` or `_` of
+///     the same label: `node-<chars>.example.com` matches
+///     `node-eu-01.example.com`, not `node-.example.com`,
+///     `node-a.b.example.com` or `node-a b.example.com`.
 ///
 ///   The learner writes them when it folds learned names into a family (see
 ///   [`Whitelists::fold_host_families`]). A release that predates the forms
@@ -5523,6 +5526,12 @@ mod tests {
     /// `<` or `>` matches nothing.
     #[test]
     fn test_family_patterns_match_one_label_only() {
+        for odd in ["a b", "a*b", "a/b", "a:443", "\u{e9}", "<chars>"] {
+            assert!(
+                !single_domain_matches(&format!("glb-{odd}.github.com"), "glb-<chars>.github.com"),
+                "{odd:?}"
+            );
+        }
         assert!(single_domain_matches(
             "a12b.example.com",
             "a<digits:1-2>b.example.com"

@@ -276,9 +276,10 @@ for a dot:
   leading zero): `store<digits:1-2>.blob.core.windows.net` matches
   `store7.blob.core.windows.net` and `store42...`, not `store123...` or
   `storex...`;
-- `<chars>`: one or more characters of the same label:
-  `node-<chars>.example.com` matches `node-a1.example.com`, not
-  `node-.example.com` or `node-a.b.example.com`.
+- `<chars>`: one or more ASCII letters, digits, `-` or `_` of the same
+  label (what a learned label holds): `node-<chars>.example.com` matches
+  `node-a1.example.com`, not `node-.example.com`, `node-a.b.example.com` or
+  `node-a b.example.com`.
 
 A pattern holds at most one of them, and no `*` beside it; a pattern with
 any other `<` or `>` matches nothing. Releases before these forms compare
