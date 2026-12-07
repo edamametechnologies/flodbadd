@@ -201,7 +201,10 @@ the way matching reads it:
 `Whitelists::augment_with_sessions` learns on top of a given whitelist: the
 sessions that do not conform to it become entries, the given entries are kept
 as they are, and the result is factorized and its host families folded (below).
-It reports the entries that allow something new.
+It reports the entries that allow something new. With host ownership facts it
+reads the given whitelist under them first: a learned family they would not
+form is dropped before the sessions are matched (below), and what is new is
+read against the whitelist after that drop.
 
 `WhitelistsJSON::compare_whitelist` compares on what entries allow: domains
 (or addresses and network for entries without a domain), ports, protocol and
@@ -247,9 +250,9 @@ one entry. The learning paths call it after factorizing:
   the caller passes (built from two lists: shared-hosting suffixes, and the
   second-level labels that make a registrable domain three labels long under a
   two-letter top-level label):
-  - in the public suffix or the registrable domain: no family. Under a
-    two-letter top-level label the last three labels never vary, as without a
-    policy: the lists name the second-level labels they know, and a label
+  - in the public suffix or the registrable domain: no family. Outside a
+    listed shared-hosting suffix, under a two-letter top-level label the last
+    three labels never vary, as without a policy: the lists name the second-level labels they know, and a label
     they do not list (`ne.jp`, `or.kr`) is not read as one owner's;
   - in or left of the label directly below a shared-hosting suffix: the
     label may vary by its digits only, as one run of 1 to N digits, N the
@@ -258,16 +261,29 @@ one entry. The learning paths call it after factorizing:
   - otherwise, below one registrable domain: the label may vary between the
     members' longest common prefix and suffix within that label (`<chars>`).
   The fixed part of the label is at least `MIN_FAMILY_FIXED_CHARS` (4)
-  characters, and the varying part is never empty.
+  characters, and the varying part is never empty. The form is read from the
+  members' labels and then from the pattern they would make, a pattern label
+  standing for every label it can match: a family is formed only when both
+  allow it, the rule that reads families already learned (below), so folding a
+  fold's output again changes nothing.
 - **Without a policy** (`None`, a list that is empty, or a list holding an
   entry that is not a lowercase host name or label: an entry skipped would
   widen what folds): digit families only,
   never in the last two labels (three under a two-letter top-level label).
+  Lists refused that are not both empty are logged once per distinct content,
+  with the list and its entry count, never its entries.
 - **Families already learned** are read again under the policy in force: a
   learned family it would not form (no family at its label, or `<chars>`
-  where only digits may vary) is dropped, so its names come back as
-  exceptions and are learned again. A family a person wrote is kept, and
-  without a policy no family is dropped.
+  where only digits may vary) is dropped
+  (`Whitelists::drop_disallowed_families`). `Whitelists::augment_with_sessions`
+  drops it before matching the sessions, so the names of it the run meets do
+  not conform and are learned again under the policy, in the same run, and
+  reported as new. A dropped family whose names the run does not meet is
+  only removed: nothing is reported new for it, so a caller that counts runs
+  without change compares the endpoints it stored with the result. A family a
+  person wrote is kept, and without a policy no family is dropped. A list that
+  is only enforced is never augmented: a narrower policy reaches it when it is
+  learned again.
 - **The family entry** keeps the members' ports and protocol, the union of
   their stand-in addresses, the AS fields they all agree on, and a description
   naming the pattern and its member count (`Learned family <pattern> from <n>
@@ -335,9 +351,9 @@ fn domain_matches(session_domain: Option<&str>, endpoint_domain: &Option<String>
 }
 
 fn single_domain_matches(session_domain: &str, pattern: &str) -> bool {
-    // Case-insensitive
-    let domain = session_domain.to_lowercase();
-    let pattern = pattern.to_lowercase();
+    // ASCII case only: other characters are compared as written
+    let domain = session_domain.to_ascii_lowercase();
+    let pattern = pattern.to_ascii_lowercase();
 
     // Learned host family forms (`<digits:1-N>`, `<chars>`), see above
     if pattern.contains(['<', '>']) {
