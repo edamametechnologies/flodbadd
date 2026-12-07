@@ -166,12 +166,22 @@ impl HostOwnership {
     }
 
     /// The label count of the longest shared-hosting suffix the name (its
-    /// lowercase labels) is, or sits under.
+    /// lowercase labels) is, or sits under. The label of a learned family's
+    /// pattern stands for every label its span can take: a suffix any of them
+    /// would complete counts.
     fn shared_hosting_suffix_len(&self, labels: &[String]) -> Option<usize> {
         self.shared_hosting_suffixes
             .iter()
             .filter(|suffix| {
-                suffix.len() <= labels.len() && labels[labels.len() - suffix.len()..] == suffix[..]
+                suffix.len() <= labels.len()
+                    && labels[labels.len() - suffix.len()..]
+                        .iter()
+                        .zip(suffix.iter())
+                        .all(|(label, fixed)| {
+                            label == fixed
+                                || (label.contains(['<', '>'])
+                                    && family_pattern_matches(fixed, label))
+                        })
             })
             .map(Vec::len)
             .max()
@@ -232,7 +242,7 @@ impl FamilyForm {
 }
 
 /// The form a family may take when the label at `varying` of `labels` (a
-/// plain learned name, lowercase) varies.
+/// plain learned name, lowercase, or a learned family's labels) varies.
 ///
 /// - Ownership not measured: digits only, and never in the last two labels,
 ///   nor the third from the end under a two-letter top-level label (where the
@@ -1448,6 +1458,11 @@ impl Whitelists {
     /// for a digit family, why only digits vary. Folding the result again
     /// changes nothing.
     ///
+    /// With ownership facts, a learned family the policy in force would not
+    /// form (no family at its label, or `<chars>` where only digits may vary)
+    /// is dropped: its names no longer conform, and the next learning run
+    /// learns them again under the policy. Without them no family is dropped.
+    ///
     /// Learning paths call it after [`Whitelists::factorize_whitelist`];
     /// loading a whitelist ([`set_custom_whitelists`]) never does.
     pub fn fold_host_families(
@@ -1461,6 +1476,23 @@ impl Whitelists {
             .filter_map(|(index, endpoint)| family_candidate(index, endpoint))
             .collect();
         let mut folded = vec![false; input.endpoints.len()];
+        // A learned family the measured policy in force would not form (no
+        // family at its label, or `<chars>` where only digits may vary) is
+        // dropped: its names come back as exceptions and are learned again
+        // under the policy. Without a policy nothing is dropped: a reading
+        // that was not measured neither narrows nor widens.
+        if ownership.is_some() {
+            for candidate in &candidates {
+                if let CandidateKind::Family { varying, span, .. } = &candidate.kind {
+                    folded[candidate.index] =
+                        match family_form(&candidate.labels, *varying, ownership) {
+                            FamilyForm::NoFamily => true,
+                            FamilyForm::Digits { .. } => *span == FamilySpan::Chars,
+                            FamilyForm::OneLabel => false,
+                        };
+                }
+            }
+        }
         let mut families: Vec<WhitelistEndpoint> = Vec::new();
         let longest = candidates.iter().map(|c| c.labels.len()).max().unwrap_or(0);
         // Leftmost label first: a name is folded on its deepest varying
@@ -5318,6 +5350,82 @@ mod tests {
             .push(learned("productionresultssa123.blob.core.windows.net"));
         let edited_folded = Whitelists::fold_host_families(&edited, Some(&ownership));
         assert_eq!(edited_folded.endpoints, edited.endpoints);
+    }
+
+    /// A learned family the measured policy in force would not form is
+    /// dropped, and its names are learned again under the policy; a family a
+    /// person wrote, and every family under no policy, is kept.
+    #[test]
+    fn test_fold_drops_a_learned_family_the_policy_no_longer_allows() {
+        let family = |pattern: &str| WhitelistEndpoint {
+            description: Some(format!(
+                "{}{} from 2 names",
+                LEARNED_FAMILY_DESCRIPTION_PREFIX, pattern
+            )),
+            ..learned(pattern)
+        };
+        let kept = [
+            "productionresultssa<digits:1-2>.blob.core.windows.net",
+            "hosted-compute-<chars>.githubapp.com",
+            "node<digits:1-1>.example.com",
+        ];
+        let dropped = [
+            // `<chars>` where only digits may vary.
+            "results<chars>.blob.core.windows.net",
+            // The registrant's label under a two-letter top-level label.
+            "shop<chars>.ne.jp",
+            // A span that could complete a shared-hosting suffix.
+            "acct.<chars>.core.windows.net",
+        ];
+        let mut endpoints: Vec<WhitelistEndpoint> =
+            kept.iter().chain(dropped.iter()).map(|p| family(p)).collect();
+        let mut written = family("store<chars>.blob.core.windows.net");
+        written.description = Some("storage accounts".to_string());
+        endpoints.push(written);
+        let info = wl(CUSTOM_WHITELIST_NAME, None, endpoints);
+
+        let folded = Whitelists::fold_host_families(&info, Some(&ownership()));
+        let mut expected: Vec<&str> = kept.to_vec();
+        expected.push("store<chars>.blob.core.windows.net");
+        expected.sort();
+        assert_eq!(domains_of(&folded), expected);
+        assert_eq!(
+            Whitelists::fold_host_families(&info, None).endpoints,
+            info.endpoints,
+            "nothing is dropped without a policy"
+        );
+
+        // Through the augment: the run that drops the family learns nothing
+        // (its names still conform to the base), the next one learns them
+        // again under the policy.
+        let base = WhitelistsJSON {
+            date: "x".to_string(),
+            signature: None,
+            whitelists: vec![wl(
+                CUSTOM_WHITELIST_NAME,
+                None,
+                vec![family("results<chars>.blob.core.windows.net")],
+            )],
+        };
+        let sessions = [
+            learner_session([192, 0, 2, 7], 443, Some("resultsone.blob.core.windows.net"), None),
+            learner_session([192, 0, 2, 8], 443, Some("resultstwo.blob.core.windows.net"), None),
+        ];
+        let first = Whitelists::augment_with_sessions(&base, &sessions, Some(&ownership())).unwrap();
+        assert_eq!(first.non_conforming, 0);
+        assert!(first.whitelist.whitelists[0].endpoints.is_empty());
+        let second =
+            Whitelists::augment_with_sessions(&first.whitelist, &sessions, Some(&ownership()))
+                .unwrap();
+        assert_eq!(second.non_conforming, 2);
+        assert_eq!(
+            domains_of(&second.whitelist.whitelists[0]),
+            vec![
+                "resultsone.blob.core.windows.net",
+                "resultstwo.blob.core.windows.net"
+            ]
+        );
+        assert!(!conforms(&second.whitelist.whitelists[0], "resultsevil.blob.core.windows.net"));
     }
 
     /// The new pattern forms: one span, within one label; anything else holding

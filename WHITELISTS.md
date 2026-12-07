@@ -252,6 +252,11 @@ one entry. The learning paths call it after factorizing:
   characters, and the varying part is never empty.
 - **Without a policy** (`None`, or a list that is empty): digit families only,
   never in the last two labels (three under a two-letter top-level label).
+- **Families already learned** are read again under the policy in force: a
+  learned family it would not form (no family at its label, or `<chars>`
+  where only digits may vary) is dropped, so its names come back as
+  exceptions and are learned again. A family a person wrote is kept, and
+  without a policy no family is dropped.
 - **The family entry** keeps the members' ports and protocol, the union of
   their stand-in addresses, the AS fields they all agree on, and a description
   naming the pattern and its member count (`Learned family <pattern> from <n>
