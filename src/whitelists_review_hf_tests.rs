@@ -175,10 +175,10 @@ fn family_entry(pattern: &str, count: usize) -> WhitelistEndpoint {
 // The ownership policy
 //------------------------------------------------------------------------
 
-/// A family formed while a suffix was not listed as shared hosting stays as
-/// wide as it was once the params list it: the fold never re-checks a
-/// learned family against the policy in force, and the next runs' names
-/// conform to it, so nothing ever brings it back to a fold.
+/// A family formed while a suffix was not listed as shared hosting does not
+/// stay as wide as it was once the params list it: the names of a learned
+/// family conform to it and are never learned again, so the fold re-reads
+/// the family itself under the policy in force.
 #[test]
 fn review_hf_family_kept_wide_after_its_suffix_becomes_shared() {
     let before = ownership_of(&["amazonaws.com"], &SECOND_LEVEL);
@@ -209,23 +209,23 @@ fn review_hf_family_kept_wide_after_its_suffix_becomes_shared() {
     }
 }
 
-/// The same with a second-level label the params add later: the family
-/// keeps varying what is now a registrant's label.
+/// The same for a family varying a registrant's label under a two-letter
+/// top-level label. The learner no longer forms it (the unmeasured floor), so
+/// the family is written as an earlier build learned it; whether the policy
+/// in force lists the second-level label or not, it is not kept.
 #[test]
 fn review_hf_family_kept_wide_after_its_label_becomes_registrable() {
-    let before = ownership_of(&["amazonaws.com"], &["co"]);
-    let wide = Whitelists::fold_host_families(
-        &learned_all(&["shopone.ne.jp", "shoptwo.ne.jp"]),
-        Some(&before),
-    );
-    assert_eq!(domains_of(&wide), vec!["shop<chars>.ne.jp"]);
-    let after = ownership_of(&["amazonaws.com"], &["co", "ne"]);
-    let refolded = Whitelists::fold_host_families(&wide, Some(&after));
-    assert!(
-        !conforms(&refolded, "shopevil.ne.jp"),
-        "a learned family varying a registrant's label is kept: {:?}",
-        domains_of(&refolded)
-    );
+    let wide = info_of(vec![family_entry("shop<chars>.ne.jp", 2)]);
+    assert!(conforms(&wide, "shopevil.ne.jp"), "the family as learned");
+    for labels in [vec!["co"], vec!["co", "ne"]] {
+        let policy = ownership_of(&["amazonaws.com"], &labels);
+        let refolded = Whitelists::fold_host_families(&wide, Some(&policy));
+        assert!(
+            !conforms(&refolded, "shopevil.ne.jp"),
+            "{labels:?}: a learned family varying a registrant's label is kept: {:?}",
+            domains_of(&refolded)
+        );
+    }
 }
 
 /// The measured policy is wider than the unmeasured one at a registrant's
@@ -807,6 +807,81 @@ fn review_hf_compare_needs_every_name_and_the_same_process() {
         "the old family allows one process only"
     );
     assert!(new.compare_whitelist(old) > 0.0);
+}
+
+//------------------------------------------------------------------------
+// The drop of a learned family (review 2)
+//------------------------------------------------------------------------
+
+/// Every egress session augment learns from conforms to the whitelist it
+/// returns, and a change of what conforms is reported. A learned family the
+/// policy in force drops is matched before it is dropped: its names in this
+/// run's sessions read as conforming, are not learned, and the run reports
+/// nothing added while those very sessions no longer conform. A lifecycle
+/// counts such a run as stable, and when it completes the stable window the
+/// next (enforcing) run fails on names the list held for many runs.
+#[test]
+fn review_hf_every_session_augment_learns_from_conforms_to_its_result() {
+    let policy = ownership();
+    let base = json_of(vec![info_of(vec![family_entry(
+        "results<chars>.blob.core.windows.net",
+        2,
+    )])]);
+    let sessions = [
+        named("resultsone.blob.core.windows.net", 443),
+        named("resultstwo.blob.core.windows.net", 443),
+    ];
+    let outcome = Whitelists::augment_with_sessions(&base, &sessions, Some(&policy)).unwrap();
+    let model = Whitelists::new_from_json(outcome.whitelist.clone());
+    for session in &sessions {
+        assert!(
+            model.match_session(CUSTOM_WHITELIST_NAME, session).0,
+            "{:?} was learned from and does not conform to the result {:?}",
+            session.dst_domain,
+            domains_of(&outcome.whitelist.whitelists[0])
+        );
+    }
+    assert!(
+        !outcome.added.is_empty(),
+        "the run changed what conforms and reports nothing added"
+    );
+}
+
+/// Under one policy, folding a folded list again changes nothing. A family
+/// is formed from what its members are and re-read from what its pattern
+/// could be: a pattern that could complete a listed shared-hosting suffix
+/// (`se<chars>ce` can be `service`) is formed from two names that are not
+/// under it, then dropped by the next fold, formed again when its names come
+/// back, and so on.
+#[test]
+fn review_hf_fold_is_idempotent_under_a_fixed_policy() {
+    let policies = [
+        ownership(),
+        ownership_of(&["service.example-cloud.net"], &SECOND_LEVEL),
+    ];
+    let groups: [&[&str]; 4] = [
+        &["seabce.example-cloud.net", "sexyce.example-cloud.net"],
+        &["node1.zone1.example.com", "node2.zone1.example.com"],
+        &[
+            "productionresultssa1.blob.core.windows.net",
+            "productionresultssa18.blob.core.windows.net",
+        ],
+        &[
+            "hosted-compute-watchdog-prod-iad-01.githubapp.com",
+            "hosted-compute-request-orchestrator-prod-iad-01.githubapp.com",
+        ],
+    ];
+    for policy in &policies {
+        for names in groups {
+            let once = Whitelists::fold_host_families(&learned_all(names), Some(policy));
+            let twice = Whitelists::fold_host_families(&once, Some(policy));
+            assert_eq!(
+                domains_of(&twice),
+                domains_of(&once),
+                "{names:?} under {policy:?}"
+            );
+        }
+    }
 }
 
 //------------------------------------------------------------------------
