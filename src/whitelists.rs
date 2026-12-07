@@ -143,36 +143,35 @@ impl HostOwnership {
     /// letter, a space. The learner reads both lists as guards (an entry keeps
     /// names apart), so an entry it skipped would widen what folds: an empty
     /// or unreadable list is a list that was not read, never a fact that
-    /// nothing is shared.
+    /// nothing is shared. A refusal of lists that are not both empty is
+    /// logged once per distinct content ([`note_ownership_refusal`]).
     pub fn from_lists(
         shared_hosting_suffixes: &[String],
         registrable_second_level_labels: &[String],
     ) -> Option<Self> {
-        let shared_hosting_suffixes: Vec<Vec<String>> = shared_hosting_suffixes
+        let suffixes: Vec<Vec<String>> = shared_hosting_suffixes
             .iter()
             .map(|suffix| suffix.split('.').map(str::to_string).collect::<Vec<_>>())
             .collect();
-        if shared_hosting_suffixes
-            .iter()
-            .flatten()
-            .any(|label| !is_ownership_label(label))
-        {
-            return None;
-        }
-        if registrable_second_level_labels
-            .iter()
-            .any(|label| !is_ownership_label(label))
-        {
-            return None;
-        }
-        let registrable_second_level_labels: HashSet<String> =
-            registrable_second_level_labels.iter().cloned().collect();
-        if shared_hosting_suffixes.is_empty() || registrable_second_level_labels.is_empty() {
+        let suffixes_unread = suffixes.is_empty()
+            || suffixes
+                .iter()
+                .flatten()
+                .any(|label| !is_ownership_label(label));
+        let labels_unread = registrable_second_level_labels.is_empty()
+            || registrable_second_level_labels
+                .iter()
+                .any(|label| !is_ownership_label(label));
+        if suffixes_unread || labels_unread {
+            note_ownership_refusal(shared_hosting_suffixes, registrable_second_level_labels);
             return None;
         }
         Some(HostOwnership {
-            shared_hosting_suffixes,
-            registrable_second_level_labels,
+            shared_hosting_suffixes: suffixes,
+            registrable_second_level_labels: registrable_second_level_labels
+                .iter()
+                .cloned()
+                .collect(),
         })
     }
 
@@ -214,6 +213,65 @@ impl HostOwnership {
             2
         }
     }
+}
+
+lazy_static! {
+    /// The contents of the ownership lists [`HostOwnership::from_lists`]
+    /// refused, by hash: a refusal is logged once per content, not on every
+    /// learning call.
+    static ref REFUSED_OWNERSHIP_LISTS: CustomDashMap<u64, ()> =
+        CustomDashMap::new("refused_ownership_lists");
+}
+
+/// Log a refusal of the ownership lists, once per distinct content: which
+/// list was not read and how many entries it holds, never the entries. Two
+/// empty lists are no policy at all and are not logged. Returns whether it
+/// logged.
+fn note_ownership_refusal(
+    shared_hosting_suffixes: &[String],
+    registrable_second_level_labels: &[String],
+) -> bool {
+    use std::hash::{Hash, Hasher};
+    if shared_hosting_suffixes.is_empty() && registrable_second_level_labels.is_empty() {
+        return false;
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    shared_hosting_suffixes.hash(&mut hasher);
+    registrable_second_level_labels.hash(&mut hasher);
+    match REFUSED_OWNERSHIP_LISTS.entry(hasher.finish()) {
+        dashmap::mapref::entry::Entry::Occupied(_) => return false,
+        dashmap::mapref::entry::Entry::Vacant(vacant) => {
+            vacant.insert(());
+        }
+    }
+    let mut reasons = Vec::new();
+    if shared_hosting_suffixes.is_empty() {
+        reasons.push("the shared-hosting suffix list is empty".to_string());
+    } else if shared_hosting_suffixes
+        .iter()
+        .any(|suffix| suffix.split('.').any(|label| !is_ownership_label(label)))
+    {
+        reasons.push(format!(
+            "the shared-hosting suffix list ({} entries) holds an entry that is not a lowercase host name",
+            shared_hosting_suffixes.len()
+        ));
+    }
+    if registrable_second_level_labels.is_empty() {
+        reasons.push("the registrable second-level label list is empty".to_string());
+    } else if registrable_second_level_labels
+        .iter()
+        .any(|label| !is_ownership_label(label))
+    {
+        reasons.push(format!(
+            "the registrable second-level label list ({} entries) holds an entry that is not a lowercase label",
+            registrable_second_level_labels.len()
+        ));
+    }
+    warn!(
+        "Host ownership facts not read: {}. Learned names fold by digits only.",
+        reasons.join("; ")
+    );
+    true
 }
 
 /// A label of an ownership list: lowercase ASCII letters, digits and `-`, not
@@ -6365,6 +6423,30 @@ mod tests {
                 "all names under {policy:?}"
             );
         }
+    }
+
+    /// A refusal of the ownership lists is logged once per content; two empty
+    /// lists are no policy, not a refusal, and readable lists are not logged.
+    #[test]
+    fn test_ownership_refusal_is_logged_once_per_content() {
+        let labels = vec!["co".to_string(), "refusal-once".to_string()];
+        let unreadable = vec!["Upper.example.net".to_string()];
+        assert!(HostOwnership::from_lists(&unreadable, &labels).is_none());
+        assert!(
+            !note_ownership_refusal(&unreadable, &labels),
+            "from_lists logged this content already"
+        );
+        let other = vec!["upper..example.net".to_string()];
+        assert!(note_ownership_refusal(&other, &labels), "another content");
+        assert!(!note_ownership_refusal(&other, &labels), "the same content");
+        assert!(HostOwnership::from_lists(&[], &[]).is_none());
+        assert!(!note_ownership_refusal(&[], &[]), "no lists at all");
+        let readable = vec!["refusal-once.example.net".to_string()];
+        assert!(HostOwnership::from_lists(&readable, &labels).is_some());
+        assert!(
+            note_ownership_refusal(&readable, &labels),
+            "from_lists does not log lists it read"
+        );
     }
 
     /// A person's whitelist is loaded as written: loading never folds.
