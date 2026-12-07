@@ -137,25 +137,36 @@ pub struct HostOwnership {
 }
 
 impl HostOwnership {
-    /// The ownership facts read from the two lists (case and surrounding dots
-    /// ignored), or `None` when either holds no usable entry: an empty list is
-    /// a list that was not read, never a fact that nothing is shared.
+    /// The ownership facts read from the two lists, or `None` when either is
+    /// empty or holds an entry that is not a lowercase host name (a suffix) or
+    /// label (a second-level label): an empty label, a wildcard, an uppercase
+    /// letter, a space. The learner reads both lists as guards (an entry keeps
+    /// names apart), so an entry it skipped would widen what folds: an empty
+    /// or unreadable list is a list that was not read, never a fact that
+    /// nothing is shared.
     pub fn from_lists(
         shared_hosting_suffixes: &[String],
         registrable_second_level_labels: &[String],
     ) -> Option<Self> {
         let shared_hosting_suffixes: Vec<Vec<String>> = shared_hosting_suffixes
             .iter()
-            .map(|suffix| suffix.trim().trim_matches('.').to_ascii_lowercase())
-            .filter(|suffix| !suffix.is_empty())
             .map(|suffix| suffix.split('.').map(str::to_string).collect::<Vec<_>>())
-            .filter(|labels| labels.iter().all(|label| !label.is_empty()))
             .collect();
-        let registrable_second_level_labels: HashSet<String> = registrable_second_level_labels
+        if shared_hosting_suffixes
             .iter()
-            .map(|label| label.trim().trim_matches('.').to_ascii_lowercase())
-            .filter(|label| !label.is_empty() && !label.contains('.'))
-            .collect();
+            .flatten()
+            .any(|label| !is_ownership_label(label))
+        {
+            return None;
+        }
+        if registrable_second_level_labels
+            .iter()
+            .any(|label| !is_ownership_label(label))
+        {
+            return None;
+        }
+        let registrable_second_level_labels: HashSet<String> =
+            registrable_second_level_labels.iter().cloned().collect();
         if shared_hosting_suffixes.is_empty() || registrable_second_level_labels.is_empty() {
             return None;
         }
@@ -203,6 +214,17 @@ impl HostOwnership {
             2
         }
     }
+}
+
+/// A label of an ownership list: lowercase ASCII letters, digits and `-`, not
+/// at either end.
+fn is_ownership_label(label: &str) -> bool {
+    !label.is_empty()
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 fn is_two_letter_label(label: &str) -> bool {
@@ -5163,11 +5185,33 @@ mod tests {
     fn test_fold_without_ownership_is_digits_only() {
         assert!(HostOwnership::from_lists(&[], &["co".to_string()]).is_none());
         assert!(HostOwnership::from_lists(&["blob.core.windows.net".to_string()], &[]).is_none());
-        assert!(
-            HostOwnership::from_lists(&[" ".to_string(), ".".to_string()], &["co".to_string()])
+        // One entry that is not a lowercase host name or label makes the
+        // policy unread: an entry skipped would widen what folds.
+        let labels = ["co".to_string(), "com".to_string()];
+        for bad in [" ", ".", "*.queue.core.windows.net", "queue..core.windows.net",
+            ".blob.core.windows.net", "Blob.core.windows.net", "blob.core.windows.net ",
+            "-x.example.net", "blob.core.windows.net/x"]
+        {
+            assert!(
+                HostOwnership::from_lists(
+                    &["amazonaws.com".to_string(), bad.to_string()],
+                    &labels
+                )
                 .is_none(),
-            "a list of unusable entries is an empty list"
-        );
+                "{bad:?}"
+            );
+        }
+        for bad in ["", "co.uk", "CO", " co", "*"] {
+            assert!(
+                HostOwnership::from_lists(
+                    &["amazonaws.com".to_string()],
+                    &["com".to_string(), bad.to_string()]
+                )
+                .is_none(),
+                "{bad:?}"
+            );
+        }
+        assert!(HostOwnership::from_lists(&["amazonaws.com".to_string()], &labels).is_some());
 
         let folded = Whitelists::fold_host_families(&learned_all(&STORAGE_TENANTS), None);
         assert_eq!(

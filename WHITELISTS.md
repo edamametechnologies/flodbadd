@@ -250,7 +250,9 @@ one entry. The learning paths call it after factorizing:
     members' longest common prefix and suffix within that label (`<chars>`).
   The fixed part of the label is at least `MIN_FAMILY_FIXED_CHARS` (4)
   characters, and the varying part is never empty.
-- **Without a policy** (`None`, or a list that is empty): digit families only,
+- **Without a policy** (`None`, a list that is empty, or a list holding an
+  entry that is not a lowercase host name or label: an entry skipped would
+  widen what folds): digit families only,
   never in the last two labels (three under a two-letter top-level label).
 - **Families already learned** are read again under the policy in force: a
   learned family it would not form (no family at its label, or `<chars>`
