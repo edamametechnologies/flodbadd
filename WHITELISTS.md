@@ -198,6 +198,12 @@ the way matching reads it:
   `unresolved_only: true`;
 - any other unnamed destination becomes an address entry.
 
+Factorizing merges the entries that allow the same names (their ports and
+addresses united) and, among entries without names, those of one network or
+one address. An entry without names that holds no address (it allows every
+address of its network, or every address) is never merged with entries that
+hold addresses: the merged entry would allow only those addresses.
+
 `Whitelists::augment_with_sessions` learns on top of a given whitelist: the
 sessions that do not conform to it become entries, the given entries are kept
 as they are, and the result is factorized and its host families folded (below).

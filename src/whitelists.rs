@@ -1287,6 +1287,10 @@ impl Whitelists {
             // Entries that cover unnamed sessions only never merge with
             // entries that cover every session.
             unresolved_only: bool,
+            // An entry without names holds addresses, or allows every
+            // address its AS fields (if any) allow: the two never merge, or
+            // the merged entry would allow only the addresses.
+            holds_addresses: bool,
         }
 
         fn normalize_ports(single: Option<u16>, list: &Option<Vec<PortSpec>>) -> Vec<PortSpec> {
@@ -1392,6 +1396,12 @@ impl Whitelists {
             //   behavior for sessions where MaxMind lookup also failed (the
             //   safest fallback -- we'd rather over-fragment than over-merge
             //   when we have no aggregation signal at all).
+            //
+            // - Domain absent: an entry that holds addresses never merges with
+            //   one that holds none (a network entry, or an entry for every
+            //   address): the merged entry would hold the addresses, and allow
+            //   only them.
+            let ips = normalize_ips(&ep.ip, &ep.ips);
             let group_by_asn =
                 domains_vec.is_empty() && (ep.as_number.is_some() || ep.as_owner.is_some());
             let key = Key {
@@ -1407,10 +1417,10 @@ impl Whitelists {
                 as_owner: ep.as_owner.clone(),
                 process: ep.process.clone(),
                 unresolved_only: ep.is_unresolved_only(),
+                holds_addresses: domains_vec.is_empty() && !ips.is_empty(),
             };
 
             let ports = normalize_ports(ep.port, &ep.ports);
-            let ips = normalize_ips(&ep.ip, &ep.ips);
 
             let entry = groups
                 .entry(key)
@@ -5602,6 +5612,97 @@ mod tests {
         assert_eq!(
             factorized.endpoints[0].description,
             learned_entry.description
+        );
+    }
+
+    /// An entry without names that holds no address (a network entry, or an
+    /// entry for every address) is never merged with entries that hold
+    /// addresses: it keeps allowing every address it allowed. Entries of one
+    /// network that hold addresses still merge.
+    #[test]
+    fn test_factorize_keeps_an_entry_without_names_or_addresses_apart() {
+        let network = |port: u16| WhitelistEndpoint {
+            port: Some(port),
+            protocol: Some("TCP".to_string()),
+            as_number: Some(64510),
+            as_country: Some("US".to_string()),
+            as_owner: Some("EXAMPLE-HOSTING".to_string()),
+            ..ep()
+        };
+        let in_network = WhitelistEndpoint {
+            ip: Some("198.51.100.9".to_string()),
+            ..network(8443)
+        };
+        let open = WhitelistEndpoint {
+            port: Some(443),
+            protocol: Some("TCP".to_string()),
+            ..ep()
+        };
+        let addresses = WhitelistEndpoint {
+            ips: Some(vec!["192.0.2.1".to_string(), "192.0.2.2".to_string()]),
+            ..open.clone()
+        };
+        let allows = |entries: &[WhitelistEndpoint], ip: &str, port: u16, asn: Option<u32>| {
+            entries.iter().any(|e| {
+                endpoint_matches_with_reason(
+                    None,
+                    Some(ip),
+                    port,
+                    "TCP",
+                    asn,
+                    asn.map(|_| "US"),
+                    asn.map(|_| "EXAMPLE-HOSTING"),
+                    None,
+                    e,
+                )
+                .0
+            })
+        };
+        for order in [
+            vec![network(443), in_network.clone()],
+            vec![in_network.clone(), network(443)],
+        ] {
+            let factorized =
+                Whitelists::factorize_whitelist(&wl(CUSTOM_WHITELIST_NAME, None, order));
+            assert_eq!(factorized.endpoints.len(), 2, "{:?}", factorized.endpoints);
+            assert!(allows(
+                &factorized.endpoints,
+                "198.51.100.7",
+                443,
+                Some(64510)
+            ));
+            assert!(allows(
+                &factorized.endpoints,
+                "198.51.100.9",
+                8443,
+                Some(64510)
+            ));
+        }
+        for order in [
+            vec![open.clone(), addresses.clone()],
+            vec![addresses.clone(), open.clone()],
+        ] {
+            let factorized =
+                Whitelists::factorize_whitelist(&wl(CUSTOM_WHITELIST_NAME, None, order));
+            assert_eq!(factorized.endpoints.len(), 2, "{:?}", factorized.endpoints);
+            assert!(allows(&factorized.endpoints, "203.0.113.5", 443, None));
+        }
+        let other_address = WhitelistEndpoint {
+            ip: Some("198.51.100.10".to_string()),
+            ..network(443)
+        };
+        let factorized = Whitelists::factorize_whitelist(&wl(
+            CUSTOM_WHITELIST_NAME,
+            None,
+            vec![in_network, other_address],
+        ));
+        assert_eq!(factorized.endpoints.len(), 1);
+        assert_eq!(
+            factorized.endpoints[0].ips,
+            Some(vec![
+                "198.51.100.10".to_string(),
+                "198.51.100.9".to_string()
+            ])
         );
     }
 

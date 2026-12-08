@@ -29,6 +29,7 @@ databases, sensitive paths) are refreshed in most releases.
 - Whitelist domain names compare without ASCII case only (`single_domain_matches`, compare): other characters are compared as written.
 - `FlodbaddCapture::create_custom_whitelists` and `FlodbaddCapture::augment_custom_whitelists` keep their signatures and now fold learned names into digit families (no ownership facts: never in the last two labels, three under a two-letter top-level label).
 - Whitelist factorizing: when it merges an entry a person wrote with a learned entry, the merged entry keeps the person's description, none included.
+- Whitelist factorizing never merges an entry without names that holds no address (a network entry, by its AS fields, or an entry for every address) with entries that hold addresses: the merged entry held the addresses and allowed only them.
 
 ### Fixed
 
