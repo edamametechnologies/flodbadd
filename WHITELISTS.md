@@ -259,8 +259,9 @@ one entry. The learning paths call it after factorizing:
   two-letter top-level label):
   - in the public suffix or the registrable domain: no family. Outside a
     listed shared-hosting suffix, under a two-letter top-level label the last
-    three labels never vary, as without a policy: the lists name the second-level labels they know, and a label
-    they do not list (`ne.jp`, `or.kr`) is not read as one owner's;
+    three labels never vary, as without a policy: the lists name the
+    second-level labels they know, and a label they do not list (`ne.jp`,
+    `or.kr`) is not read as one owner's;
   - in or left of the label directly below a shared-hosting suffix: the
     label may vary by its digits only, as one run of 1 to N digits, N the
     longest run observed (`<digits:1-N>`); it grows only when a longer run is
@@ -290,7 +291,12 @@ one entry. The learning paths call it after factorizing:
   without change compares the endpoints it stored with the result. A family a
   person wrote is kept, and without a policy no family is dropped. A list that
   is only enforced is never augmented: a narrower policy reaches it when it is
-  learned again.
+  learned again. `FlodbaddCapture::augment_custom_whitelists*` learns from the
+  live list's exceptions instead: there a dropped family's names still
+  conform to the live list in the dropping run, so they are not learned in
+  it; they come back as exceptions and are learned one run later. Its
+  percentage of changes is read against the live list and counts no
+  removal.
 - **The family entry** keeps the members' ports and protocol, the union of
   their stand-in addresses, the AS fields they all agree on, and a description
   naming the pattern and its member count (`Learned family <pattern> from <n>
