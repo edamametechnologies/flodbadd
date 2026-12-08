@@ -884,6 +884,112 @@ fn review_hf_fold_is_idempotent_under_a_fixed_policy() {
     }
 }
 
+/// After a drop, what is added is read against the base without the dropped
+/// family: a name another entry of the base allows still conforms, is not
+/// learned and is not reported; only the names the family alone allowed are.
+/// A family a person wrote is not dropped by the augment.
+#[test]
+fn review_hf_after_a_drop_only_the_names_the_family_alone_allowed_are_added() {
+    let policy = ownership();
+    let mine = WhitelistEndpoint {
+        domain: Some("resultsone.blob.core.windows.net".to_string()),
+        port: Some(443),
+        protocol: Some("TCP".to_string()),
+        description: Some("our results account".to_string()),
+        ..ep()
+    };
+    let base = json_of(vec![info_of(vec![
+        family_entry("results<chars>.blob.core.windows.net", 2),
+        mine,
+    ])]);
+    let sessions = [
+        named("resultsone.blob.core.windows.net", 443),
+        named("resultstwo.blob.core.windows.net", 443),
+    ];
+    let outcome = Whitelists::augment_with_sessions(&base, &sessions, Some(&policy)).unwrap();
+    assert_eq!(
+        outcome.non_conforming, 1,
+        "resultsone conforms to the written entry"
+    );
+    let added: Vec<String> = outcome
+        .added
+        .iter()
+        .flat_map(|e| e.domain.clone())
+        .collect();
+    assert_eq!(added, vec!["resultstwo.blob.core.windows.net".to_string()]);
+    assert!(!conforms_json(
+        &outcome.whitelist,
+        "resultsevil.blob.core.windows.net"
+    ));
+
+    let written = WhitelistEndpoint {
+        description: Some("our results accounts".to_string()),
+        ..family_entry("results<chars>.blob.core.windows.net", 2)
+    };
+    let base = json_of(vec![info_of(vec![written])]);
+    let outcome = Whitelists::augment_with_sessions(&base, &sessions, Some(&policy)).unwrap();
+    assert_eq!(outcome.non_conforming, 0);
+    assert!(outcome.added.is_empty());
+    assert!(conforms_json(
+        &outcome.whitelist,
+        "resultsevil.blob.core.windows.net"
+    ));
+}
+
+/// An entry for a network (no name, no address) allows every address in it.
+/// Factorizing keys an entry without a name on its AS fields, not on whether
+/// it holds addresses, so an address entry learned in the same network (here
+/// on another port) is merged into it, and the merged entry allows the
+/// learned address only: the augment narrows the entry a person wrote.
+/// Not introduced by the families (factorizing did this before them); the
+/// action's removal count does not see it either.
+#[test]
+fn review_hf_a_network_entry_keeps_every_address_after_an_augment() {
+    let network = WhitelistEndpoint {
+        port: Some(443),
+        protocol: Some("TCP".to_string()),
+        as_number: Some(64510),
+        as_country: Some("US".to_string()),
+        as_owner: Some("EXAMPLE-HOSTING".to_string()),
+        description: Some("our hosting network".to_string()),
+        ..ep()
+    };
+    let base = json_of(vec![info_of(vec![network])]);
+    let asn = Some((64510, "EXAMPLE-HOSTING", "US"));
+    let elsewhere = session(
+        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)),
+        443,
+        false,
+        None,
+        asn,
+    );
+    assert!(
+        Whitelists::new_from_json(base.clone())
+            .match_session(CUSTOM_WHITELIST_NAME, &elsewhere)
+            .0,
+        "the network entry allows any address in it"
+    );
+    let other_port = session(
+        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)),
+        8443,
+        false,
+        None,
+        asn,
+    );
+    let policy = ownership();
+    for policy in [Some(&policy), None] {
+        let outcome =
+            Whitelists::augment_with_sessions(&base, &[other_port.clone()], policy).unwrap();
+        assert!(
+            Whitelists::new_from_json(outcome.whitelist.clone())
+                .match_session(CUSTOM_WHITELIST_NAME, &elsewhere)
+                .0,
+            "the augment narrowed the network entry: {:?}",
+            outcome.whitelist.whitelists[0].endpoints
+        );
+    }
+}
+
 //------------------------------------------------------------------------
 // Replay of a learning lifecycle from its artifact
 //------------------------------------------------------------------------
@@ -1108,6 +1214,19 @@ fn review_hf_replay_of_the_lifecycle_artifact() {
             );
         }
         counts.push(outcome.1.len());
+        // With `HF_DUMP_DIR`, each run's stored and learned whitelists, for
+        // the action's removal count.
+        if let Ok(dump) = std::env::var("HF_DUMP_DIR") {
+            let dump = std::path::Path::new(&dump);
+            std::fs::create_dir_all(dump).unwrap();
+            for (side, json) in [("stored", &base), ("learned", &outcome.0)] {
+                std::fs::write(
+                    dump.join(format!("iteration_{iteration}_{side}.json")),
+                    serde_json::to_string_pretty(json).unwrap(),
+                )
+                .unwrap();
+            }
+        }
         base = outcome.0;
     }
     let verdict = read_json(&dir.join("iteration_7/auto_whitelist_verdict.json"));
