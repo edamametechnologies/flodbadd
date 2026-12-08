@@ -569,12 +569,13 @@ impl WhitelistEndpoint {
     }
 
     /// What an entry with domains allows besides its names: ports, protocol,
-    /// process and `unresolved_only`.
+    /// process and `unresolved_only`. Protocol and process ignore ASCII case
+    /// only, as the matcher compares them.
     fn identity_beside_names(&self) -> String {
         serde_json::json!({
             "ports": self.port_ranges(),
-            "protocol": self.protocol.as_ref().map(|p| p.to_uppercase()),
-            "process": self.process.as_ref().map(|p| p.to_lowercase()),
+            "protocol": self.protocol.as_ref().map(|p| p.to_ascii_uppercase()),
+            "process": self.process.as_ref().map(|p| p.to_ascii_lowercase()),
             "unresolved_only": self.is_unresolved_only(),
         })
         .to_string()
@@ -607,7 +608,8 @@ impl WhitelistEndpoint {
     /// What an entry allows, for comparing whitelists: the domain set when it
     /// has one (its addresses only stand in for unnamed sessions and rotate on
     /// CDNs), otherwise its addresses and network; plus ports, protocol and
-    /// process. The description is not part of it.
+    /// process (ignoring ASCII case only, as the matcher compares them). The
+    /// description is not part of it.
     fn identity(&self) -> String {
         let domains = self.domain_set();
         let ports = self.port_ranges();
@@ -629,8 +631,8 @@ impl WhitelistEndpoint {
             "ips": ips,
             "as_number": as_number,
             "ports": ports,
-            "protocol": self.protocol.as_ref().map(|p| p.to_uppercase()),
-            "process": self.process.as_ref().map(|p| p.to_lowercase()),
+            "protocol": self.protocol.as_ref().map(|p| p.to_ascii_uppercase()),
+            "process": self.process.as_ref().map(|p| p.to_ascii_lowercase()),
             "unresolved_only": self.is_unresolved_only(),
         })
         .to_string()
@@ -6623,6 +6625,43 @@ mod tests {
             .map(|e| e.domain)
             .collect();
         assert_eq!(added, vec![Some("\u{212A}ube-a2.example.com".to_string())]);
+    }
+
+    /// Compare reads an entry's process and protocol as the matcher does,
+    /// ignoring ASCII case only: a process that differs from an old entry's
+    /// only by a character Unicode case folding maps onto an ASCII letter is
+    /// another process, and the entry is new, also beside a family.
+    #[test]
+    fn test_compare_reads_process_and_protocol_case_as_the_matcher_does() {
+        let bound = |name: &str, process: &str, protocol: &str| WhitelistEndpoint {
+            process: Some(process.to_string()),
+            protocol: Some(protocol.to_string()),
+            ..learned(name)
+        };
+        let json = |endpoints: Vec<WhitelistEndpoint>| WhitelistsJSON {
+            date: "x".to_string(),
+            signature: None,
+            whitelists: vec![wl(CUSTOM_WHITELIST_NAME, None, endpoints)],
+        };
+        let family = WhitelistEndpoint {
+            description: Some(format!(
+                "{}kube-<chars>.example.com from 2 names",
+                LEARNED_FAMILY_DESCRIPTION_PREFIX
+            )),
+            ..bound("kube-<chars>.example.com", "kubectl", "TCP")
+        };
+        let old = json(vec![bound("api.example.com", "kubectl", "TCP"), family]);
+        let kelvin = "\u{212A}ubectl";
+        assert!(!process_matches(Some(kelvin), &Some("kubectl".to_string())));
+        for (name, process, protocol, new) in [
+            ("api.example.com", "KUBECTL", "tcp", false),
+            ("api.example.com", kelvin, "TCP", true),
+            ("kube-a1.example.com", "KUBECTL", "tcp", false),
+            ("kube-a1.example.com", kelvin, "TCP", true),
+        ] {
+            let added = json(vec![bound(name, process, protocol)]).entries_not_in(&old);
+            assert_eq!(added.len(), usize::from(new), "{name} {process} {protocol}");
+        }
     }
 
     /// A person's whitelist is loaded as written: loading never folds.

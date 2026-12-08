@@ -218,7 +218,8 @@ process. A new address on a known domain, or a new description, is not a
 change, nor is an entry whose names a family pattern of an old entry (written
 or learned) already matches with the same ports, protocol, process and
 `unresolved_only` (`WhitelistsJSON::entries_not_in` reads entries the same
-way).
+way). Names, protocol and process ignore ASCII case only, as the matcher
+compares them.
 
 ### Learned host families
 
