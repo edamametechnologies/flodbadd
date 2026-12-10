@@ -4022,6 +4022,70 @@ mod tests {
         assert_eq!(basis, None);
     }
 
+    /// A destination named with a whitelisted name, on an address no DNS
+    /// answer gave for that name and whose reverse lookup does not give it,
+    /// reads unconfirmed and is counted so; the measurement changes no
+    /// match result.
+    #[test]
+    fn test_a_whitelisted_name_on_an_unanswered_address_reads_unconfirmed_and_matches_unchanged() {
+        let model = basis_model();
+        let measured = crate::sessions::destination_name_confirmation(
+            Some("api.example.com"),
+            false,
+            crate::sessions::ReverseNameCheck::NotThisName,
+        );
+        assert_eq!(measured, NameConfirmation::Unconfirmed);
+        let session = basis_session(
+            Some("api.example.com"),
+            Ipv4Addr::new(192, 0, 2, 66),
+            443,
+            measured,
+        );
+
+        let (conforms, reason, basis) = model.match_session_with_basis("basis", &session);
+        assert!(conforms, "{reason:?}");
+        assert_eq!(basis, Some(MatchBasis::Name));
+        let mut counts = NameMatchCounts::default();
+        counts.add(basis, session.dst_name_confirmation);
+        assert_eq!(
+            counts,
+            NameMatchCounts {
+                matched: 1,
+                unconfirmed: 1,
+                ..NameMatchCounts::default()
+            }
+        );
+        assert_eq!(counts.confirmed(), 0);
+
+        // Whatever the measurement, every session matches as it did.
+        for confirmation in [
+            NameConfirmation::Unmeasured,
+            NameConfirmation::NoName,
+            NameConfirmation::Answered,
+            NameConfirmation::ReverseConfirmed,
+            NameConfirmation::Unconfirmed,
+        ] {
+            for (domain, ip, port) in [
+                (Some("api.example.com"), Ipv4Addr::new(192, 0, 2, 66), 443),
+                (Some("other.example"), Ipv4Addr::new(203, 0, 113, 5), 443),
+                (None, Ipv4Addr::new(203, 0, 113, 5), 443),
+                (None, Ipv4Addr::new(192, 0, 2, 1), 8443),
+            ] {
+                let plain = basis_session(domain, ip, port, NameConfirmation::Unmeasured);
+                let measured = basis_session(domain, ip, port, confirmation);
+                assert_eq!(
+                    model.match_session_with_basis("basis", &measured),
+                    model.match_session_with_basis("basis", &plain),
+                    "{confirmation:?} {domain:?}"
+                );
+                assert_eq!(
+                    model.match_session("basis", &measured),
+                    model.match_session("basis", &plain)
+                );
+            }
+        }
+    }
+
     /// Only sessions matched by name are counted, each in its measurement.
     #[test]
     fn test_name_match_counts_count_name_matches_only() {
