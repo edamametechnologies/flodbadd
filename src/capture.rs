@@ -172,8 +172,25 @@ impl CaptureOpenSettings {
             CapturePlatform::Linux => (false, Some(8 * 1024 * 1024)),
             CapturePlatform::MacOs | CapturePlatform::Windows => (true, None),
         };
+        // Packet timestamps.
+        //
+        // Session times are packet times, and they are compared with the
+        // system clock: activity, retention and incremental fetches here,
+        // and by every reader that compares a session with a time of its
+        // own. Linux (the kernel's real-time clock) and macOS (BPF's
+        // `microtime`) stamp packets with the system clock by default.
+        // Npcap's default is the performance counter, synchronized with the
+        // system clock once and drifting from it afterwards, in either
+        // direction (measured 15.6 s ahead on a Windows 10 host booted three
+        // months earlier). Npcap 1.20 and later offer the system clock per
+        // capture: `HostHighPrec` (`KeQuerySystemTimePrecise`), else
+        // `HostLowPrec` (`KeQuerySystemTime`, a clock tick's resolution).
         let timestamp_types: &'static [pcap::TimestampType] = match platform {
-            CapturePlatform::Linux | CapturePlatform::MacOs | CapturePlatform::Windows => &[],
+            CapturePlatform::Windows => &[
+                pcap::TimestampType::HostHighPrec,
+                pcap::TimestampType::HostLowPrec,
+            ],
+            CapturePlatform::Linux | CapturePlatform::MacOs => &[],
         };
         CaptureOpenSettings {
             immediate_mode,
@@ -205,6 +222,10 @@ enum TimestampRequest {
     /// The library loaded has no call to set a type: the driver's default
     /// clock.
     Unavailable,
+    /// The library loaded is a version whose per-capture timestamp types are
+    /// known to misbehave, so none was requested: the driver's default
+    /// clock.
+    Withheld,
 }
 
 /// The calls the open path makes on an inactive capture. A trait so a test
@@ -214,6 +235,9 @@ trait InactiveCaptureSetup: Sized {
     fn set_buffer_size(self, bytes: i32) -> Self;
     fn set_promisc(self, on: bool) -> Self;
     fn set_timeout(self, ms: i32) -> Self;
+    /// Whether the library loaded sets timestamp types per capture without
+    /// known defects.
+    fn sets_timestamp_types_reliably(&self) -> bool;
     /// Requests a packet timestamp type. Returns libpcap's answer
     /// (`pcap_set_tstamp_type`: 0 when accepted), or `None` when the library
     /// loaded has no such call.
@@ -235,6 +259,10 @@ impl InactiveCaptureSetup for Capture<pcap::Inactive> {
 
     fn set_timeout(self, ms: i32) -> Self {
         self.timeout(ms)
+    }
+
+    fn sets_timestamp_types_reliably(&self) -> bool {
+        libpcap_timestamps::sets_types_reliably()
     }
 
     fn request_timestamp_type(&mut self, tstamp: pcap::TimestampType) -> Option<i32> {
@@ -259,7 +287,13 @@ fn configure_capture<C: InactiveCaptureSetup>(
     let mut cap = cap
         .set_promisc(settings.promisc)
         .set_timeout(settings.timeout_ms);
-    let mut request = TimestampRequest::NotRequested;
+    if settings.timestamp_types.is_empty() {
+        return (cap, TimestampRequest::NotRequested);
+    }
+    if !cap.sets_timestamp_types_reliably() {
+        return (cap, TimestampRequest::Withheld);
+    }
+    let mut request = TimestampRequest::Refused;
     for &tstamp in settings.timestamp_types {
         match cap.request_timestamp_type(tstamp) {
             Some(0) => {
@@ -293,6 +327,13 @@ fn log_capture_clock(interface: &str, settings: &CaptureOpenSettings, request: T
             "Capture on {}: packet timestamp types {:?} requested, but the capture library cannot set one; packet times keep the driver's default clock",
             interface, settings.timestamp_types
         ),
+        TimestampRequest::Withheld => info!(
+            "Capture on {}: packet timestamp types {:?} not requested, the capture library sets them reliably from Npcap {}.{}; packet times keep the driver's default clock",
+            interface,
+            settings.timestamp_types,
+            NPCAP_RELIABLE_TIMESTAMP_TYPES.0,
+            NPCAP_RELIABLE_TIMESTAMP_TYPES.1
+        ),
     }
 }
 
@@ -306,13 +347,40 @@ enum CaptureOpenFailure {
     Activate(pcap::Error, TimestampRequest),
 }
 
+/// The first Npcap release whose per-capture timestamp types the capture
+/// requests. Npcap sets a timestamp type per capture handle from 1.20, and
+/// its changelog lists defects up to 1.76: inaccurate times while handles
+/// use different types (through 1.73), every packet with the same time
+/// (1.74, and after a change of type in 1.75 and 1.76).
+const NPCAP_RELIABLE_TIMESTAMP_TYPES: (u32, u32) = (1, 77);
+
+/// Whether a `pcap_lib_version()` text names an Npcap release that sets
+/// timestamp types per capture reliably (`NPCAP_RELIABLE_TIMESTAMP_TYPES`).
+/// Any other library, or a text that does not parse, is not asked.
+#[cfg(any(target_os = "windows", test))]
+fn npcap_sets_timestamp_types(lib_version: &str) -> bool {
+    let Some(rest) = lib_version.strip_prefix("Npcap version ") else {
+        return false;
+    };
+    let number: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    let mut parts = number.split('.').map(str::parse::<u32>);
+    match (parts.next(), parts.next()) {
+        (Some(Ok(major)), Some(Ok(minor))) => (major, minor) >= NPCAP_RELIABLE_TIMESTAMP_TYPES,
+        _ => false,
+    }
+}
+
 /// libpcap's `pcap_set_tstamp_type`, looked up in the `wpcap.dll` the process
 /// loaded rather than imported: a `wpcap.dll` older than libpcap 1.2 has no
 /// such call, and a missing import of the delay-loaded library stops the
 /// process at the call.
 #[cfg(target_os = "windows")]
 mod libpcap_timestamps {
-    use std::ffi::{c_int, c_void};
+    use super::npcap_sets_timestamp_types;
+    use std::ffi::{c_char, c_int, c_void, CStr};
     use windows::core::{s, w, PCSTR};
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 
@@ -322,6 +390,31 @@ mod libpcap_timestamps {
         // process's module list.
         let module = unsafe { GetModuleHandleW(w!("wpcap.dll")) }.ok()?;
         unsafe { GetProcAddress(module, name) }
+    }
+
+    /// `pcap_lib_version()` of the loaded `wpcap.dll`.
+    pub(super) fn lib_version() -> Option<String> {
+        type LibVersion = unsafe extern "C" fn() -> *const c_char;
+        let proc = wpcap_proc(s!("pcap_lib_version"))?;
+        // SAFETY: the export has libpcap's signature, `const char
+        // *pcap_lib_version(void)`, and returns a static NUL-terminated
+        // string.
+        let version: LibVersion = unsafe { std::mem::transmute(proc) };
+        let text = unsafe { version() };
+        if text.is_null() {
+            return None;
+        }
+        Some(
+            unsafe { CStr::from_ptr(text) }
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
+
+    /// Whether the loaded `wpcap.dll` is an Npcap release that sets
+    /// timestamp types per capture reliably.
+    pub(super) fn sets_types_reliably() -> bool {
+        lib_version().is_some_and(|version| npcap_sets_timestamp_types(&version))
     }
 
     pub(super) fn set_tstamp_type(handle: *mut c_void, tstamp: c_int) -> Option<c_int> {
@@ -342,6 +435,12 @@ mod libpcap_timestamps {
 
     extern "C" {
         fn pcap_set_tstamp_type(handle: *mut c_void, tstamp: c_int) -> c_int;
+    }
+
+    /// No defect of per-capture timestamp types is known in the system
+    /// libpcap of Linux or macOS (where the capture requests none).
+    pub(super) fn sets_types_reliably() -> bool {
+        true
     }
 
     pub(super) fn set_tstamp_type(handle: *mut c_void, tstamp: c_int) -> Option<c_int> {
@@ -7988,6 +8087,8 @@ mod capture_open_settings_tests {
         offered: Vec<TimestampType>,
         /// The library has no call to set a type.
         no_setter: bool,
+        /// The library is a release whose per-capture types misbehave.
+        unreliable: bool,
     }
 
     impl RecordedSetup {
@@ -8018,6 +8119,10 @@ mod capture_open_settings_tests {
         fn set_timeout(mut self, ms: i32) -> Self {
             self.calls.push(format!("timeout_ms={ms}"));
             self
+        }
+
+        fn sets_timestamp_types_reliably(&self) -> bool {
+            !self.unreliable
         }
 
         fn request_timestamp_type(&mut self, tstamp: TimestampType) -> Option<i32> {
@@ -8072,6 +8177,79 @@ mod capture_open_settings_tests {
                 TimestampRequest::NotRequested
             )
         );
+    }
+
+    /// Windows asks Npcap for the system clock: the precise one, else the
+    /// one at a clock tick's resolution.
+    #[test]
+    fn windows_opens_on_the_system_clock() {
+        assert_eq!(
+            configured(
+                CapturePlatform::Windows,
+                RecordedSetup::offering(&[
+                    TimestampType::Host,
+                    TimestampType::HostLowPrec,
+                    TimestampType::HostHighPrec,
+                ])
+            ),
+            (
+                vec![
+                    "immediate_mode=true".to_string(),
+                    "promisc=false".to_string(),
+                    "timeout_ms=100".to_string(),
+                    "tstamp_type=HostHighPrec".to_string(),
+                ],
+                TimestampRequest::Accepted(TimestampType::HostHighPrec)
+            )
+        );
+        let (calls, request) = configured(
+            CapturePlatform::Windows,
+            RecordedSetup::offering(&[TimestampType::Host, TimestampType::HostLowPrec]),
+        );
+        assert_eq!(
+            request,
+            TimestampRequest::Accepted(TimestampType::HostLowPrec)
+        );
+        assert_eq!(
+            calls[3..],
+            ["tstamp_type=HostHighPrec", "tstamp_type=HostLowPrec"]
+        );
+        // A driver that offers only its own clock keeps it.
+        let (_, request) = configured(
+            CapturePlatform::Windows,
+            RecordedSetup::offering(&[TimestampType::Host]),
+        );
+        assert_eq!(request, TimestampRequest::Refused);
+        // An Npcap release whose per-capture types misbehave is not asked.
+        let (calls, request) = configured(
+            CapturePlatform::Windows,
+            RecordedSetup {
+                unreliable: true,
+                ..RecordedSetup::offering(&[TimestampType::HostHighPrec])
+            },
+        );
+        assert_eq!(request, TimestampRequest::Withheld);
+        assert!(!calls.iter().any(|call| call.starts_with("tstamp_type=")));
+    }
+
+    #[test]
+    fn npcap_releases_asked_for_a_timestamp_type() {
+        for (version, asked) in [
+            ("Npcap version 1.84, based on libpcap version 1.10.6", true),
+            ("Npcap version 1.77, based on libpcap version 1.10.4", true),
+            ("Npcap version 2.0, based on libpcap version 1.11.0", true),
+            ("Npcap version 1.76, based on libpcap version 1.10.4", false),
+            ("Npcap version 1.20, based on libpcap version 1.10.0", false),
+            ("Npcap version 0.96, based on libpcap version 1.8.1", false),
+            (
+                "WinPcap version 4.1.3 (packet.dll version 4.1.0.2980), based on libpcap version 1.0 branch 1_0_rel0b (20091008)",
+                false,
+            ),
+            ("Npcap version 1", false),
+            ("", false),
+        ] {
+            assert_eq!(npcap_sets_timestamp_types(version), asked, "{version}");
+        }
     }
 
     #[test]
@@ -8132,6 +8310,17 @@ mod capture_open_settings_tests {
         assert_eq!(request, TimestampRequest::Unavailable);
         assert_eq!(tstamp_calls(&setup), vec!["tstamp_type=HostHighPrec"]);
 
+        // An unreliable library is not asked at all.
+        let (setup, request) = configure_capture(
+            RecordedSetup {
+                unreliable: true,
+                ..RecordedSetup::offering(&[TimestampType::HostHighPrec])
+            },
+            &settings,
+        );
+        assert_eq!(request, TimestampRequest::Withheld);
+        assert!(tstamp_calls(&setup).is_empty());
+
         // The retry after a failed activation requests nothing.
         let (setup, request) = configure_capture(
             RecordedSetup::offering(&[TimestampType::HostHighPrec]),
@@ -8165,7 +8354,7 @@ mod capture_open_settings_tests {
 mod windows_capture_clock_tests {
     use super::*;
     use pcap::TimestampType;
-    use std::ffi::{c_char, c_int, c_void, CStr};
+    use std::ffi::{c_int, c_void};
     use std::net::{SocketAddr, TcpStream};
     use std::time::{Duration as StdDuration, SystemTime, UNIX_EPOCH};
     use windows::core::s;
@@ -8191,39 +8380,44 @@ mod windows_capture_clock_tests {
         }
     }
 
-    /// `pcap_lib_version()` of the loaded `wpcap.dll`.
-    fn wpcap_version() -> Option<String> {
-        type LibVersion = unsafe extern "C" fn() -> *const c_char;
-        let proc = libpcap_timestamps::wpcap_proc(s!("pcap_lib_version"))?;
-        let version: LibVersion = unsafe { std::mem::transmute(proc) };
-        let text = unsafe { CStr::from_ptr(version()) };
-        Some(text.to_string_lossy().into_owned())
-    }
-
     /// The timestamp types the driver offers on `device`
-    /// (`pcap_list_tstamp_types` on a created handle).
-    fn offered_types(device: &pcap::Device) -> Option<Vec<c_int>> {
+    /// (`pcap_list_tstamp_types` on a created handle), or why they could not
+    /// be read.
+    fn offered_types(device: &pcap::Device) -> Result<Vec<c_int>, String> {
         type ListTypes = unsafe extern "C" fn(*mut c_void, *mut *mut c_int) -> c_int;
         type FreeTypes = unsafe extern "C" fn(*mut c_int);
-        let cap = Capture::from_device(device.clone()).ok()?;
+        let cap = Capture::from_device(device.clone()).map_err(|e| e.to_string())?;
         let list: ListTypes = unsafe {
-            std::mem::transmute(libpcap_timestamps::wpcap_proc(s!(
-                "pcap_list_tstamp_types"
-            ))?)
+            std::mem::transmute(
+                libpcap_timestamps::wpcap_proc(s!("pcap_list_tstamp_types"))
+                    .ok_or("wpcap.dll exports no pcap_list_tstamp_types")?,
+            )
         };
         let free: FreeTypes = unsafe {
-            std::mem::transmute(libpcap_timestamps::wpcap_proc(s!(
-                "pcap_free_tstamp_types"
-            ))?)
+            std::mem::transmute(
+                libpcap_timestamps::wpcap_proc(s!("pcap_free_tstamp_types"))
+                    .ok_or("wpcap.dll exports no pcap_free_tstamp_types")?,
+            )
         };
         let mut types: *mut c_int = std::ptr::null_mut();
         let count = unsafe { list(cap.as_ptr().cast(), &mut types) };
         if count < 0 || types.is_null() {
-            return None;
+            return Err(format!("pcap_list_tstamp_types answered {count}"));
         }
         let values = unsafe { std::slice::from_raw_parts(types, count as usize) }.to_vec();
         unsafe { free(types) };
-        Some(values)
+        Ok(values)
+    }
+
+    /// `pcap_set_tstamp_type`'s answer for `tstamp` on a fresh handle.
+    fn set_answer(device: &pcap::Device, tstamp: c_int) -> String {
+        match Capture::from_device(device.clone()) {
+            Ok(cap) => match libpcap_timestamps::set_tstamp_type(cap.as_ptr().cast(), tstamp) {
+                Some(code) => code.to_string(),
+                None => "no pcap_set_tstamp_type".to_string(),
+            },
+            Err(e) => e.to_string(),
+        }
     }
 
     /// The source port of a packet if it is a SYN without ACK.
@@ -8295,14 +8489,63 @@ mod windows_capture_clock_tests {
         }
     }
 
+    /// An inactive capture that requests its types whatever the library's
+    /// release, so each type the driver offers can be measured.
+    struct Ungated(Capture<pcap::Inactive>);
+
+    impl InactiveCaptureSetup for Ungated {
+        fn set_immediate_mode(self, on: bool) -> Self {
+            Ungated(self.0.set_immediate_mode(on))
+        }
+
+        fn set_buffer_size(self, bytes: i32) -> Self {
+            Ungated(self.0.set_buffer_size(bytes))
+        }
+
+        fn set_promisc(self, on: bool) -> Self {
+            Ungated(self.0.set_promisc(on))
+        }
+
+        fn set_timeout(self, ms: i32) -> Self {
+            Ungated(self.0.set_timeout(ms))
+        }
+
+        fn sets_timestamp_types_reliably(&self) -> bool {
+            true
+        }
+
+        fn request_timestamp_type(&mut self, tstamp: TimestampType) -> Option<i32> {
+            self.0.request_timestamp_type(tstamp)
+        }
+    }
+
+    /// Opens a capture with `settings`: through the production open when
+    /// `gated`, else with the same settings and every type requested.
+    fn open_for_reading(
+        device: &pcap::Device,
+        settings: &CaptureOpenSettings,
+        gated: bool,
+    ) -> Result<(Capture<pcap::Active>, TimestampRequest), String> {
+        if gated {
+            return FlodbaddCapture::open_live_capture(device, settings)
+                .map_err(|failure| format!("{failure:?}"));
+        }
+        let cap = Capture::from_device(device.clone()).map_err(|e| e.to_string())?;
+        let (Ungated(cap), request) = configure_capture(Ungated(cap), settings);
+        cap.open()
+            .map(|cap| (cap, request))
+            .map_err(|e| e.to_string())
+    }
+
     fn read_clock(
         label: &'static str,
         device: &pcap::Device,
         settings: &CaptureOpenSettings,
+        gated: bool,
         target: SocketAddr,
     ) -> ClockReading {
-        let (mut cap, request) = FlodbaddCapture::open_live_capture(device, settings)
-            .unwrap_or_else(|failure| panic!("{label}: capture did not open: {failure:?}"));
+        let (mut cap, request) = open_for_reading(device, settings, gated)
+            .unwrap_or_else(|failure| panic!("{label}: capture did not open: {failure}"));
         cap.filter(
             &format!("tcp and host {} and port {}", target.ip(), target.port()),
             true,
@@ -8369,22 +8612,31 @@ mod windows_capture_clock_tests {
             .expect("the default route's interface has an Npcap device");
 
         let offered = offered_types(&device);
+        let library = libpcap_timestamps::lib_version().unwrap_or_else(|| "unknown".to_string());
+        println!("library: {library}");
         println!(
-            "library: {}",
-            wpcap_version().unwrap_or_else(|| "unknown".to_string())
+            "sets timestamp types reliably: {}",
+            npcap_sets_timestamp_types(&library)
         );
         println!("device: {} ({:?})", device.name, device.desc);
         println!(
             "offered timestamp types: {}",
-            offered
-                .as_ref()
-                .map_or("pcap_list_tstamp_types unavailable".to_string(), |types| {
-                    types
-                        .iter()
-                        .map(|value| tstamp_name(*value))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                })
+            match &offered {
+                Ok(types) => types
+                    .iter()
+                    .map(|value| tstamp_name(*value))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                Err(why) => why.clone(),
+            }
+        );
+        println!(
+            "pcap_set_tstamp_type answers: {}",
+            [0, 1, 2, 5]
+                .iter()
+                .map(|value| format!("{}={}", tstamp_name(*value), set_answer(&device, *value)))
+                .collect::<Vec<_>>()
+                .join(" ")
         );
 
         let production = CaptureOpenSettings::for_platform(CapturePlatform::current());
@@ -8415,22 +8667,35 @@ mod windows_capture_clock_tests {
         ];
         let readings: Vec<ClockReading> = variants
             .iter()
-            .map(|(label, settings)| read_clock(label, &device, settings, target))
+            .enumerate()
+            .map(|(index, (label, settings))| {
+                // The first is the production open, the others measure the
+                // driver's answer to each type.
+                read_clock(label, &device, settings, index == 0, target)
+            })
             .collect();
         for reading in &readings {
             println!("{}", reading.summary());
         }
 
         let production = &readings[0];
-        assert!(
-            matches!(
+        if npcap_sets_timestamp_types(&library) {
+            assert!(
+                matches!(
+                    production.request,
+                    TimestampRequest::Accepted(TimestampType::HostHighPrec)
+                        | TimestampRequest::Accepted(TimestampType::HostLowPrec)
+                ),
+                "the production settings open with a clock synchronized with the system clock, got {:?}",
+                production.request
+            );
+        } else {
+            assert_eq!(
                 production.request,
-                TimestampRequest::Accepted(TimestampType::HostHighPrec)
-                    | TimestampRequest::Accepted(TimestampType::HostLowPrec)
-            ),
-            "the production settings open with a clock synchronized with the system clock, got {:?}",
-            production.request
-        );
+                TimestampRequest::Withheld,
+                "{library} is not asked for a timestamp type"
+            );
+        }
         assert!(
             production.max_abs_offset_us() < 1_000_000,
             "the packet clock is within 1 s of the system clock under the production settings: {}",
