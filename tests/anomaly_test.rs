@@ -105,6 +105,7 @@ fn create_session(
         whitelist_reason: None,
         src_domain_type: DomainResolutionType::None,
         dst_domain_type: DomainResolutionType::None,
+        dst_name_confirmation: Default::default(),
         uid: Uuid::new_v4().to_string(),
         last_modified: now,
     }

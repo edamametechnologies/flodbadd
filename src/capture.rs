@@ -1,5 +1,5 @@
 use crate::blacklists;
-use crate::dns::DnsPacketProcessor;
+use crate::dns::{DnsPacketProcessor, ObservedAnswers};
 use crate::interface::*;
 use crate::ip::*;
 use crate::l7::{FlodbaddL7, L7ResolutionSource};
@@ -1661,6 +1661,7 @@ impl FlodbaddCapture {
                                                 }
                                             }
                                             ParsedPacket::DnsSessionPacket(cp, dp) => {
+                                                let dns_server = dns_server_of(&cp.session);
                                                 let l7_opt = {
                                                     let l7_guard = l7_clone.read().await;
                                                     l7_guard.clone()
@@ -1676,7 +1677,7 @@ impl FlodbaddCapture {
                                                 .await;
                                                 let dns_guard = dns_packet_processor.read().await;
                                                 if let Some(dns_packet_processor) = dns_guard.as_ref() {
-                                                    dns_packet_processor.process_dns_packet(dp.dns_payload).await;
+                                                    dns_packet_processor.process_dns_packet_from(dp.dns_payload, dns_server).await;
                                                 }
                                             }
                                         }
@@ -1892,6 +1893,7 @@ impl FlodbaddCapture {
                                             }
                                         }
                                         Some(ParsedPacket::DnsSessionPacket(cp, dp)) => {
+                                            let dns_server = dns_server_of(&cp.session);
                                             let l7_opt = {
                                                 let l7_guard = l7.read().await;
                                                 l7_guard.clone()
@@ -1907,7 +1909,7 @@ impl FlodbaddCapture {
                                             .await;
                                             let dns_guard = dns_packet_processor.read().await;
                                             if let Some(dns_packet_processor) = dns_guard.as_ref() {
-                                                dns_packet_processor.process_dns_packet(dp.dns_payload).await;
+                                                dns_packet_processor.process_dns_packet_from(dp.dns_payload, dns_server).await;
                                             }
                                         }
                                         None => {
@@ -1985,11 +1987,31 @@ impl FlodbaddCapture {
         info!("Finished stopping capture tasks.");
     }
 
+    /// Whether a session's destination name is confirmed for its
+    /// destination address ([`destination_name_confirmation`]): a DNS answer
+    /// the capture saw gives the address for the name (`observed_answers`),
+    /// or the address's reverse name is the name and its forward lookup gave
+    /// the address back (`resolver`).
+    fn measure_destination_name(
+        session_info: &SessionInfo,
+        observed_answers: &ObservedAnswers,
+        resolver: &FlodbaddResolver,
+    ) -> NameConfirmation {
+        let name = session_info.dst_domain.as_deref();
+        let dst_ip = &session_info.session.dst_ip;
+        let answered = name.map_or(false, |name| observed_answers.answered(dst_ip, name));
+        let reverse = name.map_or(ReverseNameCheck::NotThisName, |name| {
+            resolver.reverse_name_check(dst_ip, name)
+        });
+        destination_name_confirmation(name, answered, reverse)
+    }
+
     // Populate domain names for current sessions and any finished sessions missing domains
     async fn populate_domain_names(
         sessions: &CustomDashMap<Session, SessionInfo>,
         resolver: &Option<Arc<FlodbaddResolver>>,
         dns_resolutions: &Arc<CustomDashMap<IpAddr, String>>,
+        observed_answers: &ObservedAnswers,
         current_sessions: &Arc<CustomRwLock<Vec<Session>>>,
     ) {
         let start_time = Instant::now();
@@ -2088,12 +2110,19 @@ impl FlodbaddCapture {
 
             // Each name is recorded with its source; a destination named
             // from the session's own ClientHello keeps that name
-            // (`SessionInfo::record_resolved_names`).
-            if src_resolved.is_some() || dst_resolved.is_some() {
-                if let Some(mut session_info) = sessions.get_mut(&session) {
-                    if session_info.record_resolved_names(src_resolved, dst_resolved, Utc::now()) {
-                        update_count += 1;
-                    }
+            // (`SessionInfo::record_resolved_names`). Then whether the
+            // destination name is confirmed is measured: it is recorded
+            // only, and does not move `last_modified` (a full fetch reads it).
+            if let Some(mut session_info) = sessions.get_mut(&session) {
+                if (src_resolved.is_some() || dst_resolved.is_some())
+                    && session_info.record_resolved_names(src_resolved, dst_resolved, Utc::now())
+                {
+                    update_count += 1;
+                }
+                let confirmation =
+                    Self::measure_destination_name(&session_info, observed_answers, resolver);
+                if session_info.dst_name_confirmation != confirmation {
+                    session_info.dst_name_confirmation = confirmation;
                 }
             }
 
@@ -2746,6 +2775,7 @@ impl FlodbaddCapture {
                         &sessions,
                         &Some(res.clone()),
                         &dns_proc.get_dns_resolutions(),
+                        &dns_proc.observed_answers(),
                         &current_sessions,
                     )
                     .await;
@@ -2927,6 +2957,17 @@ impl FlodbaddCapture {
 // planned to improve navigation and compile-time isolation, but has not been
 // done yet due to the risk of breaking test-only imports and helper sharing.
 // ---------------------------------------------------------------------------
+/// The DNS server of a port-53 session: its address on port 53.
+fn dns_server_of(session: &Session) -> Option<IpAddr> {
+    if session.dst_port == 53 {
+        Some(session.dst_ip)
+    } else if session.src_port == 53 {
+        Some(session.src_ip)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*; // Make items from parent module visible
@@ -3280,6 +3321,7 @@ mod tests {
             whitelist_reason: None,
             src_domain_type: DomainResolutionType::None,
             dst_domain_type: DomainResolutionType::None,
+            dst_name_confirmation: Default::default(),
             uid: Uuid::new_v4().to_string(),
             last_modified: Utc::now(),
         };
@@ -3302,6 +3344,7 @@ mod tests {
             &capture.sessions,
             &resolver_guard,
             &dns_processor.get_dns_resolutions(),
+            &dns_processor.observed_answers(),
             &capture.current_sessions,
         )
         .await;
@@ -3309,6 +3352,7 @@ mod tests {
         // Check that dst_domain is set
         if let Some(entry) = capture.sessions.get(&session) {
             assert_eq!(entry.dst_domain, Some("dns.google".to_string()));
+            assert_eq!(entry.dst_name_confirmation, NameConfirmation::Answered);
         } else {
             error!("Session {:?} not found", session);
         };
@@ -3318,6 +3362,119 @@ mod tests {
         if let Some(resolver) = resolver_guard.as_ref() {
             resolver.stop().await;
         }
+    }
+
+    /// A session to 198.51.100.7:443 named `dst_name` from its ClientHello.
+    fn client_hello_named_session(dst_name: &str) -> (Session, SessionInfo) {
+        let session = Session {
+            protocol: Protocol::TCP,
+            src_ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)),
+            src_port: 50123,
+            dst_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)),
+            dst_port: 443,
+        };
+        let mut info = SessionInfo::default();
+        info.session = session.clone();
+        info.src_domain = Some("client.local".to_string());
+        info.dst_domain = Some(dst_name.to_string());
+        info.dst_domain_type = DomainResolutionType::SNI;
+        (session, info)
+    }
+
+    /// The name pass measures the destination name of every session it
+    /// looks at: a ClientHello name reads unconfirmed while the DNS answers
+    /// seen gave it only to another address, answered once an answer gave
+    /// it the session's address. The measurement changes neither the name
+    /// nor `last_modified`.
+    #[tokio::test]
+    async fn the_name_pass_measures_the_destination_name() {
+        let (session, info) = client_hello_named_session("dst.example");
+        let last_modified = info.last_modified;
+        let sessions: CustomDashMap<Session, SessionInfo> =
+            CustomDashMap::new("test_name_pass_sessions");
+        sessions.insert(session.clone(), info);
+        let current_sessions = Arc::new(CustomRwLock::new(vec![session.clone()]));
+        // Not started: no lookup leaves the host.
+        let resolver = Some(Arc::new(FlodbaddResolver::new()));
+        let dns_resolutions: Arc<CustomDashMap<IpAddr, String>> =
+            Arc::new(CustomDashMap::new("test_name_pass_resolutions"));
+        let observed = ObservedAnswers::new();
+        observed.record(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 8)), "dst.example");
+
+        FlodbaddCapture::populate_domain_names(
+            &sessions,
+            &resolver,
+            &dns_resolutions,
+            &observed,
+            &current_sessions,
+        )
+        .await;
+        {
+            let entry = sessions.get(&session).unwrap();
+            assert_eq!(entry.dst_domain.as_deref(), Some("dst.example"));
+            assert_eq!(entry.dst_domain_type, DomainResolutionType::SNI);
+            assert_eq!(entry.dst_name_confirmation, NameConfirmation::Unconfirmed);
+            assert_eq!(entry.last_modified, last_modified);
+        }
+
+        observed.record(session.dst_ip, "DST.example.");
+        FlodbaddCapture::populate_domain_names(
+            &sessions,
+            &resolver,
+            &dns_resolutions,
+            &observed,
+            &current_sessions,
+        )
+        .await;
+        let entry = sessions.get(&session).unwrap();
+        assert_eq!(entry.dst_domain.as_deref(), Some("dst.example"));
+        assert_eq!(entry.dst_name_confirmation, NameConfirmation::Answered);
+        assert_eq!(entry.last_modified, last_modified);
+    }
+
+    /// `measure_destination_name` per source of evidence.
+    #[test]
+    fn measure_destination_name_reads_answers_and_reverse_checks() {
+        let resolver = FlodbaddResolver::new();
+        let observed = ObservedAnswers::new();
+        let (_, info) = client_hello_named_session("dst.example");
+
+        // No answer for the name, no reverse name: unconfirmed.
+        assert_eq!(
+            FlodbaddCapture::measure_destination_name(&info, &observed, &resolver),
+            NameConfirmation::Unconfirmed
+        );
+
+        // The resolver holds the name from a DNS answer, not from a reverse
+        // lookup: still unconfirmed without an answer seen for the address.
+        let from_answers: CustomDashMap<IpAddr, String> =
+            CustomDashMap::new("test_measure_resolutions");
+        from_answers.insert(info.session.dst_ip, "dst.example".to_string());
+        resolver.add_dns_resolutions(&from_answers);
+        assert_eq!(
+            FlodbaddCapture::measure_destination_name(&info, &observed, &resolver),
+            NameConfirmation::Unconfirmed
+        );
+
+        // Another name answered for the address does not confirm this one.
+        observed.record(info.session.dst_ip, "other.example");
+        assert_eq!(
+            FlodbaddCapture::measure_destination_name(&info, &observed, &resolver),
+            NameConfirmation::Unconfirmed
+        );
+
+        observed.record(info.session.dst_ip, "dst.example");
+        assert_eq!(
+            FlodbaddCapture::measure_destination_name(&info, &observed, &resolver),
+            NameConfirmation::Answered
+        );
+
+        let mut unnamed = info.clone();
+        unnamed.dst_domain = None;
+        assert_eq!(
+            FlodbaddCapture::measure_destination_name(&unnamed, &observed, &resolver),
+            NameConfirmation::NoName
+        );
     }
 
     #[tokio::test]
@@ -3362,6 +3519,7 @@ mod tests {
                     whitelist_reason: None,
                     src_domain_type: DomainResolutionType::None,
                     dst_domain_type: DomainResolutionType::None,
+                    dst_name_confirmation: Default::default(),
                     uid: Uuid::new_v4().to_string(),
                     last_modified: last_activity,
                 }
@@ -3467,6 +3625,7 @@ mod tests {
                     whitelist_reason: None,
                     src_domain_type: DomainResolutionType::None,
                     dst_domain_type: DomainResolutionType::None,
+                    dst_name_confirmation: Default::default(),
                     uid: Uuid::new_v4().to_string(),
                     last_modified: last_activity,
                 }
@@ -3557,6 +3716,7 @@ mod tests {
                     whitelist_reason: None,
                     src_domain_type: DomainResolutionType::None,
                     dst_domain_type: DomainResolutionType::None,
+                    dst_name_confirmation: Default::default(),
                     uid: Uuid::new_v4().to_string(),
                     last_modified: last_activity,
                 }
@@ -3675,6 +3835,7 @@ mod tests {
             whitelist_reason: None,
             src_domain_type: DomainResolutionType::None,
             dst_domain_type: DomainResolutionType::None,
+            dst_name_confirmation: Default::default(),
             uid: Uuid::new_v4().to_string(),
             last_modified: Utc::now(),
         };
@@ -3759,6 +3920,7 @@ mod tests {
             whitelist_reason: None,
             src_domain_type: DomainResolutionType::None,
             dst_domain_type: DomainResolutionType::None,
+            dst_name_confirmation: Default::default(),
             uid: Uuid::new_v4().to_string(),
             last_modified: now - ChronoDuration::seconds(10),
         };
@@ -3782,6 +3944,7 @@ mod tests {
             whitelist_reason: None,
             src_domain_type: DomainResolutionType::None,
             dst_domain_type: DomainResolutionType::None,
+            dst_name_confirmation: Default::default(),
             uid: Uuid::new_v4().to_string(),
             last_modified: now - ChronoDuration::seconds(10),
         };
@@ -3927,6 +4090,7 @@ mod tests {
             whitelist_reason: None,
             src_domain_type: DomainResolutionType::None,
             dst_domain_type: DomainResolutionType::None,
+            dst_name_confirmation: Default::default(),
             uid: Uuid::new_v4().to_string(),
             last_modified: now - ChronoDuration::seconds(10), // Older timestamp
         };
@@ -3950,6 +4114,7 @@ mod tests {
             whitelist_reason: None,
             src_domain_type: DomainResolutionType::None,
             dst_domain_type: DomainResolutionType::None,
+            dst_name_confirmation: Default::default(),
             uid: Uuid::new_v4().to_string(),
             last_modified: now - ChronoDuration::seconds(10), // Older timestamp
         };
@@ -5010,6 +5175,7 @@ mod tests {
             whitelist_reason: None,
             src_domain_type: DomainResolutionType::None,
             dst_domain_type: DomainResolutionType::None,
+            dst_name_confirmation: Default::default(),
             uid: Uuid::new_v4().to_string(),
             last_modified: Utc::now(),
         };
@@ -5077,6 +5243,7 @@ mod tests {
             whitelist_reason: None,
             src_domain_type: DomainResolutionType::None,
             dst_domain_type: DomainResolutionType::None,
+            dst_name_confirmation: Default::default(),
             uid: Uuid::new_v4().to_string(),
             last_modified: Utc::now(),
         };
@@ -6151,6 +6318,7 @@ mod tests {
             whitelist_reason: None,
             src_domain_type: DomainResolutionType::None,
             dst_domain_type: DomainResolutionType::None,
+            dst_name_confirmation: Default::default(),
             uid: Uuid::new_v4().to_string(),
             last_modified: Utc::now(),
         };
@@ -6216,6 +6384,7 @@ mod tests {
             whitelist_reason: None,
             src_domain_type: DomainResolutionType::None,
             dst_domain_type: DomainResolutionType::None,
+            dst_name_confirmation: Default::default(),
             uid: Uuid::new_v4().to_string(),
             last_modified: Utc::now(),
         };
@@ -6413,6 +6582,7 @@ mod tests {
             whitelist_reason: None,
             src_domain_type: DomainResolutionType::None,
             dst_domain_type: DomainResolutionType::None,
+            dst_name_confirmation: Default::default(),
             uid: "test-uid".to_string(),
             last_modified: Utc::now(),
         };

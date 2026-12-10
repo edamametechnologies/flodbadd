@@ -519,6 +519,8 @@ pub async fn process_parsed_packet(
                     );
                     entry.dst_domain = Some(hostname);
                     entry.dst_domain_type = DomainResolutionType::SNI;
+                    // Measured for the new name at the next name pass.
+                    entry.dst_name_confirmation = NameConfirmation::Unmeasured;
                 }
             } else if parsed_packet.packet_length > 0 {
                 // The peer sent data, so it already has the full ClientHello
@@ -706,6 +708,8 @@ pub async fn process_parsed_packet(
         whitelist_reason: None,
         src_domain_type: DomainResolutionType::None,
         dst_domain_type,
+        // Measured by the capture's name pass (`populate_domain_names`).
+        dst_name_confirmation: NameConfirmation::Unmeasured,
         uid,
         last_modified: Utc::now(),
     };

@@ -4743,6 +4743,7 @@ mod tests {
             whitelist_reason: None,
             src_domain_type: DomainResolutionType::None,
             dst_domain_type: DomainResolutionType::None,
+            dst_name_confirmation: Default::default(),
             uid: Uuid::new_v4().to_string(),
             last_modified: now,
         };
@@ -4846,6 +4847,7 @@ mod tests {
             whitelist_reason: None,
             src_domain_type: DomainResolutionType::None,
             dst_domain_type: DomainResolutionType::None,
+            dst_name_confirmation: Default::default(),
             uid: uuid::Uuid::new_v4().to_string(),
             last_modified: now,
         }
@@ -6872,6 +6874,7 @@ mod tests {
                 whitelist_reason: None,
                 src_domain_type: DomainResolutionType::None,
                 dst_domain_type: DomainResolutionType::None,
+                dst_name_confirmation: Default::default(),
                 uid: "i".into(),
                 last_modified: now,
             },
@@ -6898,6 +6901,7 @@ mod tests {
                 whitelist_reason: None,
                 src_domain_type: DomainResolutionType::None,
                 dst_domain_type: DomainResolutionType::None,
+                dst_name_confirmation: Default::default(),
                 uid: "e".into(),
                 last_modified: now,
             },
@@ -7971,6 +7975,7 @@ mod tests {
             whitelist_reason: None,
             src_domain_type: DomainResolutionType::None,
             dst_domain_type: DomainResolutionType::Reverse, // Reverse DNS
+            dst_name_confirmation: Default::default(),
             uid: Uuid::new_v4().to_string(),
             last_modified: now,
         };
@@ -8006,6 +8011,7 @@ mod tests {
             whitelist_reason: None,
             src_domain_type: DomainResolutionType::None,
             dst_domain_type: DomainResolutionType::None,
+            dst_name_confirmation: Default::default(),
             uid: Uuid::new_v4().to_string(),
             last_modified: now,
         };
@@ -8041,6 +8047,7 @@ mod tests {
             whitelist_reason: None,
             src_domain_type: DomainResolutionType::None,
             dst_domain_type: DomainResolutionType::None,
+            dst_name_confirmation: Default::default(),
             uid: Uuid::new_v4().to_string(),
             last_modified: now,
         };
@@ -8076,6 +8083,7 @@ mod tests {
             whitelist_reason: None,
             src_domain_type: DomainResolutionType::None,
             dst_domain_type: DomainResolutionType::None,
+            dst_name_confirmation: Default::default(),
             uid: Uuid::new_v4().to_string(),
             last_modified: now,
         };
@@ -8107,6 +8115,7 @@ mod tests {
             whitelist_reason: None,
             src_domain_type: DomainResolutionType::None,
             dst_domain_type: DomainResolutionType::None,
+            dst_name_confirmation: Default::default(),
             uid: Uuid::new_v4().to_string(),
             last_modified: now,
         };
@@ -8145,6 +8154,7 @@ mod tests {
             whitelist_reason: None,
             src_domain_type: DomainResolutionType::None,
             dst_domain_type: DomainResolutionType::None,
+            dst_name_confirmation: Default::default(),
             uid: Uuid::new_v4().to_string(),
             last_modified: now,
         };
@@ -8319,6 +8329,7 @@ mod tests {
                 whitelist_reason: None,
                 src_domain_type: DomainResolutionType::None,
                 dst_domain_type: DomainResolutionType::Reverse, // Reverse DNS
+                dst_name_confirmation: Default::default(),
                 uid: Uuid::new_v4().to_string(),
                 last_modified: now,
             });
@@ -8355,6 +8366,7 @@ mod tests {
             whitelist_reason: None,
             src_domain_type: DomainResolutionType::None,
             dst_domain_type: DomainResolutionType::None, // No resolution type
+            dst_name_confirmation: Default::default(),
             uid: Uuid::new_v4().to_string(),
             last_modified: now,
         });
@@ -8390,6 +8402,7 @@ mod tests {
             whitelist_reason: None,
             src_domain_type: DomainResolutionType::None,
             dst_domain_type: DomainResolutionType::Forward, // Forward DNS
+            dst_name_confirmation: Default::default(),
             uid: Uuid::new_v4().to_string(),
             last_modified: now,
         });
@@ -8478,6 +8491,7 @@ mod tests {
             whitelist_reason: None,
             src_domain_type: DomainResolutionType::None,
             dst_domain_type: DomainResolutionType::None,
+            dst_name_confirmation: Default::default(),
             uid: Uuid::new_v4().to_string(),
             last_modified: now,
         };

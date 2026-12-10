@@ -3496,6 +3496,7 @@ pub(crate) mod tests {
             whitelist_reason: None,
             src_domain_type: DomainResolutionType::None,
             dst_domain_type: DomainResolutionType::None,
+            dst_name_confirmation: Default::default(),
             uid: Uuid::new_v4().to_string(),
             last_modified: Utc::now(),
         };
@@ -3526,6 +3527,7 @@ pub(crate) mod tests {
             whitelist_reason: None,
             src_domain_type: DomainResolutionType::None,
             dst_domain_type: DomainResolutionType::None,
+            dst_name_confirmation: Default::default(),
             uid: Uuid::new_v4().to_string(),
             last_modified: Utc::now(),
         };
@@ -3685,6 +3687,7 @@ pub(crate) mod tests {
                 whitelist_reason: None,
                 src_domain_type: DomainResolutionType::None,
                 dst_domain_type: DomainResolutionType::None,
+                dst_name_confirmation: Default::default(),
                 uid: Uuid::new_v4().to_string(),
                 last_modified: Utc::now(),
             },
@@ -3714,6 +3717,7 @@ pub(crate) mod tests {
                 whitelist_reason: None,
                 src_domain_type: DomainResolutionType::None,
                 dst_domain_type: DomainResolutionType::None,
+                dst_name_confirmation: Default::default(),
                 uid: Uuid::new_v4().to_string(),
                 last_modified: Utc::now(),
             },
@@ -3909,6 +3913,7 @@ pub(crate) mod tests {
             whitelist_reason: None,
             src_domain_type: DomainResolutionType::None,
             dst_domain_type: DomainResolutionType::None,
+            dst_name_confirmation: Default::default(),
             uid,
             last_modified,
         }
@@ -4584,6 +4589,7 @@ pub(crate) mod tests {
             dst_domain: None,
             src_domain_type: DomainResolutionType::default(),
             dst_domain_type: DomainResolutionType::default(),
+            dst_name_confirmation: Default::default(),
             dst_service: None,
             l7: None,
             src_asn: None,

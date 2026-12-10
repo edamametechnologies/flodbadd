@@ -133,6 +133,7 @@ fn session(
         whitelist_reason: None,
         src_domain_type: DomainResolutionType::None,
         dst_domain_type: DomainResolutionType::None,
+        dst_name_confirmation: Default::default(),
         uid: format!("review-{dst}-{dst_port}"),
         last_modified: now,
     }

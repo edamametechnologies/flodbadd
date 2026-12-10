@@ -284,10 +284,46 @@ struct SessionInfo {
     l7: Option<SessionL7> { pid, process_name, process_path, cmd, memory },
     src_asn, dst_asn,
     src_domain, dst_domain,
+    src_domain_type, dst_domain_type,  // where each name came from
+    dst_name_confirmation: NameConfirmation,  // not serialized
     is_whitelisted: WhitelistState,
     criticality: String,  // "anomaly:abnormal,blacklist:malware_c2"
 }
 ```
+
+### Destination names
+
+A destination's name comes from the session's TLS ClientHello (SNI), else a
+DNS answer the capture saw for the address (`dns.rs`), else a reverse lookup
+of the address (`resolver.rs`); `dst_domain_type` says which.
+
+`dst_name_confirmation` (`NameConfirmation`) records whether the destination
+name was confirmed for the destination address when the name pass
+(`populate_domain_names`) last looked at the session:
+
+| Value | Meaning |
+|-------|---------|
+| `answered` | a DNS answer the capture saw gave the address for the name |
+| `reverse_confirmed` | the reverse lookup of the address gave the name, and a forward lookup of the name returned the address |
+| `unconfirmed` | neither |
+| `unmeasured` | not looked at yet, the forward lookup got no answer, or the session was decoded from another process |
+| `no_name` | the destination has no name |
+
+- The answers seen are kept per address, up to `OBSERVED_NAMES_PER_ADDRESS`
+  (8) names each, the most recent (`ObservedAnswers`); the per-address name
+  map that names sessions keeps the last one only, as before. Answers the
+  capture did not see (given before it started, or served without a DNS
+  packet on port 53) confirm nothing.
+- A reverse name is cached as soon as its reverse lookup answers, as before,
+  and its forward lookup runs apart: A records for an IPv4 address, AAAA for
+  an IPv6 one, through the same public resolvers, at most 16 at once. The
+  capture does not record these lookups' queries (the name, sent to one of
+  those resolvers) while they run and for 10 s after.
+- The measurement is recorded only: no whitelist, blacklist or anomaly
+  decision reads it. It is not serialized (`#[serde(skip)]`), so the session
+  encoding between processes is unchanged and a decoded session reads
+  `unmeasured`. A change of it does not move `last_modified`: a full fetch
+  carries it, an incremental fetch only with another change.
 
 ## Session Fetching API
 
@@ -366,8 +402,10 @@ To prevent unbounded memory growth on high-activity devices:
 | `history` string | `SessionStats` | 1000 chars | TCP flag sequence, capped to prevent growth on long-lived connections |
 | `dns_resolutions` | `dns.rs` | 50,000 entries | LRU eviction (oldest 10%) when exceeded |
 | `dns_resolutions_with_process` | `dns.rs` | 50,000 entries | LRU eviction (oldest 10%) when exceeded |
+| `observed_answers` | `dns.rs` | 50,000 addresses, 8 names each | LRU eviction (oldest 10%) when exceeded |
 | `reverse_dns` | `resolver.rs` | 50,000 entries | LRU eviction (oldest 10%) when exceeded |
 | `resolver_queue` | `resolver.rs` | 10,000 entries | New entries dropped when full |
+| `forward_check_queue` | `resolver.rs` | 10,000 entries | New entries dropped when full (the name reads `unmeasured`) |
 | `per_flow_downsample` | `analyzer.rs` | 200,000 entries | Cleared when exceeded |
 | `recent_data` buffer | `analyzer.rs` | 800 samples | Training data sliding window |
 | port cache | `l7.rs` | 10,000 entries (`PORT_CACHE_MAX_ENTRIES`), 5 min TTL | L7 resolution cache |

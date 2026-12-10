@@ -76,6 +76,104 @@ pub enum DomainResolutionType {
     None,
 }
 
+/// Whether a session's destination name is confirmed for its destination
+/// address ([`destination_name_confirmation`]). A measurement: it is
+/// recorded and counted, and no whitelist decision reads it.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Ord, PartialOrd, Default,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum NameConfirmation {
+    /// Not measured: the capture has not looked at this session's names
+    /// yet, the forward check of its reverse name got no answer, or the
+    /// session came from a source that does not carry the fact (it is not
+    /// serialized).
+    #[default]
+    Unmeasured,
+    /// The destination has no name.
+    NoName,
+    /// The capture saw a DNS answer giving this address for this name.
+    Answered,
+    /// A reverse lookup of the address gave this name, and a forward lookup
+    /// of the name gave the address back.
+    ReverseConfirmed,
+    /// Neither: no answer seen for this name and address, and no reverse
+    /// lookup that a forward lookup confirms.
+    Unconfirmed,
+}
+
+impl NameConfirmation {
+    /// The name is confirmed for the address, either way.
+    pub fn is_confirmed(&self) -> bool {
+        matches!(
+            self,
+            NameConfirmation::Answered | NameConfirmation::ReverseConfirmed
+        )
+    }
+
+    /// The JSON spelling (`snake_case`), for summaries.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            NameConfirmation::Unmeasured => "unmeasured",
+            NameConfirmation::NoName => "no_name",
+            NameConfirmation::Answered => "answered",
+            NameConfirmation::ReverseConfirmed => "reverse_confirmed",
+            NameConfirmation::Unconfirmed => "unconfirmed",
+        }
+    }
+}
+
+/// What the reverse lookup of an address says about one name
+/// (`FlodbaddResolver::reverse_name_check`, with the packet capture).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReverseNameCheck {
+    /// The address has no reverse name or another one, or the name cached
+    /// for it came from a DNS answer, not from a reverse lookup.
+    NotThisName,
+    /// The reverse name is this name, and a forward lookup of it returned
+    /// the address.
+    Confirmed,
+    /// The reverse name is this name, and the forward lookup of it answered
+    /// without the address.
+    Refuted,
+    /// The reverse name is this name, and the forward lookup of it got no
+    /// answer.
+    Unanswered,
+}
+
+/// Whether the destination name `name` is confirmed for the session's
+/// destination address: `answered` says whether the capture saw a DNS
+/// answer giving the address for the name, `reverse` what the reverse
+/// lookup of the address says about the name. A DNS answer seen confirms
+/// the name whatever its source (the TLS ClientHello, a DNS answer, a
+/// reverse lookup). Otherwise a reverse name its forward lookup confirms is
+/// confirmed, one whose forward lookup got no answer is unmeasured, and
+/// every other name is unconfirmed.
+pub fn destination_name_confirmation(
+    name: Option<&str>,
+    answered: bool,
+    reverse: ReverseNameCheck,
+) -> NameConfirmation {
+    if name.map_or(true, |name| name.trim().is_empty()) {
+        return NameConfirmation::NoName;
+    }
+    if answered {
+        return NameConfirmation::Answered;
+    }
+    match reverse {
+        ReverseNameCheck::Confirmed => NameConfirmation::ReverseConfirmed,
+        ReverseNameCheck::Unanswered => NameConfirmation::Unmeasured,
+        ReverseNameCheck::Refuted | ReverseNameCheck::NotThisName => NameConfirmation::Unconfirmed,
+    }
+}
+
+/// Two DNS names are the same name: compared without ASCII case and
+/// without a trailing dot.
+pub fn same_dns_name(a: &str, b: &str) -> bool {
+    a.trim_end_matches('.')
+        .eq_ignore_ascii_case(b.trim_end_matches('.'))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Ord, PartialOrd)]
 pub struct Session {
     pub protocol: Protocol,
@@ -141,6 +239,13 @@ pub struct SessionInfo {
     pub src_domain_type: DomainResolutionType,
     /// How dst_domain was resolved (Forward DNS, Reverse DNS, SNI, or None)
     pub dst_domain_type: DomainResolutionType,
+    /// Whether dst_domain is confirmed for the destination address, as the
+    /// capture last measured it ([`NameConfirmation`]). It stays in the
+    /// process that runs the capture: the field is not serialized, so the
+    /// session encoding between processes and every stored copy of a session
+    /// are unchanged, and a decoded session reads `Unmeasured`.
+    #[serde(skip)]
+    pub dst_name_confirmation: NameConfirmation,
     pub dst_service: Option<String>,
     pub l7: Option<SessionL7>,
     pub src_asn: Option<Record>,
@@ -340,6 +445,7 @@ impl Default for SessionInfo {
             dst_domain: None,
             src_domain_type: DomainResolutionType::None,
             dst_domain_type: DomainResolutionType::None,
+            dst_name_confirmation: Default::default(),
             dst_service: None,
             l7: None,
             src_asn: None,
@@ -1110,6 +1216,94 @@ mod tests {
         assert!(Reverse.source_rank() > None.source_rank());
     }
 
+    /// Every combination of an answer seen and a reverse-lookup result.
+    #[test]
+    fn test_destination_name_confirmation_table() {
+        use NameConfirmation as C;
+        use ReverseNameCheck as R;
+        let name = Some("dst.example");
+        for reverse in [R::NotThisName, R::Confirmed, R::Refuted, R::Unanswered] {
+            assert_eq!(
+                destination_name_confirmation(name, true, reverse),
+                C::Answered,
+                "an answer seen for the name and address, reverse {reverse:?}"
+            );
+            for empty in [None, Some(""), Some("  ")] {
+                assert_eq!(
+                    destination_name_confirmation(empty, true, reverse),
+                    C::NoName
+                );
+                assert_eq!(
+                    destination_name_confirmation(empty, false, reverse),
+                    C::NoName
+                );
+            }
+        }
+        assert_eq!(
+            destination_name_confirmation(name, false, R::Confirmed),
+            C::ReverseConfirmed
+        );
+        assert_eq!(
+            destination_name_confirmation(name, false, R::Refuted),
+            C::Unconfirmed
+        );
+        assert_eq!(
+            destination_name_confirmation(name, false, R::NotThisName),
+            C::Unconfirmed
+        );
+        assert_eq!(
+            destination_name_confirmation(name, false, R::Unanswered),
+            C::Unmeasured
+        );
+    }
+
+    #[test]
+    fn test_name_confirmation_spelling_and_confirmed() {
+        use NameConfirmation as C;
+        for (value, spelling, confirmed) in [
+            (C::Unmeasured, "unmeasured", false),
+            (C::NoName, "no_name", false),
+            (C::Answered, "answered", true),
+            (C::ReverseConfirmed, "reverse_confirmed", true),
+            (C::Unconfirmed, "unconfirmed", false),
+        ] {
+            assert_eq!(value.as_str(), spelling);
+            assert_eq!(
+                serde_json::to_value(value).unwrap(),
+                serde_json::Value::String(spelling.to_string())
+            );
+            assert_eq!(value.is_confirmed(), confirmed, "{value:?}");
+        }
+        assert_eq!(C::default(), C::Unmeasured);
+    }
+
+    #[test]
+    fn test_same_dns_name() {
+        assert!(same_dns_name("dst.example", "dst.example"));
+        assert!(same_dns_name("DST.Example", "dst.example."));
+        assert!(same_dns_name("dst.example.", "dst.example"));
+        assert!(!same_dns_name("dst.example", "other.example"));
+        assert!(!same_dns_name("dst.example", "sub.dst.example"));
+    }
+
+    /// The fact stays in the process: it is not in the serialized session,
+    /// and a decoded session reads it unmeasured.
+    #[test]
+    fn test_name_confirmation_is_not_serialized() {
+        let mut info = SessionInfo::default();
+        info.dst_domain = Some("dst.example".to_string());
+        info.dst_name_confirmation = NameConfirmation::Answered;
+
+        let json = serde_json::to_value(&info).unwrap();
+        assert!(json.get("dst_name_confirmation").is_none());
+        let from_json: SessionInfo = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            from_json.dst_name_confirmation,
+            NameConfirmation::Unmeasured
+        );
+        assert_eq!(from_json.dst_domain.as_deref(), Some("dst.example"));
+    }
+
     /// From no name, each source is recorded with its name, on both sides.
     #[test]
     fn test_a_first_name_is_recorded_with_its_source() {
@@ -1558,6 +1752,7 @@ mod tests {
                 whitelist_reason: None,
                 src_domain_type: DomainResolutionType::None,
                 dst_domain_type: DomainResolutionType::None,
+                dst_name_confirmation: Default::default(),
                 uid: format!("S{}", idx),
                 last_modified: Utc::now(),
             };
@@ -1757,6 +1952,7 @@ mod tests {
                 whitelist_reason: None,
                 src_domain_type: DomainResolutionType::None,
                 dst_domain_type: DomainResolutionType::None,
+                dst_name_confirmation: Default::default(),
                 uid: format!("E{}", idx),
                 last_modified: Utc::now(),
             };
@@ -1889,6 +2085,7 @@ mod tests {
             whitelist_reason: None,
             src_domain_type: DomainResolutionType::None,
             dst_domain_type: DomainResolutionType::None,
+            dst_name_confirmation: Default::default(),
             uid: "S1".to_string(),
             last_modified: Utc::now(),
         };
@@ -1950,6 +2147,7 @@ mod tests {
             whitelist_reason: Some("Reason for non-conforming".to_string()),
             src_domain_type: DomainResolutionType::None,
             dst_domain_type: DomainResolutionType::None,
+            dst_name_confirmation: Default::default(),
             uid: "S2".to_string(),
             last_modified: Utc::now(),
         };
@@ -2030,6 +2228,7 @@ mod tests {
             whitelist_reason: None,
             src_domain_type: DomainResolutionType::None,
             dst_domain_type: DomainResolutionType::None,
+            dst_name_confirmation: Default::default(),
             uid: "S3".to_string(),
             last_modified: Utc::now(),
         };
@@ -2126,6 +2325,7 @@ mod tests {
             whitelist_reason: None,
             src_domain_type: DomainResolutionType::None,
             dst_domain_type: DomainResolutionType::None,
+            dst_name_confirmation: Default::default(),
             uid: "S4".to_string(),
             last_modified: Utc::now(),
         };
