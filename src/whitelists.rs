@@ -8547,3 +8547,7 @@ mod merge_tests {
 #[cfg(test)]
 #[path = "whitelists_review_hf_tests.rs"]
 mod review_hf_tests;
+
+#[cfg(test)]
+#[path = "whitelists_replay_tests.rs"]
+mod replay_tests;
