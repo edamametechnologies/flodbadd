@@ -107,11 +107,15 @@ fn own_ips_of(interface: &FlodbaddInterface) -> HashSet<IpAddr> {
 }
 
 /// The platforms a live capture runs on (the module is compiled on these
-/// three only).
+/// three only). A build has its own platform's variant; the tests have all
+/// three, to read each platform's settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CapturePlatform {
+    #[cfg(any(test, target_os = "linux"))]
     Linux,
+    #[cfg(any(test, target_os = "macos"))]
     MacOs,
+    #[cfg(any(test, target_os = "windows"))]
     Windows,
 }
 
@@ -169,8 +173,12 @@ impl CaptureOpenSettings {
         // per-packet syscall storm in the measured CPU profiles, so they keep
         // immediate mode for the lowest-latency delivery.
         let (immediate_mode, buffer_size) = match platform {
+            #[cfg(any(test, target_os = "linux"))]
             CapturePlatform::Linux => (false, Some(8 * 1024 * 1024)),
-            CapturePlatform::MacOs | CapturePlatform::Windows => (true, None),
+            #[cfg(any(test, target_os = "macos"))]
+            CapturePlatform::MacOs => (true, None),
+            #[cfg(any(test, target_os = "windows"))]
+            CapturePlatform::Windows => (true, None),
         };
         // Packet timestamps.
         //
@@ -186,11 +194,15 @@ impl CaptureOpenSettings {
         // capture: `HostHighPrec` (`KeQuerySystemTimePrecise`), else
         // `HostLowPrec` (`KeQuerySystemTime`, a clock tick's resolution).
         let timestamp_types: &'static [pcap::TimestampType] = match platform {
+            #[cfg(any(test, target_os = "windows"))]
             CapturePlatform::Windows => &[
                 pcap::TimestampType::HostHighPrec,
                 pcap::TimestampType::HostLowPrec,
             ],
-            CapturePlatform::Linux | CapturePlatform::MacOs => &[],
+            #[cfg(any(test, target_os = "linux"))]
+            CapturePlatform::Linux => &[],
+            #[cfg(any(test, target_os = "macos"))]
+            CapturePlatform::MacOs => &[],
         };
         CaptureOpenSettings {
             immediate_mode,
