@@ -106,6 +106,251 @@ fn own_ips_of(interface: &FlodbaddInterface) -> HashSet<IpAddr> {
     ips
 }
 
+/// The platforms a live capture runs on (the module is compiled on these
+/// three only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CapturePlatform {
+    Linux,
+    MacOs,
+    Windows,
+}
+
+impl CapturePlatform {
+    fn current() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            CapturePlatform::Linux
+        }
+        #[cfg(target_os = "macos")]
+        {
+            CapturePlatform::MacOs
+        }
+        #[cfg(target_os = "windows")]
+        {
+            CapturePlatform::Windows
+        }
+    }
+}
+
+/// The settings a live capture is opened with. Every capture flodbadd opens
+/// goes through `FlodbaddCapture::open_live_capture` with the settings of the
+/// platform it runs on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CaptureOpenSettings {
+    /// Deliver each packet as soon as it is available instead of in batches.
+    immediate_mode: bool,
+    /// The capture buffer in bytes; `None` keeps the library's default.
+    buffer_size: Option<i32>,
+    promisc: bool,
+    /// The read timeout, which bounds delivery latency on a quiet link.
+    timeout_ms: i32,
+    /// The packet timestamp types to request, in order of preference: the
+    /// first one the library accepts is used. Empty keeps the driver's
+    /// default clock.
+    timestamp_types: &'static [pcap::TimestampType],
+}
+
+impl CaptureOpenSettings {
+    fn for_platform(platform: CapturePlatform) -> Self {
+        // Capture delivery mode.
+        //
+        // On Linux, immediate_mode(true) makes libpcap return from each
+        // read as soon as a single packet is available. Combined with the
+        // kernel coalescing TCP segments via GRO into large "super
+        // packets", a busy interface then drives one userspace wakeup +
+        // syscall per delivered packet, which shows up as sustained
+        // capture-thread CPU (observed at ~40% of a core on a Linux
+        // desktop host). Disabling immediate mode and giving the kernel an
+        // 8 MiB capture ring lets packets be delivered in batches; the
+        // 100ms read timeout still bounds delivery latency on quiet
+        // links, so session/DNS/L7 processing is unaffected.
+        //
+        // macOS (BPF) and Windows (Npcap) do not exhibit the same
+        // per-packet syscall storm in the measured CPU profiles, so they keep
+        // immediate mode for the lowest-latency delivery.
+        let (immediate_mode, buffer_size) = match platform {
+            CapturePlatform::Linux => (false, Some(8 * 1024 * 1024)),
+            CapturePlatform::MacOs | CapturePlatform::Windows => (true, None),
+        };
+        let timestamp_types: &'static [pcap::TimestampType] = match platform {
+            CapturePlatform::Linux | CapturePlatform::MacOs | CapturePlatform::Windows => &[],
+        };
+        CaptureOpenSettings {
+            immediate_mode,
+            buffer_size,
+            promisc: false,
+            timeout_ms: 100,
+            timestamp_types,
+        }
+    }
+
+    /// The same settings with no timestamp type requested.
+    fn with_driver_default_clock(self) -> Self {
+        CaptureOpenSettings {
+            timestamp_types: &[],
+            ..self
+        }
+    }
+}
+
+/// What became of the timestamp types a capture requested.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TimestampRequest {
+    /// None was requested: the driver's default clock.
+    NotRequested,
+    /// The library accepted this type.
+    Accepted(pcap::TimestampType),
+    /// The library refused every type requested: the driver's default clock.
+    Refused,
+    /// The library loaded has no call to set a type: the driver's default
+    /// clock.
+    Unavailable,
+}
+
+/// The calls the open path makes on an inactive capture. A trait so a test
+/// can record the calls each platform's settings make.
+trait InactiveCaptureSetup: Sized {
+    fn set_immediate_mode(self, on: bool) -> Self;
+    fn set_buffer_size(self, bytes: i32) -> Self;
+    fn set_promisc(self, on: bool) -> Self;
+    fn set_timeout(self, ms: i32) -> Self;
+    /// Requests a packet timestamp type. Returns libpcap's answer
+    /// (`pcap_set_tstamp_type`: 0 when accepted), or `None` when the library
+    /// loaded has no such call.
+    fn request_timestamp_type(&mut self, tstamp: pcap::TimestampType) -> Option<i32>;
+}
+
+impl InactiveCaptureSetup for Capture<pcap::Inactive> {
+    fn set_immediate_mode(self, on: bool) -> Self {
+        self.immediate_mode(on)
+    }
+
+    fn set_buffer_size(self, bytes: i32) -> Self {
+        self.buffer_size(bytes)
+    }
+
+    fn set_promisc(self, on: bool) -> Self {
+        self.promisc(on)
+    }
+
+    fn set_timeout(self, ms: i32) -> Self {
+        self.timeout(ms)
+    }
+
+    fn request_timestamp_type(&mut self, tstamp: pcap::TimestampType) -> Option<i32> {
+        // The crate's own setter discards libpcap's answer, and is compiled
+        // only when its build script found libpcap 1.2.1 or later, which on
+        // Windows depends on where the build host's `wpcap.dll` is.
+        libpcap_timestamps::set_tstamp_type(self.as_ptr().cast(), tstamp as i32)
+    }
+}
+
+/// Applies `settings` to an inactive capture, in the order the open path
+/// has always set them, then requests the timestamp types in their order of
+/// preference until one is accepted.
+fn configure_capture<C: InactiveCaptureSetup>(
+    cap: C,
+    settings: &CaptureOpenSettings,
+) -> (C, TimestampRequest) {
+    let mut cap = cap.set_immediate_mode(settings.immediate_mode);
+    if let Some(bytes) = settings.buffer_size {
+        cap = cap.set_buffer_size(bytes);
+    }
+    let mut cap = cap
+        .set_promisc(settings.promisc)
+        .set_timeout(settings.timeout_ms);
+    let mut request = TimestampRequest::NotRequested;
+    for &tstamp in settings.timestamp_types {
+        match cap.request_timestamp_type(tstamp) {
+            Some(0) => {
+                request = TimestampRequest::Accepted(tstamp);
+                break;
+            }
+            Some(_) => request = TimestampRequest::Refused,
+            None => {
+                request = TimestampRequest::Unavailable;
+                break;
+            }
+        }
+    }
+    (cap, request)
+}
+
+/// Logs, once per opened capture, the packet timestamp type it requested and
+/// the library's answer. Nothing is logged when no type was requested.
+fn log_capture_clock(interface: &str, settings: &CaptureOpenSettings, request: TimestampRequest) {
+    match request {
+        TimestampRequest::NotRequested => {}
+        TimestampRequest::Accepted(tstamp) => info!(
+            "Capture on {}: packet timestamp type {:?} requested and accepted",
+            interface, tstamp
+        ),
+        TimestampRequest::Refused => info!(
+            "Capture on {}: packet timestamp types {:?} requested and not offered by the driver; packet times keep the driver's default clock",
+            interface, settings.timestamp_types
+        ),
+        TimestampRequest::Unavailable => info!(
+            "Capture on {}: packet timestamp types {:?} requested, but the capture library cannot set one; packet times keep the driver's default clock",
+            interface, settings.timestamp_types
+        ),
+    }
+}
+
+/// Why a live capture did not open.
+#[derive(Debug)]
+enum CaptureOpenFailure {
+    /// The handle could not be created (`pcap_create`).
+    Create(pcap::Error),
+    /// The handle did not activate (`pcap_activate`), with what became of
+    /// the timestamp types it requested.
+    Activate(pcap::Error, TimestampRequest),
+}
+
+/// libpcap's `pcap_set_tstamp_type`, looked up in the `wpcap.dll` the process
+/// loaded rather than imported: a `wpcap.dll` older than libpcap 1.2 has no
+/// such call, and a missing import of the delay-loaded library stops the
+/// process at the call.
+#[cfg(target_os = "windows")]
+mod libpcap_timestamps {
+    use std::ffi::{c_int, c_void};
+    use windows::core::{s, w, PCSTR};
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+
+    /// The address of `name` in the loaded `wpcap.dll`, if both exist.
+    pub(super) fn wpcap_proc(name: PCSTR) -> Option<unsafe extern "system" fn() -> isize> {
+        // SAFETY: both calls take a NUL-terminated literal and only read the
+        // process's module list.
+        let module = unsafe { GetModuleHandleW(w!("wpcap.dll")) }.ok()?;
+        unsafe { GetProcAddress(module, name) }
+    }
+
+    pub(super) fn set_tstamp_type(handle: *mut c_void, tstamp: c_int) -> Option<c_int> {
+        type SetTstampType = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+        let proc = wpcap_proc(s!("pcap_set_tstamp_type"))?;
+        // SAFETY: the export has libpcap's signature, `int
+        // pcap_set_tstamp_type(pcap_t *, int)`, and `handle` is a live
+        // capture handle that is not yet activated.
+        let set: SetTstampType = unsafe { std::mem::transmute(proc) };
+        Some(unsafe { set(handle, tstamp) })
+    }
+}
+
+/// libpcap's `pcap_set_tstamp_type`, part of every libpcap since 1.2.
+#[cfg(not(target_os = "windows"))]
+mod libpcap_timestamps {
+    use std::ffi::{c_int, c_void};
+
+    extern "C" {
+        fn pcap_set_tstamp_type(handle: *mut c_void, tstamp: c_int) -> c_int;
+    }
+
+    pub(super) fn set_tstamp_type(handle: *mut c_void, tstamp: c_int) -> Option<c_int> {
+        // SAFETY: `handle` is a live capture handle that is not yet
+        // activated.
+        Some(unsafe { pcap_set_tstamp_type(handle, tstamp) })
+    }
+}
+
 pub struct FlodbaddCapture {
     interfaces: Arc<CustomRwLock<FlodbaddInterfaces>>,
     capture_task_handles: Arc<CustomDashMap<String, TaskHandle>>,
@@ -1470,6 +1715,20 @@ impl FlodbaddCapture {
         }
     }
 
+    /// Opens a live capture on `device` with `settings`: the one place
+    /// flodbadd opens a capture. Returns the active handle and what became of
+    /// the timestamp types it requested.
+    fn open_live_capture(
+        device: &pcap::Device,
+        settings: &CaptureOpenSettings,
+    ) -> std::result::Result<(Capture<pcap::Active>, TimestampRequest), CaptureOpenFailure> {
+        let cap = Capture::from_device(device.clone()).map_err(CaptureOpenFailure::Create)?;
+        let (cap, timestamps) = configure_capture(cap, settings);
+        cap.open()
+            .map(|cap| (cap, timestamps))
+            .map_err(|e| CaptureOpenFailure::Activate(e, timestamps))
+    }
+
     async fn start_capture_task_for_device(
         &self,
         device: &pcap::Device,
@@ -1501,9 +1760,27 @@ impl FlodbaddCapture {
 
         // Spawn the capture task
         let handle = tokio::spawn(async move {
-            let mut cap = match Capture::from_device(device_clone.clone()) {
-                Ok(cap) => cap,
-                Err(e) => {
+            let mut settings = CaptureOpenSettings::for_platform(CapturePlatform::current());
+            let mut opened = Self::open_live_capture(&device_clone, &settings);
+            if let Err(CaptureOpenFailure::Activate(e, TimestampRequest::Accepted(tstamp))) =
+                &opened
+            {
+                // libpcap fails the whole activation when the driver does not
+                // take a timestamp type it listed: the capture opens again on
+                // the driver's default clock rather than not at all.
+                warn!(
+                    "Capture on {} did not open with timestamp type {:?} ({}); opening it on the driver's default clock",
+                    interface_name_clone, tstamp, e
+                );
+                settings = settings.with_driver_default_clock();
+                opened = Self::open_live_capture(&device_clone, &settings);
+            }
+            let mut cap = match opened {
+                Ok((cap, timestamps)) => {
+                    log_capture_clock(&interface_name_clone, &settings, timestamps);
+                    cap
+                }
+                Err(failure) => {
                     // Gather diagnostics about the selected device and environment
                     let device_name = device_clone.name.clone();
                     let addr_list: Vec<String> = device_clone
@@ -1523,75 +1800,24 @@ impl FlodbaddCapture {
                     // upstream: the interface addresses and the device list
                     // identify the host and change with the network, so
                     // they go in the warning after it.
-                    error!("Failed to create capture on device: {}", e);
-                    warn!(
-                        "Capture creation failed (debug={:?}); device='{}', interface='{}', addresses={:?}, planned_settings={{immediate_mode=(linux:false,other:true), promisc=false, timeout_ms=100}}, available_devices={:?}",
-                        e,
-                        device_name,
-                        interface_name_clone,
-                        addr_list,
-                        available_devices
-                    );
-
-                    return;
-                }
-            };
-
-            // Capture delivery mode.
-            //
-            // On Linux, immediate_mode(true) makes libpcap return from each
-            // read as soon as a single packet is available. Combined with the
-            // kernel coalescing TCP segments via GRO into large "super
-            // packets", a busy interface then drives one userspace wakeup +
-            // syscall per delivered packet, which shows up as sustained
-            // capture-thread CPU (observed at ~40% of a core on a Linux
-            // desktop host). Disabling immediate mode and giving the kernel an
-            // 8 MiB capture ring lets packets be delivered in batches; the
-            // 100ms read timeout below still bounds delivery latency on quiet
-            // links, so session/DNS/L7 processing is unaffected.
-            //
-            // macOS (BPF) and Windows (Npcap) do not exhibit the same
-            // per-packet syscall storm in the measured CPU profiles, so they keep
-            // immediate mode for the lowest-latency delivery.
-            #[cfg(target_os = "linux")]
-            {
-                cap = cap.immediate_mode(false).buffer_size(8 * 1024 * 1024);
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                cap = cap.immediate_mode(true);
-            }
-
-            // Open the capture
-            // Type is changing from Inactive to Active, we need a let
-            let mut cap = match cap.promisc(false).timeout(100).open() {
-                // Reduced timeout to 100ms
-                Ok(cap) => cap,
-                Err(e) => {
-                    // Gather diagnostics to help understand why opening failed
-                    let device_name = device_clone.name.clone();
-                    let addr_list: Vec<String> = device_clone
-                        .addresses
-                        .iter()
-                        .map(|a| a.addr.to_string())
-                        .collect();
-                    let available_devices = match pcap::Device::list() {
-                        Ok(list) => list.into_iter().map(|d| d.name).collect::<Vec<_>>(),
-                        Err(le) => {
-                            warn!("Failed to list pcap devices for diagnostics: {}", le);
-                            Vec::new()
+                    let (stage, e) = match &failure {
+                        CaptureOpenFailure::Create(e) => {
+                            error!("Failed to create capture on device: {}", e);
+                            ("creation", e)
+                        }
+                        CaptureOpenFailure::Activate(e, _) => {
+                            error!("Failed to open pcap capture: {}", e);
+                            ("open", e)
                         }
                     };
-
-                    // As above: the addresses and the device list go in the
-                    // warning, not in the error line.
-                    error!("Failed to open pcap capture: {}", e);
                     warn!(
-                        "Pcap capture open failed (debug={:?}); device='{}', interface='{}', addresses={:?}, settings={{immediate_mode=(linux:false,other:true), promisc=false, timeout_ms=100}}, available_devices={:?}",
+                        "Pcap capture {} failed (debug={:?}); device='{}', interface='{}', addresses={:?}, settings={:?}, available_devices={:?}",
+                        stage,
                         e,
                         device_name,
                         interface_name_clone,
                         addr_list,
+                        settings,
                         available_devices
                     );
 
@@ -7741,5 +7967,474 @@ mod tests {
         assert_eq!(outcome, CaptureRestart::NoInterfaces);
         assert!(!outcome.restarted());
         assert!(capture.capture_task_handles.contains_key("en0"));
+    }
+}
+
+/// The calls each platform's open settings make on an inactive capture.
+#[cfg(test)]
+mod capture_open_settings_tests {
+    use super::*;
+    use pcap::TimestampType;
+
+    /// libpcap's answer to a timestamp type the handle does not offer
+    /// (`PCAP_WARNING_TSTAMP_TYPE_NOTSUP`).
+    const TSTAMP_TYPE_NOT_SUPPORTED: i32 = 3;
+
+    /// An inactive capture that records the calls made on it and answers
+    /// timestamp requests like a driver offering `offered`.
+    #[derive(Debug, Default)]
+    struct RecordedSetup {
+        calls: Vec<String>,
+        offered: Vec<TimestampType>,
+        /// The library has no call to set a type.
+        no_setter: bool,
+    }
+
+    impl RecordedSetup {
+        fn offering(offered: &[TimestampType]) -> Self {
+            RecordedSetup {
+                offered: offered.to_vec(),
+                ..RecordedSetup::default()
+            }
+        }
+    }
+
+    impl InactiveCaptureSetup for RecordedSetup {
+        fn set_immediate_mode(mut self, on: bool) -> Self {
+            self.calls.push(format!("immediate_mode={on}"));
+            self
+        }
+
+        fn set_buffer_size(mut self, bytes: i32) -> Self {
+            self.calls.push(format!("buffer_size={bytes}"));
+            self
+        }
+
+        fn set_promisc(mut self, on: bool) -> Self {
+            self.calls.push(format!("promisc={on}"));
+            self
+        }
+
+        fn set_timeout(mut self, ms: i32) -> Self {
+            self.calls.push(format!("timeout_ms={ms}"));
+            self
+        }
+
+        fn request_timestamp_type(&mut self, tstamp: TimestampType) -> Option<i32> {
+            self.calls.push(format!("tstamp_type={tstamp:?}"));
+            if self.no_setter {
+                return None;
+            }
+            Some(if self.offered.contains(&tstamp) {
+                0
+            } else {
+                TSTAMP_TYPE_NOT_SUPPORTED
+            })
+        }
+    }
+
+    fn configured(
+        platform: CapturePlatform,
+        setup: RecordedSetup,
+    ) -> (Vec<String>, TimestampRequest) {
+        let settings = CaptureOpenSettings::for_platform(platform);
+        let (setup, request) = configure_capture(setup, &settings);
+        (setup.calls, request)
+    }
+
+    #[test]
+    fn linux_and_macos_open_with_the_driver_clock() {
+        let all = [
+            TimestampType::Host,
+            TimestampType::HostLowPrec,
+            TimestampType::HostHighPrec,
+        ];
+        assert_eq!(
+            configured(CapturePlatform::Linux, RecordedSetup::offering(&all)),
+            (
+                vec![
+                    "immediate_mode=false".to_string(),
+                    "buffer_size=8388608".to_string(),
+                    "promisc=false".to_string(),
+                    "timeout_ms=100".to_string(),
+                ],
+                TimestampRequest::NotRequested
+            )
+        );
+        assert_eq!(
+            configured(CapturePlatform::MacOs, RecordedSetup::offering(&all)),
+            (
+                vec![
+                    "immediate_mode=true".to_string(),
+                    "promisc=false".to_string(),
+                    "timeout_ms=100".to_string(),
+                ],
+                TimestampRequest::NotRequested
+            )
+        );
+    }
+
+    #[test]
+    fn requested_types_are_tried_in_order_until_one_is_accepted() {
+        let settings = CaptureOpenSettings {
+            timestamp_types: &[TimestampType::HostHighPrec, TimestampType::HostLowPrec],
+            ..CaptureOpenSettings::for_platform(CapturePlatform::MacOs)
+        };
+        let tstamp_calls = |setup: &RecordedSetup| -> Vec<String> {
+            setup
+                .calls
+                .iter()
+                .filter(|call| call.starts_with("tstamp_type="))
+                .cloned()
+                .collect()
+        };
+
+        let (setup, request) = configure_capture(
+            RecordedSetup::offering(&[TimestampType::HostHighPrec, TimestampType::HostLowPrec]),
+            &settings,
+        );
+        assert_eq!(
+            request,
+            TimestampRequest::Accepted(TimestampType::HostHighPrec)
+        );
+        assert_eq!(tstamp_calls(&setup), vec!["tstamp_type=HostHighPrec"]);
+
+        let (setup, request) = configure_capture(
+            RecordedSetup::offering(&[TimestampType::HostLowPrec]),
+            &settings,
+        );
+        assert_eq!(
+            request,
+            TimestampRequest::Accepted(TimestampType::HostLowPrec)
+        );
+        assert_eq!(
+            tstamp_calls(&setup),
+            vec!["tstamp_type=HostHighPrec", "tstamp_type=HostLowPrec"]
+        );
+
+        // A driver that offers only its own clock refuses both.
+        let (setup, request) =
+            configure_capture(RecordedSetup::offering(&[TimestampType::Host]), &settings);
+        assert_eq!(request, TimestampRequest::Refused);
+        assert_eq!(
+            tstamp_calls(&setup),
+            vec!["tstamp_type=HostHighPrec", "tstamp_type=HostLowPrec"]
+        );
+
+        // A library without the call is asked once.
+        let (setup, request) = configure_capture(
+            RecordedSetup {
+                no_setter: true,
+                ..RecordedSetup::default()
+            },
+            &settings,
+        );
+        assert_eq!(request, TimestampRequest::Unavailable);
+        assert_eq!(tstamp_calls(&setup), vec!["tstamp_type=HostHighPrec"]);
+
+        // The retry after a failed activation requests nothing.
+        let (setup, request) = configure_capture(
+            RecordedSetup::offering(&[TimestampType::HostHighPrec]),
+            &settings.with_driver_default_clock(),
+        );
+        assert_eq!(request, TimestampRequest::NotRequested);
+        assert!(tstamp_calls(&setup).is_empty());
+    }
+
+    #[test]
+    fn the_current_platform_is_the_target_os() {
+        let expected = if cfg!(target_os = "windows") {
+            CapturePlatform::Windows
+        } else if cfg!(target_os = "macos") {
+            CapturePlatform::MacOs
+        } else {
+            CapturePlatform::Linux
+        };
+        assert_eq!(CapturePlatform::current(), expected);
+    }
+}
+
+/// How far a live capture's packet clock is from the system clock on
+/// Windows, under the open settings production uses and under each
+/// timestamp type the driver can be asked for. Needs an elevated shell,
+/// Npcap, and a public host reachable over TCP
+/// (`FLODBADD_CAPTURE_CLOCK_TARGET`, `1.1.1.1:443` by default):
+///
+/// `cargo test --features packetcapture,asyncpacketcapture --lib -- --ignored --nocapture --test-threads=1 windows_capture_clock`
+#[cfg(all(test, target_os = "windows"))]
+mod windows_capture_clock_tests {
+    use super::*;
+    use pcap::TimestampType;
+    use std::ffi::{c_char, c_int, c_void, CStr};
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::{Duration as StdDuration, SystemTime, UNIX_EPOCH};
+    use windows::core::s;
+
+    /// Connections made per timestamp type.
+    const CONNECTIONS: usize = 10;
+
+    fn micros(t: SystemTime) -> i64 {
+        t.duration_since(UNIX_EPOCH)
+            .expect("after 1970")
+            .as_micros() as i64
+    }
+
+    fn tstamp_name(value: c_int) -> String {
+        match value {
+            0 => "host".to_string(),
+            1 => "host_lowprec".to_string(),
+            2 => "host_hiprec".to_string(),
+            3 => "adapter".to_string(),
+            4 => "adapter_unsynced".to_string(),
+            5 => "host_hiprec_unsynced".to_string(),
+            other => format!("type {other}"),
+        }
+    }
+
+    /// `pcap_lib_version()` of the loaded `wpcap.dll`.
+    fn wpcap_version() -> Option<String> {
+        type LibVersion = unsafe extern "C" fn() -> *const c_char;
+        let proc = libpcap_timestamps::wpcap_proc(s!("pcap_lib_version"))?;
+        let version: LibVersion = unsafe { std::mem::transmute(proc) };
+        let text = unsafe { CStr::from_ptr(version()) };
+        Some(text.to_string_lossy().into_owned())
+    }
+
+    /// The timestamp types the driver offers on `device`
+    /// (`pcap_list_tstamp_types` on a created handle).
+    fn offered_types(device: &pcap::Device) -> Option<Vec<c_int>> {
+        type ListTypes = unsafe extern "C" fn(*mut c_void, *mut *mut c_int) -> c_int;
+        type FreeTypes = unsafe extern "C" fn(*mut c_int);
+        let cap = Capture::from_device(device.clone()).ok()?;
+        let list: ListTypes = unsafe {
+            std::mem::transmute(libpcap_timestamps::wpcap_proc(s!(
+                "pcap_list_tstamp_types"
+            ))?)
+        };
+        let free: FreeTypes = unsafe {
+            std::mem::transmute(libpcap_timestamps::wpcap_proc(s!(
+                "pcap_free_tstamp_types"
+            ))?)
+        };
+        let mut types: *mut c_int = std::ptr::null_mut();
+        let count = unsafe { list(cap.as_ptr().cast(), &mut types) };
+        if count < 0 || types.is_null() {
+            return None;
+        }
+        let values = unsafe { std::slice::from_raw_parts(types, count as usize) }.to_vec();
+        unsafe { free(types) };
+        Some(values)
+    }
+
+    /// The source port of a packet if it is a SYN without ACK.
+    fn syn_source_port(data: &[u8]) -> Option<u16> {
+        match parse_packet_pcap(data, Utc::now())? {
+            ParsedPacket::SessionPacket(packet) => {
+                let flags = packet.flags?;
+                (flags & pnet_packet::tcp::TcpFlags::SYN != 0
+                    && flags & pnet_packet::tcp::TcpFlags::ACK == 0)
+                    .then_some(packet.session.src_port)
+            }
+            _ => None,
+        }
+    }
+
+    struct ClockReading {
+        label: &'static str,
+        request: TimestampRequest,
+        /// Per connection: the SYN's capture timestamp minus the system time
+        /// read just before `connect`, in microseconds.
+        offsets_us: Vec<i64>,
+        /// Per connection: how long `connect` took, in microseconds.
+        connect_us: Vec<i64>,
+        /// Every captured timestamp of the target's traffic, in order.
+        stamps_us: Vec<i64>,
+    }
+
+    impl ClockReading {
+        fn summary(&self) -> String {
+            let mut offsets = self.offsets_us.clone();
+            offsets.sort_unstable();
+            let mut connect = self.connect_us.clone();
+            connect.sort_unstable();
+            let ms = |us: i64| us as f64 / 1000.0;
+            let mut distinct = self.stamps_us.clone();
+            distinct.dedup();
+            let min_step = self
+                .stamps_us
+                .windows(2)
+                .map(|pair| pair[1] - pair[0])
+                .filter(|step| *step > 0)
+                .min();
+            let backwards = self
+                .stamps_us
+                .windows(2)
+                .filter(|pair| pair[1] < pair[0])
+                .count();
+            format!(
+                "{:<14} request={:?} syn_minus_system_ms min/median/max={:.3}/{:.3}/{:.3} connect_ms median={:.3} packets={} distinct_stamps={} min_positive_step_us={} steps_backwards={}",
+                self.label,
+                self.request,
+                ms(offsets[0]),
+                ms(offsets[offsets.len() / 2]),
+                ms(offsets[offsets.len() - 1]),
+                ms(connect[connect.len() / 2]),
+                self.stamps_us.len(),
+                distinct.len(),
+                min_step.map_or("-".to_string(), |step| step.to_string()),
+                backwards
+            )
+        }
+
+        fn max_abs_offset_us(&self) -> i64 {
+            self.offsets_us
+                .iter()
+                .map(|offset| offset.abs())
+                .max()
+                .unwrap_or(i64::MAX)
+        }
+    }
+
+    fn read_clock(
+        label: &'static str,
+        device: &pcap::Device,
+        settings: &CaptureOpenSettings,
+        target: SocketAddr,
+    ) -> ClockReading {
+        let (mut cap, request) = FlodbaddCapture::open_live_capture(device, settings)
+            .unwrap_or_else(|failure| panic!("{label}: capture did not open: {failure:?}"));
+        cap.filter(
+            &format!("tcp and host {} and port {}", target.ip(), target.port()),
+            true,
+        )
+        .expect("filter compiles");
+
+        let mut reading = ClockReading {
+            label,
+            request,
+            offsets_us: Vec::new(),
+            connect_us: Vec::new(),
+            stamps_us: Vec::new(),
+        };
+        for _ in 0..CONNECTIONS {
+            let requested = SystemTime::now();
+            let stream = TcpStream::connect_timeout(&target, StdDuration::from_secs(5))
+                .unwrap_or_else(|e| panic!("{label}: {target} unreachable: {e}"));
+            let connected = SystemTime::now();
+            let local_port = stream.local_addr().expect("local address").port();
+            drop(stream);
+
+            let deadline = std::time::Instant::now() + StdDuration::from_secs(3);
+            let mut syn_stamp = None;
+            while std::time::Instant::now() < deadline {
+                match cap.next_packet() {
+                    Ok(packet) => {
+                        let stamp = packet.header.ts.tv_sec as i64 * 1_000_000
+                            + packet.header.ts.tv_usec as i64;
+                        reading.stamps_us.push(stamp);
+                        if syn_stamp.is_none() && syn_source_port(packet.data) == Some(local_port) {
+                            syn_stamp = Some(stamp);
+                        }
+                    }
+                    Err(pcap::Error::TimeoutExpired) => {
+                        if syn_stamp.is_some() {
+                            break;
+                        }
+                    }
+                    Err(e) => panic!("{label}: capture read failed: {e}"),
+                }
+            }
+            let syn_stamp = syn_stamp.unwrap_or_else(|| {
+                panic!("{label}: the SYN of port {local_port} was not captured")
+            });
+            reading.offsets_us.push(syn_stamp - micros(requested));
+            reading
+                .connect_us
+                .push(micros(connected) - micros(requested));
+            std::thread::sleep(StdDuration::from_millis(50));
+        }
+        reading
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn windows_capture_clock_follows_the_system_clock_under_the_production_open_settings() {
+        let target: SocketAddr = std::env::var("FLODBADD_CAPTURE_CLOCK_TARGET")
+            .unwrap_or_else(|_| "1.1.1.1:443".to_string())
+            .parse()
+            .expect("FLODBADD_CAPTURE_CLOCK_TARGET is ip:port");
+        let interface = get_default_interface().expect("an interface carries the default route");
+        let device = FlodbaddCapture::get_device_from_interface(&interface)
+            .await
+            .expect("the default route's interface has an Npcap device");
+
+        let offered = offered_types(&device);
+        println!(
+            "library: {}",
+            wpcap_version().unwrap_or_else(|| "unknown".to_string())
+        );
+        println!("device: {} ({:?})", device.name, device.desc);
+        println!(
+            "offered timestamp types: {}",
+            offered
+                .as_ref()
+                .map_or("pcap_list_tstamp_types unavailable".to_string(), |types| {
+                    types
+                        .iter()
+                        .map(|value| tstamp_name(*value))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+        );
+
+        let production = CaptureOpenSettings::for_platform(CapturePlatform::current());
+        let variants: [(&'static str, CaptureOpenSettings); 5] = [
+            ("production", production),
+            ("default", production.with_driver_default_clock()),
+            (
+                "host",
+                CaptureOpenSettings {
+                    timestamp_types: &[TimestampType::Host],
+                    ..production
+                },
+            ),
+            (
+                "host_lowprec",
+                CaptureOpenSettings {
+                    timestamp_types: &[TimestampType::HostLowPrec],
+                    ..production
+                },
+            ),
+            (
+                "host_hiprec",
+                CaptureOpenSettings {
+                    timestamp_types: &[TimestampType::HostHighPrec],
+                    ..production
+                },
+            ),
+        ];
+        let readings: Vec<ClockReading> = variants
+            .iter()
+            .map(|(label, settings)| read_clock(label, &device, settings, target))
+            .collect();
+        for reading in &readings {
+            println!("{}", reading.summary());
+        }
+
+        let production = &readings[0];
+        assert!(
+            matches!(
+                production.request,
+                TimestampRequest::Accepted(TimestampType::HostHighPrec)
+                    | TimestampRequest::Accepted(TimestampType::HostLowPrec)
+            ),
+            "the production settings open with a clock synchronized with the system clock, got {:?}",
+            production.request
+        );
+        assert!(
+            production.max_abs_offset_us() < 1_000_000,
+            "the packet clock is within 1 s of the system clock under the production settings: {}",
+            production.summary()
+        );
     }
 }
