@@ -165,8 +165,13 @@ fn builtin_owner_entry_still_covers_a_destination_without_a_name() {
         Some(GITHUB),
         None,
     );
-    let unnamed_cloudflare_posture =
-        session(None, "104.16.1.1", 443, Some(CLOUDFLARE), Some("edamame_posture"));
+    let unnamed_cloudflare_posture = session(
+        None,
+        "104.16.1.1",
+        443,
+        Some(CLOUDFLARE),
+        Some("edamame_posture"),
+    );
     for list in ["github", "github_macos", "github_ubuntu", "github_windows"] {
         for s in [&unnamed_microsoft, &unnamed_github, &reverse_named_github] {
             assert!(
@@ -178,7 +183,11 @@ fn builtin_owner_entry_still_covers_a_destination_without_a_name() {
         }
     }
     for list in ALL_LISTS {
-        assert!(conforms(&model, list, &unnamed_cloudflare_posture), "{}", list);
+        assert!(
+            conforms(&model, list, &unnamed_cloudflare_posture),
+            "{}",
+            list
+        );
     }
     assert!(conforms(
         &model,
@@ -300,7 +309,10 @@ fn github_windows_covers_its_runner_endpoints() {
         .iter()
         .find(|list| list.name == "github_windows")
         .expect("github_windows is defined");
-    assert!(!own.endpoints.is_empty(), "github_windows has endpoints of its own");
+    assert!(
+        !own.endpoints.is_empty(),
+        "github_windows has endpoints of its own"
+    );
     assert_eq!(own.extends.as_deref(), Some(&["github".to_string()][..]));
 
     let akamai = Some((16625, "AKAMAI-AS"));
@@ -327,7 +339,13 @@ fn github_windows_covers_its_runner_endpoints() {
             Some(GITHUB),
             Some("hosted-compute-agent"),
         ),
-        session(None, "140.82.113.22", 443, Some(GITHUB), Some("Runner.Worker.exe")),
+        session(
+            None,
+            "140.82.113.22",
+            443,
+            Some(GITHUB),
+            Some("Runner.Worker.exe"),
+        ),
         // The image's own services.
         session(
             Some("fe2cr.update.microsoft.com"),
@@ -364,7 +382,13 @@ fn github_windows_covers_its_runner_endpoints() {
             akamai,
             Some("svchost.exe"),
         ),
-        session(Some("ocsp.digicert.com"), "104.16.2.2", 80, Some(CLOUDFLARE), None),
+        session(
+            Some("ocsp.digicert.com"),
+            "104.16.2.2",
+            80,
+            Some(CLOUDFLARE),
+            None,
+        ),
         // EDAMAME's own traffic.
         session(
             Some("backend-score-prod.edamame.tech"),
