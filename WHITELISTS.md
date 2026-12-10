@@ -284,20 +284,22 @@ one entry. The learning paths call it after factorizing:
 - **Families already learned** are read again under the policy in force: a
   learned family it would not form (no family at its label, or `<chars>`
   where only digits may vary) is dropped
-  (`Whitelists::drop_disallowed_families`). `Whitelists::augment_with_sessions`
-  drops it before matching the sessions, so the names of it the run meets do
-  not conform and are learned again under the policy, in the same run, and
-  reported as new. A dropped family whose names the run does not meet is
-  only removed: nothing is reported new for it, so a caller that counts runs
-  without change compares the endpoints it stored with the result. A family a
-  person wrote is kept, and without a policy no family is dropped. A list that
-  is only enforced is never augmented: a narrower policy reaches it when it is
-  learned again. `FlodbaddCapture::augment_custom_whitelists*` learns from the
-  live list's exceptions instead: there a dropped family's names still
-  conform to the live list in the dropping run, so they are not learned in
-  it; they come back as exceptions and are learned one run later. Its
-  percentage of changes is read against the live list and counts no
-  removal.
+  (`Whitelists::drop_disallowed_families`). Both augments,
+  `Whitelists::augment_with_sessions` and
+  `FlodbaddCapture::augment_custom_whitelists*`, drop it before matching the
+  sessions, in one shared step, so the names of it the run meets do not
+  conform and are learned again under the policy, in the same run, and
+  reported as new (in `added`, and in the capture's percentage of changes,
+  which is read against the loaded list as the policy reads it). A dropped
+  family whose names the run does not meet is only removed: nothing is
+  reported new for it, so a caller that counts runs without change compares
+  the endpoints it stored with the result. A family a person wrote is kept,
+  and without a policy no family is dropped. A list that is only enforced is
+  never augmented: a narrower policy reaches it when it is learned again. The
+  capture's augment matches every egress session the capture holds, those its
+  own evaluation has not reached yet included, not only the live list's
+  exceptions, against the whitelist it enforces; none while it enforces none
+  (an empty name with the built-in lists loaded).
 - **The family entry** keeps the members' ports and protocol, the union of
   their stand-in addresses, the AS fields they all agree on, and a description
   naming the pattern and its member count (`Learned family <pattern> from <n>

@@ -1237,23 +1237,14 @@ impl Whitelists {
         // not form is dropped before the sessions are matched, so this run's
         // sessions under it do not conform, are learned under the policy and
         // are reported in `added`.
-        let mut kept = base.clone();
-        for info in kept
-            .whitelists
-            .iter_mut()
-            .filter(|info| info.name == CUSTOM_WHITELIST_NAME)
-        {
-            *info = Whitelists::drop_disallowed_families(info, ownership);
-        }
-        let base_model = Whitelists::new_from_json(kept.clone());
-        let mut evaluated = 0usize;
-        let mut non_conforming: Vec<SessionInfo> = Vec::new();
-        for session in sessions.iter().filter(|s| is_egress_session(s)) {
-            evaluated += 1;
-            if !base_model.match_session(CUSTOM_WHITELIST_NAME, session).0 {
-                non_conforming.push(session.clone());
-            }
-        }
+        let read = ReadUnderPolicy::new(base, CUSTOM_WHITELIST_NAME, ownership);
+        let evaluated = sessions.iter().filter(|s| is_egress_session(s)).count();
+        let non_conforming: Vec<SessionInfo> = sessions
+            .iter()
+            .filter(|s| !read.covers(s))
+            .cloned()
+            .collect();
+        let kept = read.kept;
 
         let learned = Whitelists::new_from_sessions(&non_conforming);
         let learned_endpoints = learned
@@ -2416,6 +2407,58 @@ fn family_endpoint(
     FoldedFamily {
         sources: cluster.sources,
         endpoint,
+    }
+}
+
+/// A whitelist read under the policy in force, the learning paths' first
+/// step ([`Whitelists::augment_with_sessions`] and the capture's augment):
+/// a learned family of `custom_whitelist` that the policy would not form is
+/// dropped ([`Whitelists::drop_disallowed_families`]), and sessions are then
+/// matched against the whitelist `whitelist_name` of what is left (with its
+/// `extends` chain). A session under a dropped family therefore does not
+/// conform, and the run that drops the family learns its names under the
+/// policy. A whitelist that is not defined conforms nothing.
+pub(crate) struct ReadUnderPolicy {
+    /// `base` without the learned families of `custom_whitelist` the policy
+    /// in force would not form.
+    pub(crate) kept: WhitelistsJSON,
+    whitelist_name: String,
+    /// The endpoints of `whitelist_name` in `kept`, flattened once for every
+    /// session (see [`Whitelists::match_session`]).
+    endpoints: Result<Vec<WhitelistEndpoint>>,
+}
+
+impl ReadUnderPolicy {
+    pub(crate) fn new(
+        base: &WhitelistsJSON,
+        whitelist_name: &str,
+        ownership: Option<&HostOwnership>,
+    ) -> Self {
+        let mut kept = base.clone();
+        for info in kept
+            .whitelists
+            .iter_mut()
+            .filter(|info| info.name == CUSTOM_WHITELIST_NAME)
+        {
+            *info = Whitelists::drop_disallowed_families(info, ownership);
+        }
+        let endpoints = Whitelists::new_from_json(kept.clone())
+            .get_all_endpoints(whitelist_name, &mut HashSet::new());
+        ReadUnderPolicy {
+            kept,
+            whitelist_name: whitelist_name.to_string(),
+            endpoints,
+        }
+    }
+
+    /// Whether the whitelist read under the policy covers `session`: a
+    /// session that is not egress is not judged ([`is_egress_session`]), an
+    /// egress session is covered when it conforms.
+    pub(crate) fn covers(&self, session: &SessionInfo) -> bool {
+        !is_egress_session(session)
+            || self.endpoints.as_ref().map_or(false, |endpoints| {
+                match_endpoints(&self.whitelist_name, endpoints, &SessionFields::of(session)).0
+            })
     }
 }
 
