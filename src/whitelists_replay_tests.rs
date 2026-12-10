@@ -89,7 +89,10 @@ fn replay_list(
     model: &Whitelists,
     name: &str,
     sessions: &[SessionInfo],
-) -> (Vec<WhitelistEndpoint>, Vec<(bool, Option<String>, Vec<usize>)>) {
+) -> (
+    Vec<WhitelistEndpoint>,
+    Vec<(bool, Option<String>, Vec<usize>)>,
+) {
     let entries = model
         .get_all_endpoints(name, &mut HashSet::new())
         .unwrap_or_else(|e| panic!("whitelist {:?} cannot be flattened: {}", name, e));
@@ -180,7 +183,10 @@ fn replay_recorded_sessions_against_two_whitelist_files() {
             .zip(new_results)
             .enumerate()
             .map(
-                |(index, ((old_conforms, _, old_covering), (new_conforms, new_reason, new_covering)))| {
+                |(
+                    index,
+                    ((old_conforms, _, old_covering), (new_conforms, new_reason, new_covering)),
+                )| {
                     serde_json::json!({
                         "index": index,
                         "old": old_conforms,
