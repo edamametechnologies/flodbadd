@@ -8551,3 +8551,7 @@ mod review_hf_tests;
 #[cfg(test)]
 #[path = "whitelists_replay_tests.rs"]
 mod replay_tests;
+
+#[cfg(test)]
+#[path = "whitelists_builtin_tests.rs"]
+mod builtin_tests;
