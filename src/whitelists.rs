@@ -1,7 +1,9 @@
 use crate::dns_patterns::is_reverse_dns_pattern;
 use crate::sessions::{Session, SessionInfo, WhitelistState};
+use crate::shared_infrastructure_db::shared_infrastructure_json;
 use crate::whitelists_db::whitelists_json;
 use anyhow::{anyhow, Context, Result};
+use arc_swap::ArcSwap;
 use chrono;
 use chrono::{DateTime, Utc};
 use dashmap::DashSet;
@@ -36,40 +38,171 @@ const WHITELISTS_FILE_NAME: &str = "whitelists-db.json";
 /// loaded under.
 pub const CUSTOM_WHITELIST_NAME: &str = "custom_whitelist";
 
-/// AS owners whose addresses are shared by many tenants: CDNs and the cloud
-/// front ends (object storage, load balancers, edge caches). An address there
-/// names the provider, not the destination: gist.githubusercontent.com and
+/// File name of the published shared-infrastructure owners.
+const SHARED_INFRASTRUCTURE_FILE_NAME: &str = "shared-infrastructure-db.json";
+
+/// The published shared-infrastructure owners
+/// (`shared-infrastructure-db.json`): keywords of the AS owners whose
+/// addresses are shared by many tenants, CDNs and the cloud front ends (object
+/// storage, load balancers, edge caches). An address there names the
+/// provider, not the destination: gist.githubusercontent.com and
 /// raw.githubusercontent.com answer on the same Fastly addresses, and any
 /// customer's S3 bucket, Azure storage account or Cloudflare site sits behind
-/// the provider's front-end addresses. Matched case-insensitively as a
-/// substring of the MaxMind AS owner.
-const SHARED_INFRASTRUCTURE_OWNERS: &[&str] = &[
-    "akamai",
-    "amazon",
-    "aws",
-    "azure",
-    "cdn",
-    "cloudflare",
-    "cloudfront",
-    "edgecast",
-    "fastly",
-    "google",
-    "highwinds",
-    "imperva",
-    "incapsula",
-    "limelight",
-    "microsoft",
-    "stackpath",
-];
+/// the provider's front-end addresses. Every whitelist reads them, a custom
+/// one included (see [`is_shared_infrastructure_owner`]).
+///
+/// A file of its own rather than a field of `whitelists-db.json`:
+/// [`WhitelistsJSON`] refuses unknown fields, in this build and in every
+/// earlier one, so a new field there would make the builds that do not know
+/// it refuse every later update of the lists. This struct reads past the
+/// fields it does not know, so the published file can gain one; no field has
+/// a default, the published file carries them all.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct SharedInfrastructureJSON {
+    pub date: String,
+    pub signature: String,
+    /// Owner keywords, each matched case-insensitively as a substring of the
+    /// AS owner (MaxMind's organization name); see
+    /// [`shared_infrastructure_from_published_json`].
+    pub shared_infrastructure_owners: Vec<String>,
+}
 
-/// Whether an AS owner runs shared infrastructure (see
-/// [`SHARED_INFRASTRUCTURE_OWNERS`]): an address in it does not identify a
+impl CloudSignature for SharedInfrastructureJSON {
+    fn get_signature(&self) -> String {
+        self.signature.clone()
+    }
+    fn set_signature(&mut self, signature: String) {
+        self.signature = signature;
+    }
+}
+
+/// Parses a published `shared-infrastructure-db.json` the way every client
+/// path reads it: the embedded snapshot, a kept copy, a download. The list is
+/// a guard (an entry keeps an address entry from covering a named destination
+/// on that owner's network), so it is read strictly: an empty list (a list
+/// that was not read, never a fact that nothing is shared) or one entry that
+/// is not an owner keyword refuses the file, and the model keeps the list it
+/// holds. An owner keyword is a non-empty string of printable ASCII
+/// characters, none of them an uppercase letter, with no space at either end:
+/// the matcher lowercases the owner, so an uppercase or padded keyword would
+/// match nothing.
+pub fn shared_infrastructure_from_published_json(data: &str) -> Result<SharedInfrastructureJSON> {
+    let parsed: SharedInfrastructureJSON = serde_json::from_str(data)
+        .with_context(|| "Failed to parse the shared-infrastructure owners")?;
+    if parsed.shared_infrastructure_owners.is_empty() {
+        return Err(anyhow!("the shared-infrastructure owner list is empty"));
+    }
+    if let Some(index) = parsed
+        .shared_infrastructure_owners
+        .iter()
+        .position(|entry| !is_owner_keyword(entry))
+    {
+        return Err(anyhow!(
+            "shared_infrastructure_owners[{}] is not an owner keyword (printable ASCII, no uppercase letter, no space at either end)",
+            index
+        ));
+    }
+    Ok(parsed)
+}
+
+/// See [`shared_infrastructure_from_published_json`].
+fn is_owner_keyword(entry: &str) -> bool {
+    !entry.is_empty()
+        && !entry.starts_with(' ')
+        && !entry.ends_with(' ')
+        && entry
+            .bytes()
+            .all(|b| (0x20..=0x7e).contains(&b) && !b.is_ascii_uppercase())
+}
+
+lazy_static! {
+    static ref SHARED_INFRASTRUCTURE: CloudModel<SharedInfrastructureJSON> = {
+        match CloudModel::initialize(
+            SHARED_INFRASTRUCTURE_FILE_NAME.to_string(),
+            &shared_infrastructure_json(),
+            shared_infrastructure_from_published_json,
+        ) {
+            Ok(model) => model,
+            Err(e) => {
+                eprintln!(
+                    "FATAL: Failed to initialize CloudModel for the shared-infrastructure owners: {:?}",
+                    e
+                );
+                panic!(
+                    "Failed to initialize CloudModel for the shared-infrastructure owners: {:?}",
+                    e
+                );
+            }
+        }
+    };
+
+    /// The owners the matcher and the learner read, synchronously: the
+    /// embedded snapshot's until the model's first update attempt, then those
+    /// of the list the model holds after each attempt
+    /// ([`update_shared_infrastructure`]). The embedded snapshot parses, as
+    /// the model's own start requires (a test holds it to that).
+    static ref SHARED_INFRASTRUCTURE_OWNERS: ArcSwap<Vec<String>> = ArcSwap::from_pointee(
+        shared_infrastructure_from_published_json(&shared_infrastructure_json())
+            .expect("the embedded shared-infrastructure owners parse")
+            .shared_infrastructure_owners
+    );
+}
+
+/// The published shared-infrastructure owners in force (see
+/// [`SharedInfrastructureJSON`]).
+pub fn shared_infrastructure_owners() -> Vec<String> {
+    Vec::clone(&SHARED_INFRASTRUCTURE_OWNERS.load())
+}
+
+/// Whether an AS owner runs shared infrastructure: its lowercase form
+/// contains one of the published shared-infrastructure owners in force
+/// ([`shared_infrastructure_owners`]). An address in it does not identify a
 /// destination, only a domain does.
 pub fn is_shared_infrastructure_owner(owner: &str) -> bool {
     let owner_lower = owner.to_lowercase();
     SHARED_INFRASTRUCTURE_OWNERS
+        .load()
         .iter()
-        .any(|provider| owner_lower.contains(provider))
+        .any(|keyword| owner_lower.contains(keyword.as_str()))
+}
+
+/// Updates the published shared-infrastructure owners from `branch`. Every
+/// whitelist reads them, a custom one included, so the capture runs this
+/// whatever list it has loaded. Whatever the outcome, the matcher and the
+/// learner then read the list the model holds (a failed download leaves the
+/// one in force); when that list changed, the capture evaluates every session
+/// against its whitelist again.
+pub async fn update_shared_infrastructure(branch: &str, force: bool) -> Result<UpdateStatus> {
+    info!("Starting shared-infrastructure owners update from backend");
+
+    let result = SHARED_INFRASTRUCTURE
+        .update(branch, force, shared_infrastructure_from_published_json)
+        .await;
+
+    let held = SHARED_INFRASTRUCTURE
+        .data
+        .read()
+        .await
+        .shared_infrastructure_owners
+        .clone();
+    if **SHARED_INFRASTRUCTURE_OWNERS.load() != held {
+        SHARED_INFRASTRUCTURE_OWNERS.store(Arc::new(held));
+        NEED_FULL_RECOMPUTE_WHITELIST.store(true, Ordering::SeqCst);
+        WHITELIST_REVISION.fetch_add(1, Ordering::SeqCst);
+    }
+
+    let status = result?;
+    match status {
+        UpdateStatus::Updated => info!("Shared-infrastructure owners were successfully updated."),
+        UpdateStatus::NotUpdated => info!("Shared-infrastructure owners are already up to date."),
+        UpdateStatus::FormatError => {
+            warn!("There was a format error in the shared-infrastructure owners data.")
+        }
+        UpdateStatus::SkippedCustom => {
+            info!("Shared-infrastructure owners update skipped because custom data is in use.")
+        }
+    }
+    Ok(status)
 }
 
 /// Whether a session's destination name identifies what was contacted: a
@@ -655,6 +788,12 @@ pub struct WhitelistInfo {
     pub endpoints: Vec<WhitelistEndpoint>,
 }
 
+/// A whitelist file: the published `whitelists-db.json` and every custom
+/// whitelist. Unknown fields are refused here, as in every earlier build, so
+/// a field added to the published file would make the builds that do not
+/// know it refuse every later update of the lists: data the matcher needs
+/// besides the lists is published in a file of its own
+/// ([`SharedInfrastructureJSON`]).
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(deny_unknown_fields)] // Enforce no unknown fields
 pub struct WhitelistsJSON {
@@ -3723,6 +3862,157 @@ mod tests {
             m(None, Some("CLOUDFLARENET")).0,
             "unnamed: the address still stands in"
         );
+    }
+
+    /// The shared-infrastructure owners as shipped: the list of the published
+    /// file, which the embedded snapshot carries.
+    const SHIPPED_SHARED_INFRASTRUCTURE_OWNERS: [&str; 16] = [
+        "akamai",
+        "amazon",
+        "aws",
+        "azure",
+        "cdn",
+        "cloudflare",
+        "cloudfront",
+        "edgecast",
+        "fastly",
+        "google",
+        "highwinds",
+        "imperva",
+        "incapsula",
+        "limelight",
+        "microsoft",
+        "stackpath",
+    ];
+
+    /// The embedded snapshot carries the shipped list, and it is the list in
+    /// force until the model's first update.
+    #[test]
+    fn test_embedded_shared_infrastructure_owners_are_the_shipped_list() {
+        let embedded = shared_infrastructure_from_published_json(&shared_infrastructure_json())
+            .expect("the embedded snapshot parses");
+        assert_eq!(
+            embedded.shared_infrastructure_owners,
+            SHIPPED_SHARED_INFRASTRUCTURE_OWNERS
+        );
+        assert_eq!(
+            shared_infrastructure_owners(),
+            SHIPPED_SHARED_INFRASTRUCTURE_OWNERS
+        );
+    }
+
+    /// Every shipped owner, in any case inside the AS owner, keeps an address
+    /// entry from covering a named destination on its network, and keeps the
+    /// learner from learning the address of a named destination there; on a
+    /// network none of them names, the address decides and is learned.
+    #[test]
+    fn test_every_shipped_owner_is_read_by_the_matcher_and_the_learner() {
+        let e = WhitelistEndpoint {
+            ip: Some("203.0.113.10".into()),
+            port: Some(443),
+            protocol: Some("TCP".into()),
+            ..ep()
+        };
+        let covered = |owner: &str| {
+            endpoint_matches_with_reason(
+                Some("tenant.example.com"),
+                Some("203.0.113.10"),
+                443,
+                "TCP",
+                Some(64500),
+                Some("US"),
+                Some(owner),
+                None,
+                &e,
+            )
+            .0
+        };
+        let learned_ip = |owner: &str| {
+            let learned = Whitelists::new_from_sessions(&vec![learner_session(
+                [203, 0, 113, 10],
+                443,
+                Some("tenant.example.com"),
+                Some((64500, owner)),
+            )]);
+            let info = learned.whitelists.get(CUSTOM_WHITELIST_NAME).unwrap();
+            assert_eq!(info.endpoints.len(), 1);
+            info.endpoints[0].ip.clone()
+        };
+        for keyword in SHIPPED_SHARED_INFRASTRUCTURE_OWNERS {
+            let owner = format!("AS-{}-Edge", keyword.to_uppercase());
+            assert!(is_shared_infrastructure_owner(&owner), "{owner}");
+            assert!(!covered(&owner), "{owner}: an address covered a name");
+            assert_eq!(learned_ip(&owner), None, "{owner}: an address learned");
+        }
+        assert!(!is_shared_infrastructure_owner("EXAMPLE-HOSTING"));
+        assert!(covered("EXAMPLE-HOSTING"));
+        assert_eq!(
+            learned_ip("EXAMPLE-HOSTING"),
+            Some("203.0.113.10".to_string())
+        );
+    }
+
+    /// The published list is a guard, read strictly: one entry a client
+    /// cannot read, an empty list or a missing field refuses the whole file;
+    /// nothing is skipped. A field this build does not know is read past.
+    #[test]
+    fn test_shared_infrastructure_owners_are_read_strictly() {
+        let file = |owners: serde_json::Value| {
+            serde_json::json!({
+                "date": "December 10th 2026",
+                "signature": "x",
+                "shared_infrastructure_owners": owners,
+            })
+            .to_string()
+        };
+        let parsed = shared_infrastructure_from_published_json(&file(serde_json::json!([
+            "cdn",
+            "fastly",
+            "amazon-02"
+        ])))
+        .expect("readable entries");
+        assert_eq!(
+            parsed.shared_infrastructure_owners,
+            vec!["cdn", "fastly", "amazon-02"]
+        );
+
+        for refused in [
+            serde_json::json!(["cdn", 7]),
+            serde_json::json!(["cdn", null]),
+            serde_json::json!(["cdn", {"owner": "fastly"}]),
+            serde_json::json!(["cdn", "Fastly"]),
+            serde_json::json!(["cdn", " fastly"]),
+            serde_json::json!(["cdn", "fastly "]),
+            serde_json::json!(["cdn", ""]),
+            serde_json::json!(["cdn", "caf\u{e9}"]),
+            serde_json::json!(["cdn", "fast\tly"]),
+            serde_json::json!([]),
+            serde_json::json!("cdn"),
+            serde_json::json!(null),
+        ] {
+            assert!(
+                shared_infrastructure_from_published_json(&file(refused.clone())).is_err(),
+                "{refused} was read"
+            );
+        }
+
+        for missing in ["date", "signature", "shared_infrastructure_owners"] {
+            let mut value: serde_json::Value =
+                serde_json::from_str(&file(serde_json::json!(["cdn"]))).unwrap();
+            value.as_object_mut().unwrap().remove(missing);
+            assert!(
+                shared_infrastructure_from_published_json(&value.to_string()).is_err(),
+                "read without {missing}"
+            );
+        }
+
+        let mut value: serde_json::Value =
+            serde_json::from_str(&file(serde_json::json!(["cdn"]))).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .insert("a_later_field".into(), serde_json::json!([1, 2]));
+        assert!(shared_infrastructure_from_published_json(&value.to_string()).is_ok());
     }
 
     #[test]

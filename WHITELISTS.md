@@ -173,9 +173,10 @@ conforms nothing.
    name.
 4. **Addresses**: an endpoint with addresses and no domain matches by
    address, except a named destination on shared infrastructure (an AS owner
-   that is a CDN or a cloud front end, `is_shared_infrastructure_owner`):
-   many sites answer on those addresses, so only a domain entry identifies
-   one of them.
+   that is a CDN or a cloud front end, `is_shared_infrastructure_owner`; the
+   owner keywords are published data, see
+   [Shared infrastructure owners](#shared-infrastructure-owners)): many sites
+   answer on those addresses, so only a domain entry identifies one of them.
 5. **Networks**: an endpoint with neither domain nor address matches on its
    AS fields (`as_number`, `as_owner`, `as_country`).
 6. **`unresolved_only: true`** restricts an endpoint to sessions without a
@@ -515,6 +516,29 @@ pub async fn set_custom_whitelists(whitelist_json: &str) -> Result<(), anyhow::E
 While a custom whitelist is loaded, `update` is skipped unless forced
 (`UpdateStatus::SkippedCustom`).
 
+### Shared infrastructure owners
+
+The AS owner keywords that mark shared infrastructure (matching rule 4, and
+the learner's choice not to keep an address there) are a published model of
+their own, `shared-infrastructure-db.json`, with its embedded snapshot in
+`shared_infrastructure_db.rs` (`SharedInfrastructureJSON`,
+`shared_infrastructure_owners`):
+
+- `update_shared_infrastructure` fetches it. The capture's hourly model
+  refresh calls it whatever whitelist is loaded, a custom one included: the
+  keywords say which owners are shared, not what a list allows. A change of
+  the list re-evaluates every session (`NEED_FULL_RECOMPUTE_WHITELIST`) and
+  moves `WHITELIST_REVISION`.
+- The list is read strictly (`shared_infrastructure_from_published_json`):
+  each entry is a non-empty lowercase printable ASCII keyword without leading
+  or trailing spaces, and the list is not empty. A file with one entry that
+  is not, or without one of its fields, is refused whole and the list in
+  force stays. Skipping an entry would treat that provider's addresses as
+  identifying a destination.
+- The keywords are not a field of `whitelists-db.json`: `WhitelistsJSON`
+  refuses unknown fields, and so does every released build, which would then
+  refuse the whole whitelist file.
+
 ## Usage Examples
 
 ### Capture Integration
@@ -679,6 +703,8 @@ println!("Match result: {}", result);
 - `set_custom_whitelists()` - Load custom whitelist
 - `reset_to_default()` - Revert to embedded defaults
 - `update()` - Fetch updates from cloud source
+- `update_shared_infrastructure()` - Fetch the shared-infrastructure owner keywords
+- `shared_infrastructure_owners()` - The owner keywords in force
 
 ---
 

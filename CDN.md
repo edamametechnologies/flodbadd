@@ -36,13 +36,13 @@ The system uses several methods to resolve which domain a network session is act
 
 ### Identified CDN Providers
 
-The system maintains a list of known CDN/cloud provider keywords:
+The system reads a published list of CDN/cloud provider keywords, `shared_infrastructure_owners` in `shared-infrastructure-db.json` (embedded snapshot `shared_infrastructure_db.rs`). The list shipped with this release is:
 
 ```
 akamai, amazon, aws, azure, cdn, cloudflare, cloudfront, edgecast, fastly, google, highwinds, imperva, incapsula, limelight, microsoft, stackpath
 ```
 
-Sessions are identified as CDN traffic when the destination ASN owner contains any of these keywords, case-insensitively (`is_shared_infrastructure_owner` in `whitelists.rs`). The code calls these networks shared infrastructure: CDNs and the cloud front ends (object storage, load balancers, edge caches), where an address names the provider, not the destination.
+Sessions are identified as CDN traffic when the destination ASN owner contains any of these keywords, case-insensitively (`is_shared_infrastructure_owner` in `whitelists.rs`; `shared_infrastructure_owners` returns the list in force). The list is read strictly: a published file with an entry that is not a lowercase printable ASCII keyword, or with an empty list, is refused whole and the list in force stays, because a keyword skipped would let an address-only entry cover named destinations on that provider. The code calls these networks shared infrastructure: CDNs and the cloud front ends (object storage, load balancers, edge caches), where an address names the provider, not the destination.
 
 ### Reverse DNS Pattern Detection
 

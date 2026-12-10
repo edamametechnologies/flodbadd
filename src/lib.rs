@@ -112,6 +112,7 @@ pub mod resolver;
 pub mod sensitive_paths;
 pub mod sensitive_paths_db;
 pub mod sessions;
+pub mod shared_infrastructure_db;
 #[cfg(all(
     any(target_os = "macos", target_os = "linux", target_os = "windows"),
     feature = "packetcapture"

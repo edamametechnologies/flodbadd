@@ -2873,6 +2873,12 @@ impl FlodbaddCapture {
                             Err(e) => warn!("Failed to update blacklist cloud model: {}", e),
                         }
 
+                        // The shared-infrastructure owners are read by every whitelist,
+                        // a custom one included: updated whatever list is loaded
+                        if let Err(e) = whitelists::update_shared_infrastructure(branch, false).await {
+                            warn!("Failed to update the shared-infrastructure owners: {}", e);
+                        }
+
                         // Update whitelists - only update if not using custom whitelist
                         let current_whitelist = whitelist_name.read().await.clone();
                         if current_whitelist != "custom_whitelist" {
