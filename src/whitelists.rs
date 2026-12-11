@@ -122,7 +122,13 @@ lazy_static! {
             &shared_infrastructure_json(),
             shared_infrastructure_from_published_json,
         ) {
-            Ok(model) => model,
+            Ok(model) => {
+                // The list this model starts from (its verified kept copy,
+                // when the process keeps one that passes its checks) is in
+                // force from its start, not only after its first update.
+                put_in_force_at_start(&model);
+                model
+            }
             Err(e) => {
                 eprintln!(
                     "FATAL: Failed to initialize CloudModel for the shared-infrastructure owners: {:?}",
@@ -136,11 +142,13 @@ lazy_static! {
         }
     };
 
-    /// The owners the matcher and the learner read, synchronously: the
-    /// embedded snapshot's until the model's first update attempt, then those
-    /// of the list the model holds after each attempt
-    /// ([`update_shared_infrastructure`]). The embedded snapshot parses, as
-    /// the model's own start requires (a test holds it to that).
+    /// The owners the matcher and the learner read, synchronously, through
+    /// [`owners_in_force`]: those of the list the model holds, put in force
+    /// at the model's start ([`put_in_force_at_start`]) and after each update
+    /// attempt ([`update_shared_infrastructure`]). It holds the embedded
+    /// snapshot's only until the model starts, which the first reader makes
+    /// happen. The embedded snapshot parses, as the model's own start
+    /// requires (a test holds it to that).
     static ref SHARED_INFRASTRUCTURE_OWNERS: ArcSwap<Vec<String>> = ArcSwap::from_pointee(
         shared_infrastructure_from_published_json(&shared_infrastructure_json())
             .expect("the embedded shared-infrastructure owners parse")
@@ -148,10 +156,29 @@ lazy_static! {
     );
 }
 
+/// Puts the list `model` starts from in force for the matcher and the
+/// learner. At the model's start nothing else holds the model, so the read
+/// does not wait and cannot be refused; were it refused, the list in force
+/// would stay until the first update attempt. `try_read` answers an `Option`
+/// in undeadlock's instrumented builds and a `Result` in its pass-through
+/// builds: both yield the guard as an iterator.
+fn put_in_force_at_start(model: &CloudModel<SharedInfrastructureJSON>) {
+    if let Some(data) = model.data.try_read().into_iter().next() {
+        SHARED_INFRASTRUCTURE_OWNERS.store(Arc::new(data.shared_infrastructure_owners.clone()));
+    }
+}
+
+/// The owners in force, read after the model has started: the first reader
+/// starts it, and its start puts the list it starts from in force.
+fn owners_in_force() -> arc_swap::Guard<Arc<Vec<String>>> {
+    lazy_static::initialize(&SHARED_INFRASTRUCTURE);
+    SHARED_INFRASTRUCTURE_OWNERS.load()
+}
+
 /// The published shared-infrastructure owners in force (see
 /// [`SharedInfrastructureJSON`]).
 pub fn shared_infrastructure_owners() -> Vec<String> {
-    Vec::clone(&SHARED_INFRASTRUCTURE_OWNERS.load())
+    Vec::clone(&owners_in_force())
 }
 
 /// Whether an AS owner runs shared infrastructure: its lowercase form
@@ -160,8 +187,7 @@ pub fn shared_infrastructure_owners() -> Vec<String> {
 /// destination, only a domain does.
 pub fn is_shared_infrastructure_owner(owner: &str) -> bool {
     let owner_lower = owner.to_lowercase();
-    SHARED_INFRASTRUCTURE_OWNERS
-        .load()
+    owners_in_force()
         .iter()
         .any(|keyword| owner_lower.contains(keyword.as_str()))
 }
@@ -179,17 +205,15 @@ pub async fn update_shared_infrastructure(branch: &str, force: bool) -> Result<U
         .update(branch, force, shared_infrastructure_from_published_json)
         .await;
 
-    let held = SHARED_INFRASTRUCTURE
-        .data
-        .read()
-        .await
-        .shared_infrastructure_owners
-        .clone();
-    if **SHARED_INFRASTRUCTURE_OWNERS.load() != held {
-        SHARED_INFRASTRUCTURE_OWNERS.store(Arc::new(held));
-        NEED_FULL_RECOMPUTE_WHITELIST.store(true, Ordering::SeqCst);
-        WHITELIST_REVISION.fetch_add(1, Ordering::SeqCst);
-    }
+    put_in_force(|| async {
+        SHARED_INFRASTRUCTURE
+            .data
+            .read()
+            .await
+            .shared_infrastructure_owners
+            .clone()
+    })
+    .await;
 
     let status = result?;
     match status {
@@ -203,6 +227,38 @@ pub async fn update_shared_infrastructure(branch: &str, force: bool) -> Result<U
         }
     }
     Ok(status)
+}
+
+/// Puts the list `read_held` reads from the model in force, and asks for
+/// every session to be evaluated again when it differs from the list in
+/// force; returns whether it did. The core's update task and the capture's
+/// refresh run on their own threads: the list in force is replaced only if
+/// no other refresh replaced it since this one began (`compare_and_swap`),
+/// and otherwise the model is read again. Each refresh reads the model after
+/// it saw the list in force, so a refresh that read the model before another
+/// one put a later list in force reads it again, and the list left in force
+/// is the model's as the last refresh read it, never an earlier read's.
+async fn put_in_force<F, Fut>(mut read_held: F) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Vec<String>>,
+{
+    loop {
+        let before = SHARED_INFRASTRUCTURE_OWNERS.load_full();
+        let held = read_held().await;
+        if *before == held {
+            return false;
+        }
+        let replaced = {
+            let previous = SHARED_INFRASTRUCTURE_OWNERS.compare_and_swap(&before, Arc::new(held));
+            Arc::ptr_eq(&before, &previous)
+        };
+        if replaced {
+            NEED_FULL_RECOMPUTE_WHITELIST.store(true, Ordering::SeqCst);
+            WHITELIST_REVISION.fetch_add(1, Ordering::SeqCst);
+            return true;
+        }
+    }
 }
 
 /// Whether a session's destination name identifies what was contacted: a
@@ -1303,56 +1359,6 @@ impl Whitelists {
         let b: WhitelistsJSON =
             serde_json::from_str(json_b).context("Failed to parse second whitelist JSON")?;
 
-        // Helper to fingerprint an endpoint for deduplication
-        fn fingerprint(ep: &WhitelistEndpoint) -> String {
-            // Normalize ports and ips to stable JSON for hashing/dedup
-            let mut obj = serde_json::json!({
-                "domain": ep.domain,
-                "domains": ep.domains,
-                "ip": ep.ip,
-                "port": ep.port,
-                "protocol": ep.protocol,
-                "as_number": ep.as_number,
-                "as_country": ep.as_country,
-                "as_owner": ep.as_owner,
-                "process": ep.process,
-                "unresolved_only": ep.is_unresolved_only(),
-            });
-            if let Some(domains) = &ep.domains {
-                let mut d = domains.clone();
-                d.sort();
-                obj["domains"] = serde_json::Value::Array(
-                    d.into_iter()
-                        .map(|s| serde_json::Value::String(s))
-                        .collect(),
-                );
-            }
-            if let Some(ports) = &ep.ports {
-                let mut ports_norm: Vec<serde_json::Value> = ports
-                    .iter()
-                    .map(|p| match p {
-                        PortSpec::Single(v) => serde_json::json!({"single": v}),
-                        PortSpec::Range { start, end } => {
-                            serde_json::json!({"start": start, "end": end})
-                        }
-                    })
-                    .collect();
-                ports_norm.sort_by(|a, b| a.to_string().cmp(&b.to_string()));
-                obj["ports"] = serde_json::Value::Array(ports_norm);
-            }
-            if let Some(ips) = &ep.ips {
-                let mut ips_norm = ips.clone();
-                ips_norm.sort();
-                obj["ips"] = serde_json::Value::Array(
-                    ips_norm
-                        .into_iter()
-                        .map(|s| serde_json::Value::String(s))
-                        .collect(),
-                );
-            }
-            obj.to_string()
-        }
-
         // Build a map name -> WhitelistInfo (merged)
         let mut merged: std::collections::HashMap<String, WhitelistInfo> =
             std::collections::HashMap::new();
@@ -1385,7 +1391,8 @@ impl Whitelists {
         // Deduplicate endpoints per whitelist
         for info in merged.values_mut() {
             let mut seen = std::collections::HashSet::new();
-            info.endpoints.retain(|ep| seen.insert(fingerprint(ep)));
+            info.endpoints
+                .retain(|ep| seen.insert(endpoint_fingerprint(ep)));
         }
 
         // Assemble output JSON using metadata from first blob
@@ -2476,6 +2483,59 @@ pub struct AugmentOutcome {
     /// Egress sessions that did not conform to the base whitelist, read under
     /// the policy in force.
     pub non_conforming: usize,
+}
+
+/// A key of everything in `ep` that changes what it allows: its names,
+/// addresses and ports (lists in a stable order), protocol, AS fields,
+/// process and whether it covers unnamed sessions only. Two entries with the
+/// same key allow the same sessions; the description is not part of it.
+pub(crate) fn endpoint_fingerprint(ep: &WhitelistEndpoint) -> String {
+    // Normalize ports and ips to stable JSON for hashing/dedup
+    let mut obj = serde_json::json!({
+        "domain": ep.domain,
+        "domains": ep.domains,
+        "ip": ep.ip,
+        "port": ep.port,
+        "protocol": ep.protocol,
+        "as_number": ep.as_number,
+        "as_country": ep.as_country,
+        "as_owner": ep.as_owner,
+        "process": ep.process,
+        "unresolved_only": ep.is_unresolved_only(),
+    });
+    if let Some(domains) = &ep.domains {
+        let mut d = domains.clone();
+        d.sort();
+        obj["domains"] = serde_json::Value::Array(
+            d.into_iter()
+                .map(|s| serde_json::Value::String(s))
+                .collect(),
+        );
+    }
+    if let Some(ports) = &ep.ports {
+        let mut ports_norm: Vec<serde_json::Value> = ports
+            .iter()
+            .map(|p| match p {
+                PortSpec::Single(v) => serde_json::json!({"single": v}),
+                PortSpec::Range { start, end } => {
+                    serde_json::json!({"start": start, "end": end})
+                }
+            })
+            .collect();
+        ports_norm.sort_by(|a, b| a.to_string().cmp(&b.to_string()));
+        obj["ports"] = serde_json::Value::Array(ports_norm);
+    }
+    if let Some(ips) = &ep.ips {
+        let mut ips_norm = ips.clone();
+        ips_norm.sort();
+        obj["ips"] = serde_json::Value::Array(
+            ips_norm
+                .into_iter()
+                .map(|s| serde_json::Value::String(s))
+                .collect(),
+        );
+    }
+    obj.to_string()
 }
 
 /// Parse and check a custom whitelist JSON before anything is loaded: it
@@ -3929,8 +3989,10 @@ mod tests {
     ];
 
     /// The embedded snapshot carries the shipped list, and it is the list in
-    /// force until the model's first update.
+    /// force where the model starts from it (no verified copy is kept in a
+    /// test). Serial: other tests put another list in force for a while.
     #[test]
+    #[serial]
     fn test_embedded_shared_infrastructure_owners_are_the_shipped_list() {
         let embedded = shared_infrastructure_from_published_json(&shared_infrastructure_json())
             .expect("the embedded snapshot parses");
@@ -3942,6 +4004,184 @@ mod tests {
             shared_infrastructure_owners(),
             SHIPPED_SHARED_INFRASTRUCTURE_OWNERS
         );
+    }
+
+    /// Puts the embedded owners back in force, the model back on its embedded
+    /// data and the recompute request as it was, when dropped: after a failed
+    /// assertion too, since other tests read the shipped list.
+    struct EmbeddedOwnersRestored {
+        recompute_requested: bool,
+    }
+
+    impl EmbeddedOwnersRestored {
+        fn new() -> Self {
+            // The model starts first, so its start cannot replace a list a
+            // test puts in force.
+            lazy_static::initialize(&SHARED_INFRASTRUCTURE);
+            EmbeddedOwnersRestored {
+                recompute_requested: NEED_FULL_RECOMPUTE_WHITELIST.load(Ordering::SeqCst),
+            }
+        }
+    }
+
+    impl Drop for EmbeddedOwnersRestored {
+        fn drop(&mut self) {
+            // A drop cannot await: the model is reset on a thread and a
+            // runtime of its own.
+            let _ = std::thread::spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("a runtime for the reset")
+                    .block_on(SHARED_INFRASTRUCTURE.reset_to_default());
+            })
+            .join();
+            SHARED_INFRASTRUCTURE_OWNERS.store(Arc::new(
+                SHIPPED_SHARED_INFRASTRUCTURE_OWNERS
+                    .map(String::from)
+                    .to_vec(),
+            ));
+            NEED_FULL_RECOMPUTE_WHITELIST.store(self.recompute_requested, Ordering::SeqCst);
+        }
+    }
+
+    /// The shipped list with `extra` added, as published data.
+    fn shipped_with(extra: &str) -> SharedInfrastructureJSON {
+        let mut data = shared_infrastructure_from_published_json(&shared_infrastructure_json())
+            .expect("the embedded snapshot parses");
+        data.shared_infrastructure_owners.push(extra.to_string());
+        data
+    }
+
+    /// A model that starts from other data than the embedded snapshot (as
+    /// from a verified kept copy) puts that list in force at its start,
+    /// before any update attempt.
+    #[test]
+    #[serial]
+    fn test_the_list_a_model_starts_from_is_in_force_from_its_start() {
+        let _restored = EmbeddedOwnersRestored::new();
+        assert!(!is_shared_infrastructure_owner("AS-STARTHOST-1"));
+        let kept = serde_json::to_string(&shipped_with("starthost")).unwrap();
+        let model = CloudModel::initialize(
+            "shared-infrastructure-start-test.json".to_string(),
+            &kept,
+            shared_infrastructure_from_published_json,
+        )
+        .expect("the data parses");
+        put_in_force_at_start(&model);
+        assert!(
+            is_shared_infrastructure_owner("AS-STARTHOST-1"),
+            "the list the model starts from is in force"
+        );
+        assert_eq!(
+            shared_infrastructure_owners(),
+            shipped_with("starthost").shared_infrastructure_owners
+        );
+    }
+
+    /// Run alone in a fresh process by
+    /// `test_the_first_reader_starts_the_model`: a list stands in force
+    /// before the model starts, and the first reader starts the model, whose
+    /// start puts the list it starts from (here the embedded one) in force.
+    #[test]
+    #[ignore]
+    fn shared_infrastructure_first_reader_child() {
+        if std::env::var_os("FLODBADD_OWNERS_FIRST_READER_CHILD").is_none() {
+            return;
+        }
+        SHARED_INFRASTRUCTURE_OWNERS.store(Arc::new(vec!["beforestart".to_string()]));
+        assert!(
+            !is_shared_infrastructure_owner("AS-BEFORESTART-1"),
+            "the list in force before the model started is still read"
+        );
+        assert_eq!(
+            shared_infrastructure_owners(),
+            SHIPPED_SHARED_INFRASTRUCTURE_OWNERS
+        );
+    }
+
+    /// The first reader of the owners starts the model, and the model's start
+    /// puts its list in force (a process of its own: the model starts once).
+    #[test]
+    fn test_the_first_reader_starts_the_model() {
+        let status = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+            .args([
+                "--ignored",
+                "--exact",
+                "whitelists::tests::shared_infrastructure_first_reader_child",
+                "--test-threads=1",
+            ])
+            .env("FLODBADD_OWNERS_FIRST_READER_CHILD", "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("run the test binary");
+        assert!(status.success(), "the child failed: {status}");
+    }
+
+    /// An owner list that changes is put in force for the matcher and
+    /// requests a full recompute; an unchanged one requests none. The model
+    /// holds custom data, so the update returns before any download.
+    #[tokio::test]
+    #[serial]
+    async fn test_update_puts_the_held_list_in_force_and_requests_a_recompute() {
+        let _restored = EmbeddedOwnersRestored::new();
+        assert!(!is_shared_infrastructure_owner("AS-REVIEWHOST-1"));
+
+        SHARED_INFRASTRUCTURE
+            .set_custom_data(shipped_with("reviewhost"))
+            .await;
+        NEED_FULL_RECOMPUTE_WHITELIST.store(false, Ordering::SeqCst);
+        let status = update_shared_infrastructure("main", false).await.unwrap();
+        assert_eq!(status, UpdateStatus::SkippedCustom);
+        assert!(
+            is_shared_infrastructure_owner("AS-REVIEWHOST-1"),
+            "the changed list is in force"
+        );
+        assert!(
+            NEED_FULL_RECOMPUTE_WHITELIST.load(Ordering::SeqCst),
+            "a change requests a full recompute"
+        );
+
+        NEED_FULL_RECOMPUTE_WHITELIST.store(false, Ordering::SeqCst);
+        update_shared_infrastructure("main", false).await.unwrap();
+        assert!(
+            !NEED_FULL_RECOMPUTE_WHITELIST.load(Ordering::SeqCst),
+            "no change, no recompute"
+        );
+    }
+
+    /// Two refreshes on two threads: one read the model before the other put
+    /// a later list in force. The one that read first finds the list in force
+    /// changed and reads the model again instead of putting its older list
+    /// back.
+    #[tokio::test]
+    #[serial]
+    async fn test_a_refresh_never_puts_an_older_list_back_in_force() {
+        let _restored = EmbeddedOwnersRestored::new();
+        let older = shipped_with("olderhost").shared_infrastructure_owners;
+        let later = shipped_with("laterhost").shared_infrastructure_owners;
+        let mut reads = 0;
+        let replaced = put_in_force(|| {
+            reads += 1;
+            let first = reads == 1;
+            let (older, later) = (older.clone(), later.clone());
+            async move {
+                if first {
+                    // The other refresh puts the later list in force after
+                    // this one read the model.
+                    SHARED_INFRASTRUCTURE_OWNERS.store(Arc::new(later));
+                    older
+                } else {
+                    later
+                }
+            }
+        })
+        .await;
+        assert_eq!(reads, 2, "the model is read again");
+        assert!(!replaced, "the later list was already in force");
+        assert_eq!(shared_infrastructure_owners(), later);
+        assert!(!is_shared_infrastructure_owner("AS-OLDERHOST-1"));
     }
 
     /// Every shipped owner, in any case inside the AS owner, keeps an address
