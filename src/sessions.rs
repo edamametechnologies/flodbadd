@@ -76,41 +76,39 @@ pub enum DomainResolutionType {
     None,
 }
 
-/// Whether a session's destination name is confirmed for its destination
-/// address ([`destination_name_confirmation`]). A measurement: it is
-/// recorded and counted, and no whitelist decision reads it.
+/// What the capture measured about a session's destination name for its
+/// destination address ([`destination_name_confirmation`]). A measurement:
+/// it is recorded and counted, and no whitelist decision reads it.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Ord, PartialOrd, Default,
 )]
 #[serde(rename_all = "snake_case")]
 pub enum NameConfirmation {
     /// Not measured: the capture has not looked at this session's names
-    /// yet, the forward check of its reverse name got no answer, or the
-    /// session came from a source that does not carry the fact (it is not
-    /// serialized).
+    /// yet, the forward lookup of its reverse name has not answered, the
+    /// capture does not measure names, or the session came from a source
+    /// that does not carry the fact (it is not serialized).
     #[default]
     Unmeasured,
-    /// The destination has no name.
+    /// The destination has no name (or only the resolver's placeholder).
     NoName,
-    /// The capture saw a DNS answer giving this address for this name.
+    /// The capture observed a DNS answer giving this address for this name.
     Answered,
     /// A reverse lookup of the address gave this name, and a forward lookup
-    /// of the name gave the address back.
+    /// of the name returned the address.
     ReverseConfirmed,
-    /// Neither: no answer seen for this name and address, and no reverse
-    /// lookup that a forward lookup confirms.
-    Unconfirmed,
+    /// A reverse lookup of the address gave this name, and a forward lookup
+    /// of the name answered without the address (no such name, no record of
+    /// the address's family, or other addresses only).
+    Refuted,
+    /// The capture observed DNS answers for this name that gave other
+    /// addresses only.
+    NotThisName,
+    /// The capture observed no DNS answer for this name at all.
+    Unobserved,
 }
 
 impl NameConfirmation {
-    /// The name is confirmed for the address, either way.
-    pub fn is_confirmed(&self) -> bool {
-        matches!(
-            self,
-            NameConfirmation::Answered | NameConfirmation::ReverseConfirmed
-        )
-    }
-
     /// The JSON spelling (`snake_case`), for summaries.
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -118,9 +116,23 @@ impl NameConfirmation {
             NameConfirmation::NoName => "no_name",
             NameConfirmation::Answered => "answered",
             NameConfirmation::ReverseConfirmed => "reverse_confirmed",
-            NameConfirmation::Unconfirmed => "unconfirmed",
+            NameConfirmation::Refuted => "refuted",
+            NameConfirmation::NotThisName => "not_this_name",
+            NameConfirmation::Unobserved => "unobserved",
         }
     }
+}
+
+/// What the DNS answers the capture observed say about a name for an
+/// address (`ObservedAnswers::observation`, with the packet capture).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObservedName {
+    /// An answer gave this address for the name.
+    ForThisAddress,
+    /// Answers gave the name other addresses only.
+    ForOtherAddressesOnly,
+    /// No answer for the name was observed.
+    NotObserved,
 }
 
 /// What the reverse lookup of an address says about one name
@@ -136,42 +148,48 @@ pub enum ReverseNameCheck {
     /// The reverse name is this name, and the forward lookup of it answered
     /// without the address.
     Refuted,
-    /// The reverse name is this name, and the forward lookup of it got no
-    /// answer.
+    /// The reverse name is this name, and its forward lookup has not
+    /// answered (not run yet, or no answer).
     Unanswered,
 }
 
-/// Whether the destination name `name` is confirmed for the session's
-/// destination address: `answered` says whether the capture saw a DNS
-/// answer giving the address for the name, `reverse` what the reverse
-/// lookup of the address says about the name. A DNS answer seen confirms
-/// the name whatever its source (the TLS ClientHello, a DNS answer, a
-/// reverse lookup). Otherwise a reverse name its forward lookup confirms is
-/// confirmed, one whose forward lookup got no answer is unmeasured, and
-/// every other name is unconfirmed.
+/// The resolver's placeholders for an address without a name.
+fn is_name_placeholder(name: &str) -> bool {
+    name.eq_ignore_ascii_case("Unknown") || name.eq_ignore_ascii_case("Resolving")
+}
+
+/// What the capture measured about the destination name `name` for the
+/// session's destination address: `observed` is what the DNS answers the
+/// capture observed say about the name for the address, `reverse` what the
+/// reverse lookup of the address says about it. The first that applies:
+/// no name; an answer observed for this address, whatever the name's source
+/// (the TLS ClientHello, a DNS answer, a reverse lookup); the forward check
+/// of the address's reverse name, when the reverse name is this name
+/// (confirmed, refuted, or not answered yet: unmeasured); answers observed
+/// for the name with other addresses only; no answer observed for the name.
 pub fn destination_name_confirmation(
     name: Option<&str>,
-    answered: bool,
+    observed: ObservedName,
     reverse: ReverseNameCheck,
 ) -> NameConfirmation {
-    if name.map_or(true, |name| name.trim().is_empty()) {
+    let name = name.map(str::trim).unwrap_or("");
+    if name.is_empty() || is_name_placeholder(name) {
         return NameConfirmation::NoName;
     }
-    if answered {
+    if observed == ObservedName::ForThisAddress {
         return NameConfirmation::Answered;
     }
     match reverse {
         ReverseNameCheck::Confirmed => NameConfirmation::ReverseConfirmed,
+        ReverseNameCheck::Refuted => NameConfirmation::Refuted,
         ReverseNameCheck::Unanswered => NameConfirmation::Unmeasured,
-        ReverseNameCheck::Refuted | ReverseNameCheck::NotThisName => NameConfirmation::Unconfirmed,
+        ReverseNameCheck::NotThisName => match observed {
+            ObservedName::ForOtherAddressesOnly => NameConfirmation::NotThisName,
+            ObservedName::ForThisAddress | ObservedName::NotObserved => {
+                NameConfirmation::Unobserved
+            }
+        },
     }
-}
-
-/// Two DNS names are the same name: compared without ASCII case and
-/// without a trailing dot.
-pub fn same_dns_name(a: &str, b: &str) -> bool {
-    a.trim_end_matches('.')
-        .eq_ignore_ascii_case(b.trim_end_matches('.'))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Ord, PartialOrd)]
@@ -1216,74 +1234,90 @@ mod tests {
         assert!(Reverse.source_rank() > None.source_rank());
     }
 
-    /// Every combination of an answer seen and a reverse-lookup result.
+    /// Every combination of what the answers observed and the reverse lookup
+    /// say, in their order: an answer observed for this address first, then
+    /// the forward check of a reverse name equal to the name, then answers
+    /// for other addresses, then none.
     #[test]
     fn test_destination_name_confirmation_table() {
         use NameConfirmation as C;
+        use ObservedName as O;
         use ReverseNameCheck as R;
         let name = Some("dst.example");
-        for reverse in [R::NotThisName, R::Confirmed, R::Refuted, R::Unanswered] {
+        let reverses = [R::NotThisName, R::Confirmed, R::Refuted, R::Unanswered];
+        for reverse in reverses {
             assert_eq!(
-                destination_name_confirmation(name, true, reverse),
+                destination_name_confirmation(name, O::ForThisAddress, reverse),
                 C::Answered,
-                "an answer seen for the name and address, reverse {reverse:?}"
+                "an answer observed for the name and address, reverse {reverse:?}"
             );
-            for empty in [None, Some(""), Some("  ")] {
+            for observed in [O::ForThisAddress, O::ForOtherAddressesOnly, O::NotObserved] {
+                for no_name in [
+                    None,
+                    Some(""),
+                    Some("  "),
+                    Some("Unknown"),
+                    Some("RESOLVING"),
+                ] {
+                    assert_eq!(
+                        destination_name_confirmation(no_name, observed, reverse),
+                        C::NoName,
+                        "{no_name:?} {observed:?} {reverse:?}"
+                    );
+                }
+            }
+        }
+        for observed in [O::ForOtherAddressesOnly, O::NotObserved] {
+            for (reverse, expected) in [
+                (R::Confirmed, C::ReverseConfirmed),
+                (R::Refuted, C::Refuted),
+                (R::Unanswered, C::Unmeasured),
+            ] {
                 assert_eq!(
-                    destination_name_confirmation(empty, true, reverse),
-                    C::NoName
-                );
-                assert_eq!(
-                    destination_name_confirmation(empty, false, reverse),
-                    C::NoName
+                    destination_name_confirmation(name, observed, reverse),
+                    expected,
+                    "{observed:?} {reverse:?}"
                 );
             }
         }
         assert_eq!(
-            destination_name_confirmation(name, false, R::Confirmed),
-            C::ReverseConfirmed
+            destination_name_confirmation(name, O::ForOtherAddressesOnly, R::NotThisName),
+            C::NotThisName
         );
         assert_eq!(
-            destination_name_confirmation(name, false, R::Refuted),
-            C::Unconfirmed
+            destination_name_confirmation(name, O::NotObserved, R::NotThisName),
+            C::Unobserved
         );
+        // A reverse-DNS-shaped name is a name like any other here.
         assert_eq!(
-            destination_name_confirmation(name, false, R::NotThisName),
-            C::Unconfirmed
-        );
-        assert_eq!(
-            destination_name_confirmation(name, false, R::Unanswered),
-            C::Unmeasured
+            destination_name_confirmation(
+                Some("cdn-198-51-100-7.example"),
+                O::NotObserved,
+                R::NotThisName
+            ),
+            C::Unobserved
         );
     }
 
     #[test]
-    fn test_name_confirmation_spelling_and_confirmed() {
+    fn test_name_confirmation_spelling() {
         use NameConfirmation as C;
-        for (value, spelling, confirmed) in [
-            (C::Unmeasured, "unmeasured", false),
-            (C::NoName, "no_name", false),
-            (C::Answered, "answered", true),
-            (C::ReverseConfirmed, "reverse_confirmed", true),
-            (C::Unconfirmed, "unconfirmed", false),
+        for (value, spelling) in [
+            (C::Unmeasured, "unmeasured"),
+            (C::NoName, "no_name"),
+            (C::Answered, "answered"),
+            (C::ReverseConfirmed, "reverse_confirmed"),
+            (C::Refuted, "refuted"),
+            (C::NotThisName, "not_this_name"),
+            (C::Unobserved, "unobserved"),
         ] {
             assert_eq!(value.as_str(), spelling);
             assert_eq!(
                 serde_json::to_value(value).unwrap(),
                 serde_json::Value::String(spelling.to_string())
             );
-            assert_eq!(value.is_confirmed(), confirmed, "{value:?}");
         }
         assert_eq!(C::default(), C::Unmeasured);
-    }
-
-    #[test]
-    fn test_same_dns_name() {
-        assert!(same_dns_name("dst.example", "dst.example"));
-        assert!(same_dns_name("DST.Example", "dst.example."));
-        assert!(same_dns_name("dst.example.", "dst.example"));
-        assert!(!same_dns_name("dst.example", "other.example"));
-        assert!(!same_dns_name("dst.example", "sub.dst.example"));
     }
 
     /// The fact stays in the process: it is not in the serialized session,
@@ -1302,6 +1336,103 @@ mod tests {
             NameConfirmation::Unmeasured
         );
         assert_eq!(from_json.dst_domain.as_deref(), Some("dst.example"));
+    }
+
+    /// main's `SessionInfo` (before the measurement), field for field, with
+    /// its derives: the session encoding the helper and the stored copies
+    /// use.
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+    struct MainSessionInfo {
+        session: Session,
+        status: SessionStatus,
+        stats: SessionStats,
+        is_local_src: bool,
+        is_local_dst: bool,
+        is_self_src: bool,
+        is_self_dst: bool,
+        src_domain: Option<String>,
+        dst_domain: Option<String>,
+        src_domain_type: DomainResolutionType,
+        dst_domain_type: DomainResolutionType,
+        dst_service: Option<String>,
+        l7: Option<SessionL7>,
+        src_asn: Option<Record>,
+        dst_asn: Option<Record>,
+        is_whitelisted: WhitelistState,
+        criticality: String,
+        dismissed: bool,
+        whitelist_reason: Option<String>,
+        uid: String,
+        last_modified: DateTime<Utc>,
+    }
+
+    fn as_main(info: &SessionInfo) -> MainSessionInfo {
+        MainSessionInfo {
+            session: info.session.clone(),
+            status: info.status.clone(),
+            stats: info.stats.clone(),
+            is_local_src: info.is_local_src,
+            is_local_dst: info.is_local_dst,
+            is_self_src: info.is_self_src,
+            is_self_dst: info.is_self_dst,
+            src_domain: info.src_domain.clone(),
+            dst_domain: info.dst_domain.clone(),
+            src_domain_type: info.src_domain_type.clone(),
+            dst_domain_type: info.dst_domain_type.clone(),
+            dst_service: info.dst_service.clone(),
+            l7: info.l7.clone(),
+            src_asn: info.src_asn.clone(),
+            dst_asn: info.dst_asn.clone(),
+            is_whitelisted: info.is_whitelisted.clone(),
+            criticality: info.criticality.clone(),
+            dismissed: info.dismissed,
+            whitelist_reason: info.whitelist_reason.clone(),
+            uid: info.uid.clone(),
+            last_modified: info.last_modified,
+        }
+    }
+
+    /// Whatever its measurement, a session serializes exactly as it did
+    /// before the measurement existed (same fields, same order), and each
+    /// shape decodes the other.
+    #[test]
+    fn test_session_encoding_is_unchanged_by_the_measurement() {
+        for confirmation in [
+            NameConfirmation::Unmeasured,
+            NameConfirmation::NoName,
+            NameConfirmation::Answered,
+            NameConfirmation::ReverseConfirmed,
+            NameConfirmation::Refuted,
+            NameConfirmation::NotThisName,
+            NameConfirmation::Unobserved,
+        ] {
+            let mut info = SessionInfo::default();
+            info.dst_domain = Some("dst.example".into());
+            info.src_domain = Some("src.local".into());
+            info.dst_domain_type = DomainResolutionType::SNI;
+            info.dst_service = Some("https".into());
+            info.criticality = "anomaly:normal".into();
+            info.uid = "uid".into();
+            info.dst_asn = Some(Record {
+                as_number: 64500,
+                country: "US".into(),
+                owner: "EXAMPLE".into(),
+            });
+            info.dst_name_confirmation = confirmation;
+            let main = as_main(&info);
+
+            let encoded = serde_json::to_string(&info).unwrap();
+            assert_eq!(
+                encoded,
+                serde_json::to_string(&main).unwrap(),
+                "{confirmation:?}"
+            );
+            let decoded: SessionInfo = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded.dst_name_confirmation, NameConfirmation::Unmeasured);
+            assert_eq!(as_main(&decoded), main);
+            let decoded_main: MainSessionInfo = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded_main, main);
+        }
     }
 
     /// From no name, each source is recorded with its name, on both sides.

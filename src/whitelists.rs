@@ -2414,20 +2414,29 @@ impl MatchBasis {
 /// How the destination names of the sessions a whitelist matched by name
 /// ([`MatchBasis::Name`]) were measured ([`NameConfirmation`]), for an
 /// evaluation's report. Sessions matched otherwise, and sessions that do
-/// not conform, are not counted.
+/// not conform, are not counted. Each matched session is in exactly one of
+/// the other counts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct NameMatchCounts {
     /// Sessions matched by their destination name.
     pub matched: usize,
-    /// Of those, names a DNS answer the capture saw gave the address for.
+    /// Of those, names the capture observed a DNS answer giving the address
+    /// for.
     pub answered: usize,
-    /// Of those, reverse names a forward lookup confirmed.
+    /// Of those, reverse names of the address whose forward lookup returned
+    /// it.
     pub reverse_confirmed: usize,
-    /// Of those, names neither confirms.
-    pub unconfirmed: usize,
-    /// Of those, names not measured: sessions read from another process,
-    /// a forward check without an answer, a name newer than the
-    /// measurement.
+    /// Of those, reverse names of the address whose forward lookup answered
+    /// without it.
+    pub refuted: usize,
+    /// Of those, names the capture observed DNS answers for, with other
+    /// addresses only.
+    pub not_this_name: usize,
+    /// Of those, names the capture observed no DNS answer for.
+    pub unobserved: usize,
+    /// Of those, names not measured: the capture does not measure names,
+    /// sessions read from another process, a forward check without an
+    /// answer yet, a name newer than the measurement.
     pub unmeasured: usize,
 }
 
@@ -2442,15 +2451,12 @@ impl NameMatchCounts {
         match confirmation {
             NameConfirmation::Answered => self.answered += 1,
             NameConfirmation::ReverseConfirmed => self.reverse_confirmed += 1,
-            NameConfirmation::Unconfirmed => self.unconfirmed += 1,
+            NameConfirmation::Refuted => self.refuted += 1,
+            NameConfirmation::NotThisName => self.not_this_name += 1,
+            NameConfirmation::Unobserved => self.unobserved += 1,
             // A name the session did not have when it was measured.
             NameConfirmation::Unmeasured | NameConfirmation::NoName => self.unmeasured += 1,
         }
-    }
-
-    /// Names confirmed either way.
-    pub fn confirmed(&self) -> usize {
-        self.answered + self.reverse_confirmed
     }
 }
 
@@ -4023,18 +4029,25 @@ mod tests {
     }
 
     /// A destination named with a whitelisted name, on an address no DNS
-    /// answer gave for that name and whose reverse lookup does not give it,
-    /// reads unconfirmed and is counted so; the measurement changes no
-    /// match result.
+    /// answer observed gave for that name and whose reverse lookup does not
+    /// give it, reads unobserved (no answer for the name at all) or
+    /// not-this-name (answers for the name gave other addresses) and is
+    /// counted so; the measurement changes no match result.
     #[test]
-    fn test_a_whitelisted_name_on_an_unanswered_address_reads_unconfirmed_and_matches_unchanged() {
+    fn test_a_whitelisted_name_on_an_unanswered_address_is_counted_and_matches_unchanged() {
         let model = basis_model();
-        let measured = crate::sessions::destination_name_confirmation(
+        let not_this_name = crate::sessions::destination_name_confirmation(
             Some("api.example.com"),
-            false,
+            crate::sessions::ObservedName::ForOtherAddressesOnly,
             crate::sessions::ReverseNameCheck::NotThisName,
         );
-        assert_eq!(measured, NameConfirmation::Unconfirmed);
+        assert_eq!(not_this_name, NameConfirmation::NotThisName);
+        let measured = crate::sessions::destination_name_confirmation(
+            Some("api.example.com"),
+            crate::sessions::ObservedName::NotObserved,
+            crate::sessions::ReverseNameCheck::NotThisName,
+        );
+        assert_eq!(measured, NameConfirmation::Unobserved);
         let session = basis_session(
             Some("api.example.com"),
             Ipv4Addr::new(192, 0, 2, 66),
@@ -4047,24 +4060,19 @@ mod tests {
         assert_eq!(basis, Some(MatchBasis::Name));
         let mut counts = NameMatchCounts::default();
         counts.add(basis, session.dst_name_confirmation);
+        counts.add(basis, not_this_name);
         assert_eq!(
             counts,
             NameMatchCounts {
-                matched: 1,
-                unconfirmed: 1,
+                matched: 2,
+                unobserved: 1,
+                not_this_name: 1,
                 ..NameMatchCounts::default()
             }
         );
-        assert_eq!(counts.confirmed(), 0);
 
         // Whatever the measurement, every session matches as it did.
-        for confirmation in [
-            NameConfirmation::Unmeasured,
-            NameConfirmation::NoName,
-            NameConfirmation::Answered,
-            NameConfirmation::ReverseConfirmed,
-            NameConfirmation::Unconfirmed,
-        ] {
+        for confirmation in ALL_NAME_CONFIRMATIONS {
             for (domain, ip, port) in [
                 (Some("api.example.com"), Ipv4Addr::new(192, 0, 2, 66), 443),
                 (Some("other.example"), Ipv4Addr::new(203, 0, 113, 5), 443),
@@ -4086,7 +4094,18 @@ mod tests {
         }
     }
 
-    /// Only sessions matched by name are counted, each in its measurement.
+    const ALL_NAME_CONFIRMATIONS: [NameConfirmation; 7] = [
+        NameConfirmation::Unmeasured,
+        NameConfirmation::NoName,
+        NameConfirmation::Answered,
+        NameConfirmation::ReverseConfirmed,
+        NameConfirmation::Refuted,
+        NameConfirmation::NotThisName,
+        NameConfirmation::Unobserved,
+    ];
+
+    /// Only sessions matched by name are counted, each in its measurement,
+    /// once.
     #[test]
     fn test_name_match_counts_count_name_matches_only() {
         use MatchBasis::*;
@@ -4096,14 +4115,21 @@ mod tests {
             (Some(Name), Answered),
             (Some(Name), Answered),
             (Some(Name), ReverseConfirmed),
-            (Some(Name), Unconfirmed),
-            (Some(Name), Unconfirmed),
-            (Some(Name), Unconfirmed),
+            (Some(Name), Refuted),
+            (Some(Name), Refuted),
+            (Some(Name), NotThisName),
+            (Some(Name), NotThisName),
+            (Some(Name), NotThisName),
+            (Some(Name), Unobserved),
+            (Some(Name), Unobserved),
+            (Some(Name), Unobserved),
+            (Some(Name), Unobserved),
             (Some(Name), Unmeasured),
             (Some(Name), NoName),
-            (Some(Address), Unconfirmed),
-            (Some(Network), Unconfirmed),
-            (None, Unconfirmed),
+            (Some(Address), Unobserved),
+            (Some(Address), Answered),
+            (Some(Network), NotThisName),
+            (None, Refuted),
             (None, Answered),
         ] {
             counts.add(basis, confirmation);
@@ -4111,18 +4137,55 @@ mod tests {
         assert_eq!(
             counts,
             NameMatchCounts {
-                matched: 8,
+                matched: 14,
                 answered: 2,
                 reverse_confirmed: 1,
-                unconfirmed: 3,
+                refuted: 2,
+                not_this_name: 3,
+                unobserved: 4,
                 unmeasured: 2,
             }
         );
-        assert_eq!(counts.confirmed(), 3);
-        assert_eq!(
-            counts.confirmed() + counts.unconfirmed + counts.unmeasured,
-            counts.matched
-        );
+        for confirmation in ALL_NAME_CONFIRMATIONS {
+            let mut one = NameMatchCounts::default();
+            one.add(Some(Name), confirmation);
+            assert_eq!(
+                one.answered
+                    + one.reverse_confirmed
+                    + one.refuted
+                    + one.not_this_name
+                    + one.unobserved
+                    + one.unmeasured,
+                1,
+                "{confirmation:?}"
+            );
+        }
+    }
+
+    /// A destination without an identifying name (the resolver's
+    /// placeholder, a name in the reverse-DNS shape of an address) that
+    /// matches a domain entry matches it by the entry's address, whatever
+    /// the measurement, and is not counted as a name match.
+    #[test]
+    fn test_a_destination_without_an_identifying_name_matches_by_address() {
+        let model = basis_model();
+        for name in [
+            "Unknown",
+            "Resolving",
+            "cdn-203-0-113-5.example.net",
+            "5.113.0.203.example.net",
+        ] {
+            for confirmation in ALL_NAME_CONFIRMATIONS {
+                let session =
+                    basis_session(Some(name), Ipv4Addr::new(203, 0, 113, 5), 443, confirmation);
+                let (conforms, reason, basis) = model.match_session_with_basis("basis", &session);
+                assert!(conforms, "{name}: {reason:?}");
+                assert_eq!(basis, Some(MatchBasis::Address), "{name}");
+                let mut counts = NameMatchCounts::default();
+                counts.add(basis, session.dst_name_confirmation);
+                assert_eq!(counts, NameMatchCounts::default(), "{name}");
+            }
+        }
     }
 
     #[test]
@@ -8903,3 +8966,7 @@ mod merge_tests {
 #[cfg(test)]
 #[path = "whitelists_review_hf_tests.rs"]
 mod review_hf_tests;
+
+#[cfg(test)]
+#[path = "whitelists_match_basis_tests.rs"]
+mod match_basis_tests;
