@@ -190,7 +190,8 @@ match by the endpoint's addresses, `Network` otherwise. `NameMatchCounts`
 counts the sessions matched by name by how their destination name was
 measured (`SessionInfo::dst_name_confirmation`, see
 [ARCHITECTURE.md](ARCHITECTURE.md#destination-names)): answered, reverse
-confirmed, unconfirmed, unmeasured. Neither changes a decision.
+confirmed, refuted, not this name, unobserved, unmeasured. Neither changes a
+decision.
 
 ## Session-based Whitelist Generation
 

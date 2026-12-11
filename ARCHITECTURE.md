@@ -297,28 +297,42 @@ A destination's name comes from the session's TLS ClientHello (SNI), else a
 DNS answer the capture saw for the address (`dns.rs`), else a reverse lookup
 of the address (`resolver.rs`); `dst_domain_type` says which.
 
-`dst_name_confirmation` (`NameConfirmation`) records whether the destination
-name was confirmed for the destination address when the name pass
-(`populate_domain_names`) last looked at the session:
+Destination names are measured only when the capture is asked to
+(`FlodbaddCapture::set_destination_name_measurement(true)`, read when the
+capture starts its resolver and DNS packet processor; off by default). Off,
+the capture keeps no observed answers and makes no forward lookups, and
+sessions are named as before. On, `dst_name_confirmation`
+(`NameConfirmation`) records what the capture observed about the destination
+name for the destination address when the name pass
+(`populate_domain_names`) last looked at the session; the first value that
+applies:
 
 | Value | Meaning |
 |-------|---------|
-| `answered` | a DNS answer the capture saw gave the address for the name |
+| `no_name` | the destination has no name (or only the resolver's placeholder) |
+| `answered` | the capture observed a DNS answer giving the address for the name |
 | `reverse_confirmed` | the reverse lookup of the address gave the name, and a forward lookup of the name returned the address |
-| `unconfirmed` | neither |
-| `unmeasured` | not looked at yet, the forward lookup got no answer, or the session was decoded from another process |
-| `no_name` | the destination has no name |
+| `refuted` | the reverse lookup of the address gave the name, and a forward lookup of the name answered without the address |
+| `unmeasured` | the forward lookup of the address's reverse name has not answered; also every session while names are not measured, before the name pass looked at it, or decoded from another process |
+| `not_this_name` | the capture observed DNS answers for the name, giving other addresses only |
+| `unobserved` | the capture observed no DNS answer for the name |
 
-- The answers seen are kept per address, up to `OBSERVED_NAMES_PER_ADDRESS`
-  (8) names each, the most recent (`ObservedAnswers`); the per-address name
-  map that names sessions keeps the last one only, as before. Answers the
-  capture did not see (given before it started, or served without a DNS
-  packet on port 53) confirm nothing.
+- The observed answers are kept per name and address, each with the server
+  it came from and whether that is the server its query went to
+  (`ObservedAnswers`, `AnswerSource`); an answer is kept only when its
+  question is the name its query asked. The record is bounded in pairs and
+  in bytes (`OBSERVED_PAIRS_MAX`, `OBSERVED_BYTES_MAX`): the answer that goes
+  past a bound drops the least recently answered pairs. The per-address name
+  map that names sessions keeps the last name only, as before.
 - A reverse name is cached as soon as its reverse lookup answers, as before,
   and its forward lookup runs apart: A records for an IPv4 address, AAAA for
   an IPv6 one, through the same public resolvers, at most 16 at once. The
-  capture does not record these lookups' queries (the name, sent to one of
-  those resolvers) while they run and for 10 s after.
+  capture records neither these lookups nor their answers. The forward
+  answer is read for the looked-up address only.
+- Names compare in one form: ASCII (the `xn--` form of an internationalized
+  label), lowercase, without a trailing dot (`canonical_dns_name`).
+- A name `answered` or `reverse_confirmed` stays so while the session keeps
+  it; a new name is measured again.
 - The measurement is recorded only: no whitelist, blacklist or anomaly
   decision reads it. It is not serialized (`#[serde(skip)]`), so the session
   encoding between processes is unchanged and a decoded session reads
