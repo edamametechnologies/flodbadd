@@ -213,7 +213,8 @@ Whitelists describe the traffic a host is expected to produce: endpoints by
 domain (exact or wildcard), IP or CIDR, port or port range, protocol, AS
 number, country or owner, and process, with inheritance between lists
 (`extends`). Flodbadd can also build a whitelist from observed sessions
-(`create_custom_whitelists`), extend one (`augment_custom_whitelists`) and
+(`create_custom_whitelists`), extend one with the egress sessions it does not
+cover, read under the host-ownership policy (`augment_custom_whitelists`), and
 compare two (`compare_whitelist`). See [WHITELISTS.md](WHITELISTS.md) and, for
 CDN traffic, [CDN.md](CDN.md).
 

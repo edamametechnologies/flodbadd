@@ -105,9 +105,10 @@ src/
 └── error.rs              # Error types
 ```
 
-Six data sets are published models with an embedded snapshot (`*_db.rs`):
-whitelists, blacklists, device profiles, port vulnerabilities, vendor
-vulnerabilities and the sensitive-path catalog. The snapshot is what the
+Seven data sets are published models with an embedded snapshot (`*_db.rs`):
+whitelists, the shared-infrastructure owners the whitelist matcher reads,
+blacklists, device profiles, port vulnerabilities, vendor vulnerabilities and
+the sensitive-path catalog. The snapshot is what the
 library runs on before the first download and whenever the published model
 cannot be fetched. The ASN and OUI tables (`asn_v4_db.rs`, `asn_v6_db.rs`,
 `oui_db.rs`) are compiled in and change only with a release.

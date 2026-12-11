@@ -129,6 +129,13 @@ update_obfuscated_fallback \
     "$USE_LOCAL"
 
 update_obfuscated_fallback \
+    "shared-infrastructure-db.json" \
+    "./src/shared_infrastructure_db.rs" \
+    "shared_infrastructure_json" \
+    "Built in default shared infrastructure owners db (obfuscated)" \
+    "$USE_LOCAL"
+
+update_obfuscated_fallback \
     "blacklists-db.json" \
     "./src/blacklists_db.rs" \
     "blacklists_json" \

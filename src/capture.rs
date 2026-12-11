@@ -1422,52 +1422,89 @@ impl FlodbaddCapture {
     /// [`Whitelists::fold_host_families`]; `None` folds by digits only).
     /// Entries a person wrote are kept as they are.
     ///
+    /// The loaded list is read under the policy in force before the sessions
+    /// are matched, as [`Whitelists::augment_with_sessions`] reads its base: a
+    /// learned family the policy would not form is dropped, so the names of it
+    /// that the capture holds do not conform and are learned again under the
+    /// policy in the same run. The sessions matched are the capture's egress
+    /// sessions, against the whitelist it enforces; none while it enforces
+    /// none (an empty name with the built-in lists loaded). They are copied
+    /// before they are matched, as the capture's own evaluation copies them:
+    /// no part of the session map stays locked while they are matched.
+    ///
+    /// Two entries are one only when every field that changes what they allow
+    /// is the same (as when two custom whitelists are merged): entries a
+    /// person wrote with other names, addresses or ports are all kept. When
+    /// the loaded list is a custom one, its other whitelists are kept as they
+    /// are in the result, so a parent `custom_whitelist` extends is still
+    /// defined there.
+    ///
     /// # Returns
     /// * `Result<(String, f64)>` - The new whitelist JSON and the percentage of
-    ///   its entries that allow something the loaded one did not
+    ///   its entries that allow something the loaded one, read under the
+    ///   policy in force, did not: the names learned in place of a dropped
+    ///   family count, a removal does not
     pub async fn augment_custom_whitelists_with_ownership(
         &self,
         ownership: Option<&HostOwnership>,
     ) -> Result<(String, f64)> {
-        let old_whitelist_json = crate::whitelists::current_json().await;
-        // Ensure sessions are up to date so that exceptions have latest data
+        // Ensure the sessions are up to date
         self.update_sessions().await;
 
-        use crate::whitelists::{WhitelistEndpoint, WhitelistInfo, Whitelists, WhitelistsJSON};
+        use crate::whitelists::{
+            ReadUnderPolicy, WhitelistEndpoint, WhitelistInfo, Whitelists, WhitelistsJSON,
+            CUSTOM_WHITELIST_NAME,
+        };
         use chrono::Local;
         use serde_json;
 
-        // 1. Collect existing endpoints *and* inheritance from the current custom whitelist
-        let mut combined_endpoints: Vec<WhitelistEndpoint> = Vec::new();
-        let current_json = crate::whitelists::current_json().await;
-        let mut current_extends: Option<Vec<String>> = None;
-
-        if let Some(custom_info) = current_json
-            .whitelists
-            .iter()
-            .find(|info| info.name == "custom_whitelist")
-        {
-            combined_endpoints.extend(custom_info.endpoints.clone());
-            current_extends = custom_info.extends.clone();
-        }
-
-        // 2. Build endpoints from current whitelist exceptions (non-conforming sessions)
-        //    Re-use the helper that converts sessions → endpoints via Whitelists::new_from_sessions
-        let exception_keys = {
-            let guard = self.whitelist_exceptions.read().await;
-            guard.clone()
-        };
-
-        let mut exception_infos: Vec<crate::sessions::SessionInfo> = Vec::new();
-        for key in exception_keys {
-            if let Some(entry) = self.sessions.get(&key) {
-                exception_infos.push(entry.clone());
+        // 1. The loaded whitelists under the policy in force, and the
+        //    sessions they do not cover. Like the capture's own evaluation,
+        //    nothing is matched while no whitelist is enforced, and the
+        //    egress sessions are copied first, so no shard of the session map
+        //    stays locked while they are matched.
+        let loaded = whitelists::current_json().await;
+        let whitelist_name = self.whitelist_name.read().await.clone();
+        let custom = whitelists::is_custom().await;
+        let enforced = !whitelist_name.is_empty() || custom;
+        let read = ReadUnderPolicy::new(&loaded, &whitelist_name, ownership);
+        let mut non_conforming: Vec<SessionInfo> = Vec::new();
+        if enforced {
+            let egress: Vec<SessionInfo> = self
+                .sessions
+                .iter()
+                .filter(|entry| whitelists::is_egress_session(entry.value()))
+                .map(|entry| entry.value().clone())
+                .collect();
+            for (index, session) in egress.into_iter().enumerate() {
+                if !read.covers(&session) {
+                    non_conforming.push(session);
+                }
+                if (index + 1) % 200 == 0 {
+                    tokio::task::yield_now().await;
+                }
             }
         }
 
-        if !exception_infos.is_empty() {
-            let whitelist_from_exceptions = Whitelists::new_from_sessions(&exception_infos);
-            if let Some(info) = whitelist_from_exceptions.whitelists.get("custom_whitelist") {
+        // 2. The endpoints and inheritance of the custom whitelist as read
+        //    and, when the loaded list is a custom one, its other whitelists,
+        //    kept as they are: `custom_whitelist` may extend them
+        let mut combined_endpoints: Vec<WhitelistEndpoint> = Vec::new();
+        let mut current_extends: Option<Vec<String>> = None;
+        let mut other_lists: Vec<WhitelistInfo> = Vec::new();
+        for info in &read.kept.whitelists {
+            if info.name == CUSTOM_WHITELIST_NAME {
+                combined_endpoints.extend(info.endpoints.clone());
+                current_extends = info.extends.clone();
+            } else if custom {
+                other_lists.push(info.clone());
+            }
+        }
+
+        // 3. The entries learned from the sessions it does not cover
+        if !non_conforming.is_empty() {
+            let learned = Whitelists::new_from_sessions(&non_conforming);
+            if let Some(info) = learned.whitelists.get(CUSTOM_WHITELIST_NAME) {
                 combined_endpoints.extend(info.endpoints.clone());
             };
         }
@@ -1477,25 +1514,15 @@ impl FlodbaddCapture {
             endpoint.process = None;
         }
 
-        // 3. De-duplicate endpoints (same logic as in Whitelists::new_from_sessions)
+        // 4. De-duplicate endpoints by every field that changes what they
+        //    allow, as when two custom whitelists are merged: two entries a
+        //    person wrote with other names, addresses or ports are both kept
         let mut unique = std::collections::HashSet::new();
-        combined_endpoints.retain(|ep| {
-            let fingerprint = (
-                ep.domain.clone(),
-                ep.ip.clone(),
-                ep.port,
-                ep.protocol.clone(),
-                ep.as_number,
-                ep.as_country.clone(),
-                ep.as_owner.clone(),
-                ep.unresolved_only,
-            );
-            unique.insert(fingerprint)
-        });
+        combined_endpoints.retain(|ep| unique.insert(whitelists::endpoint_fingerprint(ep)));
 
-        // 4. Assemble the final Whitelists structure
+        // 5. Assemble the final Whitelists structure
         let raw_info = WhitelistInfo {
-            name: "custom_whitelist".to_string(),
+            name: CUSTOM_WHITELIST_NAME.to_string(),
             extends: current_extends, // preserve any existing inheritance chain
             endpoints: combined_endpoints,
         };
@@ -1508,16 +1535,17 @@ impl FlodbaddCapture {
             signature: None,
             whitelists: {
                 let map = CustomDashMap::new("whitelists");
-                map.insert("custom_whitelist".to_string(), whitelist_info);
+                map.insert(CUSTOM_WHITELIST_NAME.to_string(), whitelist_info);
                 std::sync::Arc::new(map)
             },
         };
 
-        let new_whitelist_json: WhitelistsJSON = whitelists.into();
-        // Check if the old whitelist is the same as the new one
-        let number_of_differences = new_whitelist_json
-            .clone()
-            .compare_whitelist(old_whitelist_json);
+        let mut new_whitelist_json: WhitelistsJSON = whitelists.into();
+        // Against the loaded list as the policy reads it: a dropped family
+        // allows nothing there, so the names learned in its place count. Only
+        // `custom_whitelist` is compared: the other lists are kept unchanged
+        let number_of_differences = new_whitelist_json.clone().compare_whitelist(read.kept);
+        new_whitelist_json.whitelists.extend(other_lists);
         let json_str = serde_json::to_string(&new_whitelist_json)?;
         Ok((json_str, number_of_differences))
     }
@@ -3292,6 +3320,12 @@ impl FlodbaddCapture {
                             Err(e) => warn!("Failed to update blacklist cloud model: {}", e),
                         }
 
+                        // The shared-infrastructure owners are read by every whitelist,
+                        // a custom one included: updated whatever list is loaded
+                        if let Err(e) = whitelists::update_shared_infrastructure(branch, false).await {
+                            warn!("Failed to update the shared-infrastructure owners: {}", e);
+                        }
+
                         // Update whitelists - only update if not using custom whitelist
                         let current_whitelist = whitelist_name.read().await.clone();
                         if current_whitelist != "custom_whitelist" {
@@ -4632,6 +4666,377 @@ mod tests {
 
         // Cleanup
         let _ = capture.set_custom_blacklists("").await;
+    }
+
+    /// The capture's augment reads the loaded list under the policy in force
+    /// before it matches the sessions: a learned family the policy would not
+    /// form is dropped, and the names of it the capture holds are learned in
+    /// the same run, and counted as changes. Without a policy the family
+    /// stays and covers them.
+    #[tokio::test]
+    #[serial]
+    async fn test_augment_relearns_a_dropped_family_in_the_same_run() {
+        use crate::whitelists::{CUSTOM_WHITELIST_NAME, LEARNED_FAMILY_DESCRIPTION_PREFIX};
+        // `<chars>` where only digits may vary (a shared-hosting suffix).
+        let family = "results<chars>.blob.core.windows.net";
+        let loaded = serde_json::json!({
+            "date": "x",
+            "signature": null,
+            "whitelists": [{
+                "name": CUSTOM_WHITELIST_NAME,
+                "extends": null,
+                "endpoints": [{
+                    "domain": family,
+                    "port": 443,
+                    "protocol": "TCP",
+                    "description": format!("{LEARNED_FAMILY_DESCRIPTION_PREFIX}{family} from 2 names"),
+                }],
+            }],
+        });
+        let ownership = HostOwnership::from_lists(
+            &["blob.core.windows.net".to_string()],
+            &["com", "net", "org"].map(String::from),
+        )
+        .expect("both lists hold entries");
+
+        let capture = FlodbaddCapture::new();
+        capture.set_custom_whitelists(&loaded.to_string()).await;
+        assert!(whitelists::is_custom().await, "the list is loaded");
+        let now = Utc::now();
+        for (last, name) in [
+            (7, "resultsone.blob.core.windows.net"),
+            (8, "resultstwo.blob.core.windows.net"),
+        ] {
+            let info = SessionInfo {
+                session: Session {
+                    protocol: Protocol::TCP,
+                    src_ip: IpAddr::V4(Ipv4Addr::new(10, 1, 0, 4)),
+                    src_port: 50000 + u16::from(last),
+                    dst_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, last)),
+                    dst_port: 443,
+                },
+                stats: SessionStats::new(now),
+                status: SessionStatus::default(),
+                is_whitelisted: WhitelistState::Unknown,
+                criticality: String::new(),
+                uid: Uuid::new_v4().to_string(),
+                last_modified: now,
+                dst_domain: Some(name.to_string()),
+                is_local_src: true,
+                is_local_dst: false,
+                is_self_src: true,
+                is_self_dst: false,
+                ..Default::default()
+            };
+            capture.sessions.insert(info.session.clone(), info);
+        }
+        let domains = |json: &str| {
+            let parsed: WhitelistsJSON = serde_json::from_str(json).unwrap();
+            let mut domains: Vec<String> = parsed
+                .whitelists
+                .iter()
+                .filter(|w| w.name == CUSTOM_WHITELIST_NAME)
+                .flat_map(|w| w.endpoints.iter())
+                .flat_map(|e| e.domain.iter().chain(e.domains.iter().flatten()).cloned())
+                .collect();
+            domains.sort();
+            domains
+        };
+
+        // No policy: the family stays, and the sessions conform to it.
+        let (out, changed) = capture
+            .augment_custom_whitelists()
+            .await
+            .expect("augment ok");
+        assert_eq!(domains(&out), vec![family.to_string()]);
+        assert_eq!(changed, 0.0);
+
+        // The policy drops the family: its names are learned in this run.
+        let (out, changed) = capture
+            .augment_custom_whitelists_with_ownership(Some(&ownership))
+            .await
+            .expect("augment ok");
+        assert_eq!(
+            domains(&out),
+            vec![
+                "resultsone.blob.core.windows.net".to_string(),
+                "resultstwo.blob.core.windows.net".to_string(),
+            ],
+            "a dropped family's names the capture holds are learned in the run that drops it"
+        );
+        assert_eq!(changed, 100.0, "the names learned in its place count");
+
+        capture.set_custom_whitelists("").await;
+    }
+
+    /// A TCP session to port 443 of 192.0.2.`last`, named `name`: opened by
+    /// this host (`egress`), or toward it from outside.
+    fn augment_session(last: u8, name: &str, egress: bool) -> SessionInfo {
+        let now = Utc::now();
+        SessionInfo {
+            session: Session {
+                protocol: Protocol::TCP,
+                src_ip: IpAddr::V4(Ipv4Addr::new(10, 1, 0, 4)),
+                src_port: 51000 + u16::from(last),
+                dst_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, last)),
+                dst_port: 443,
+            },
+            stats: SessionStats::new(now),
+            status: SessionStatus::default(),
+            is_whitelisted: WhitelistState::Unknown,
+            criticality: String::new(),
+            uid: Uuid::new_v4().to_string(),
+            last_modified: now,
+            dst_domain: Some(name.to_string()),
+            is_local_src: egress,
+            is_local_dst: !egress,
+            is_self_src: egress,
+            is_self_dst: !egress,
+            ..Default::default()
+        }
+    }
+
+    /// The names of `custom_whitelist` in an augment's result, sorted.
+    fn custom_whitelist_names(json: &str) -> Vec<String> {
+        use crate::whitelists::CUSTOM_WHITELIST_NAME;
+        let parsed: WhitelistsJSON = serde_json::from_str(json).unwrap();
+        let mut names: Vec<String> = parsed
+            .whitelists
+            .iter()
+            .filter(|w| w.name == CUSTOM_WHITELIST_NAME)
+            .flat_map(|w| w.endpoints.iter())
+            .flat_map(|e| e.domain.iter().chain(e.domains.iter().flatten()).cloned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// One whitelist `name` of one entry, `domain` on TCP port 443.
+    fn one_entry_list(name: &str, domain: &str) -> WhitelistsJSON {
+        serde_json::from_value(serde_json::json!({
+            "date": "x",
+            "signature": null,
+            "whitelists": [{
+                "name": name,
+                "extends": null,
+                "endpoints": [{"domain": domain, "port": 443, "protocol": "TCP"}],
+            }],
+        }))
+        .unwrap()
+    }
+
+    /// With a named list enforced (not a custom one), the augment learns the
+    /// sessions that list does not cover, and not those it covers.
+    #[tokio::test]
+    #[serial]
+    async fn test_augment_matches_the_named_list_it_enforces() {
+        whitelists::overwrite_with_test_data(Whitelists::new_from_json(one_entry_list(
+            "named_review",
+            "covered.example.com",
+        )))
+        .await;
+        let capture = FlodbaddCapture::new();
+        *capture.whitelist_name.write().await = "named_review".to_string();
+        for (last, name) in [(21, "covered.example.com"), (22, "other.example.com")] {
+            let info = augment_session(last, name, true);
+            capture.sessions.insert(info.session.clone(), info);
+        }
+        let (out, _) = capture.augment_custom_whitelists().await.unwrap();
+        whitelists::reset_to_default().await;
+        assert_eq!(
+            custom_whitelist_names(&out),
+            vec!["other.example.com".to_string()]
+        );
+    }
+
+    /// With no whitelist enforced, nothing is learned.
+    #[tokio::test]
+    #[serial]
+    async fn test_augment_learns_nothing_while_no_whitelist_is_enforced() {
+        whitelists::reset_to_default().await;
+        let capture = FlodbaddCapture::new();
+        assert!(capture.whitelist_name.read().await.is_empty());
+        let info = augment_session(23, "other.example.com", true);
+        capture.sessions.insert(info.session.clone(), info);
+        let (out, changed) = capture.augment_custom_whitelists().await.unwrap();
+        assert!(custom_whitelist_names(&out).is_empty(), "{out}");
+        assert_eq!(changed, 0.0);
+        // The loaded lists (the built-in ones here) are kept only beside a
+        // custom list: otherwise the output is the custom list alone.
+        assert!(!whitelists::is_custom().await);
+        let parsed: WhitelistsJSON = serde_json::from_str(&out).unwrap();
+        let lists: Vec<&str> = parsed.whitelists.iter().map(|w| w.name.as_str()).collect();
+        assert_eq!(lists, vec![crate::whitelists::CUSTOM_WHITELIST_NAME]);
+    }
+
+    /// A session toward this host is not learned.
+    #[tokio::test]
+    #[serial]
+    async fn test_augment_does_not_learn_an_inbound_session() {
+        use crate::whitelists::CUSTOM_WHITELIST_NAME;
+        let capture = FlodbaddCapture::new();
+        let custom = serde_json::to_string(&one_entry_list(
+            CUSTOM_WHITELIST_NAME,
+            "covered.example.com",
+        ))
+        .unwrap();
+        capture.set_custom_whitelists(&custom).await;
+        let info = augment_session(24, "inbound.example.com", false);
+        capture.sessions.insert(info.session.clone(), info);
+        let (out, _) = capture.augment_custom_whitelists().await.unwrap();
+        capture.set_custom_whitelists("").await;
+        assert_eq!(
+            custom_whitelist_names(&out),
+            vec!["covered.example.com".to_string()]
+        );
+    }
+
+    /// Entries a person wrote with the same port and protocol but other
+    /// names, other addresses or other ports are all kept by the augment:
+    /// everything each of them allowed is still allowed by the result.
+    #[tokio::test]
+    #[serial]
+    async fn test_augment_keeps_written_entries_that_differ_in_names_addresses_or_ports() {
+        use crate::whitelists::{PortSpec, CUSTOM_WHITELIST_NAME};
+        let custom = serde_json::json!({
+            "date": "x",
+            "signature": null,
+            "whitelists": [{
+                "name": CUSTOM_WHITELIST_NAME,
+                "extends": null,
+                "endpoints": [
+                    {"domains": ["a.example.com", "b.example.com"], "port": 443, "protocol": "TCP", "description": "person one"},
+                    {"domains": ["c.example.com", "d.example.com"], "port": 443, "protocol": "TCP", "description": "person two"},
+                    {"ips": ["203.0.113.1", "203.0.113.2"], "port": 443, "protocol": "TCP", "description": "person three"},
+                    {"ips": ["203.0.113.3"], "port": 443, "protocol": "TCP", "description": "person four"},
+                    {"domain": "p.example.com", "ports": [8443], "protocol": "TCP", "description": "person five"},
+                    {"domain": "p.example.com", "ports": [9443], "protocol": "TCP", "description": "person six"},
+                ],
+            }],
+        });
+        let capture = FlodbaddCapture::new();
+        capture.set_custom_whitelists(&custom.to_string()).await;
+        assert!(whitelists::is_custom().await);
+        let (out, _) = capture.augment_custom_whitelists().await.unwrap();
+        capture.set_custom_whitelists("").await;
+
+        // Every (name or address, port) an entry of the result allows.
+        let parsed: WhitelistsJSON = serde_json::from_str(&out).unwrap();
+        let mut allowed = std::collections::BTreeSet::new();
+        for endpoint in parsed
+            .whitelists
+            .iter()
+            .filter(|w| w.name == CUSTOM_WHITELIST_NAME)
+            .flat_map(|w| w.endpoints.iter())
+        {
+            let targets: Vec<String> = endpoint
+                .domain
+                .iter()
+                .chain(endpoint.domains.iter().flatten())
+                .chain(endpoint.ip.iter())
+                .chain(endpoint.ips.iter().flatten())
+                .cloned()
+                .collect();
+            let mut ports: Vec<u16> = endpoint.port.into_iter().collect();
+            for spec in endpoint.ports.iter().flatten() {
+                match spec {
+                    PortSpec::Single(port) => ports.push(*port),
+                    PortSpec::Range { start, end } => ports.extend(*start..=*end),
+                }
+            }
+            for target in &targets {
+                for port in &ports {
+                    allowed.insert((target.clone(), *port));
+                }
+            }
+        }
+        for (target, port) in [
+            ("a.example.com", 443),
+            ("b.example.com", 443),
+            ("c.example.com", 443),
+            ("d.example.com", 443),
+            ("203.0.113.1", 443),
+            ("203.0.113.2", 443),
+            ("203.0.113.3", 443),
+            ("p.example.com", 8443),
+            ("p.example.com", 9443),
+        ] {
+            assert!(
+                allowed.contains(&(target.to_string(), port)),
+                "{target}:{port} is no longer allowed: {out}"
+            );
+        }
+    }
+
+    /// The other whitelists of a loaded custom list are kept as they are,
+    /// so the result still defines the parent `custom_whitelist` extends and
+    /// can be loaded again; the percentage of changes counts the entries of
+    /// `custom_whitelist` only.
+    #[tokio::test]
+    #[serial]
+    async fn test_augment_keeps_the_other_lists_of_a_custom_whitelist() {
+        use crate::whitelists::CUSTOM_WHITELIST_NAME;
+        let custom = serde_json::json!({
+            "date": "x",
+            "signature": null,
+            "whitelists": [
+                {
+                    "name": "parent_review",
+                    "extends": null,
+                    "endpoints": [{"domain": "parent.example.com", "port": 443, "protocol": "TCP"}],
+                },
+                {
+                    "name": CUSTOM_WHITELIST_NAME,
+                    "extends": ["parent_review"],
+                    "endpoints": [{"domain": "own.example.com", "port": 443, "protocol": "TCP"}],
+                },
+            ],
+        });
+        let capture = FlodbaddCapture::new();
+        capture.set_custom_whitelists(&custom.to_string()).await;
+        assert!(whitelists::is_custom().await, "the list is loaded");
+        for (last, name) in [(25, "parent.example.com"), (26, "new.example.com")] {
+            let info = augment_session(last, name, true);
+            capture.sessions.insert(info.session.clone(), info);
+        }
+        let (out, changed) = capture.augment_custom_whitelists().await.unwrap();
+        capture.set_custom_whitelists("").await;
+
+        assert!(
+            whitelists::parse_custom_whitelists(&out).is_ok(),
+            "the result can be loaded again: {out}"
+        );
+        let parsed: WhitelistsJSON = serde_json::from_str(&out).unwrap();
+        let parent = parsed
+            .whitelists
+            .iter()
+            .find(|w| w.name == "parent_review")
+            .expect("the parent is kept");
+        assert_eq!(parent.endpoints.len(), 1);
+        assert_eq!(
+            parent.endpoints[0].domain.as_deref(),
+            Some("parent.example.com")
+        );
+        let own = parsed
+            .whitelists
+            .iter()
+            .find(|w| w.name == CUSTOM_WHITELIST_NAME)
+            .expect("custom_whitelist");
+        assert_eq!(own.extends, Some(vec!["parent_review".to_string()]));
+        assert_eq!(
+            custom_whitelist_names(&out),
+            vec!["new.example.com".to_string(), "own.example.com".to_string()],
+            "the session the parent covers is not learned"
+        );
+
+        let custom_only = WhitelistsJSON {
+            date: parsed.date.clone(),
+            signature: None,
+            whitelists: vec![own.clone()],
+        };
+        let loaded: WhitelistsJSON = serde_json::from_value(custom).unwrap();
+        assert_eq!(changed, custom_only.compare_whitelist(loaded));
+        assert!(changed > 0.0);
     }
 
     /// Clearing the sessions empties every session list the readers use
