@@ -118,6 +118,17 @@ A session records each name together with its source (`SessionInfo::record_resol
 
 ---
 
+## Packet Capture Clock
+
+Session times are the times the capture stamps on packets, compared with the system clock (ARCHITECTURE.md, "Session Times"). Linux and macOS captures stamp with the system clock; a Windows capture asks Npcap 1.77 or later for it.
+
+| Gap | Severity | Details |
+|-----|----------|---------|
+| Npcap before 1.77 keeps the driver's clock | Medium | Npcap's default stamps come from the performance counter, synchronized with the system clock once per capture, when the capture starts, and drift from it by more the longer the capture stays open (15.6 s ahead on a host whose capture had been open for up to about five days) until a capture opened again starts in step. The capture does not ask an older Npcap for the system clock (before 1.20 it cannot set one, and its changelog lists wrong stamps once one is set up to 1.76), so such a host keeps the drift, and the log says so. The 0.96 release `windows_npcap` installs silently is one of them, as is the Npcap flodbadd's Windows CI installs: the request itself is exercised there only through the unit tests' recorder, and the system clock as Npcap 1.77 or later stamps it is not measured. |
+| Incremental fetches compare packet times with the system clock | Low | A session's `last_modified` is its last packet's time, and an incremental fetch returns the sessions modified after the previous fetch's system-clock time. An update whose packet is stamped no later than that (a packet handled after a fetch that came later than its stamp, a step of the system clock back, a packet clock behind the system clock) is returned only once the session is modified again, or by a full fetch. With an Npcap that keeps the driver's clock and a counter running behind, this lasts as long as the drift, which grows while the capture stays open. |
+
+---
+
 ## Memory Management
 
 ### Completed Fixes
@@ -317,6 +328,7 @@ and resolves them at most 16 at a time (`MAX_CONCURRENT_REVERSE_LOOKUPS`). A sto
 
 | Date | Change |
 |------|--------|
+| 2026-12-10 | Packet Capture Clock section: Windows captures ask Npcap 1.77 or later for the system clock; rows for older Npcap and for incremental fetches |
 | 2026-11-25 | Windows file monitor: holders settled on delivered data; the closer arbitrates; two rows for what is left |
 | 2026-11-23 | Caught up with the source: the L7 cascade lists ETW and the TCP listener step in the order the resolver runs them; the macOS rows describe the shared libproc snapshot; the eBPF path row describes the thread-name placeholder and its `/proc` replacement; the resolver queue and ETW availability gaps are marked fixed; the `l7_map`, fanotify mark cap, unmeasured-marker and Windows scan rows carry their current facts; the Endpoint Security test row no longer says the client's own events are suppressed; new rows for write-held handles on Windows, the fields a kernel-table resolution leaves empty, and an exec in place after the first `sysinfo` listing, and Windows task-access masks spelled only in generic rights; session name sources and their ranking added to the DNS overview |
 | 2026-09-15 | Added the Kernel Sensors section with the closed and open registers; corrected the Windows and macOS L7 rows, which described a state that predates the ETW and Endpoint Security work |
