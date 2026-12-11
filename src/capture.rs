@@ -2069,21 +2069,17 @@ impl FlodbaddCapture {
                 resolver.add_ip_to_resolver(&session.src_ip).await;
             }
 
-            // The name the resolver has for each address, with its source:
-            // an observed DNS answer, else a reverse lookup.
+            // The name each address has, with its source: an observed DNS
+            // answer (the processor's map, else the copy the resolver keeps
+            // of it once the map has evicted the address), else a reverse
+            // lookup.
             let src_resolved = match src_domain_forward {
                 Some(domain) => Some((domain, DomainResolutionType::Forward)),
-                None => resolver
-                    .get_resolved_ip(&session.src_ip)
-                    .await
-                    .map(|domain| (domain, DomainResolutionType::Reverse)),
+                None => resolver.get_resolved_name(&session.src_ip).await,
             };
             let dst_resolved = match dst_domain_forward {
                 Some(domain) => Some((domain, DomainResolutionType::Forward)),
-                None => resolver
-                    .get_resolved_ip(&session.dst_ip)
-                    .await
-                    .map(|domain| (domain, DomainResolutionType::Reverse)),
+                None => resolver.get_resolved_name(&session.dst_ip).await,
             };
 
             // Each name is recorded with its source; a destination named
@@ -3318,6 +3314,52 @@ mod tests {
         if let Some(resolver) = resolver_guard.as_ref() {
             resolver.stop().await;
         }
+    }
+
+    /// A name the resolver keeps from an observed DNS answer reaches the
+    /// session as a DNS answer's (`Forward`), also once the DNS processor's
+    /// map no longer holds the address: whitelist entries restricted to
+    /// destinations without a name read a reverse-lookup name as no name.
+    #[tokio::test]
+    #[serial]
+    async fn test_populate_domain_names_keeps_a_dns_answer_source() {
+        let sessions = CustomDashMap::new("sessions");
+        let current_sessions = Arc::new(CustomRwLock::new(Vec::new()));
+        let resolver = Arc::new(FlodbaddResolver::new());
+        let dst_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 50));
+        let answers = CustomDashMap::new("dns_resolutions");
+        answers.insert(dst_ip, "files.example.com".to_string());
+        assert_eq!(resolver.add_dns_resolutions(&answers), 1);
+
+        let session = Session {
+            protocol: Protocol::TCP,
+            src_ip: IpAddr::V4(Ipv4Addr::new(10, 1, 0, 4)),
+            src_port: 50123,
+            dst_ip,
+            dst_port: 443,
+        };
+        sessions.insert(
+            session.clone(),
+            SessionInfo {
+                session: session.clone(),
+                ..SessionInfo::default()
+            },
+        );
+        current_sessions.write().await.push(session.clone());
+
+        // The processor's map no longer holds the address.
+        let processor_map = Arc::new(CustomDashMap::new("dns_resolutions"));
+        FlodbaddCapture::populate_domain_names(
+            &sessions,
+            &Some(resolver),
+            &processor_map,
+            &current_sessions,
+        )
+        .await;
+
+        let info = sessions.get(&session).expect("session kept");
+        assert_eq!(info.dst_domain.as_deref(), Some("files.example.com"));
+        assert_eq!(info.dst_domain_type, DomainResolutionType::Forward);
     }
 
     #[tokio::test]

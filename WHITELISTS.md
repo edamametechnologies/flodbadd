@@ -184,8 +184,10 @@ conforms nothing.
    name: the lookup is answered after the connection opened, and the session
    would otherwise conform before the answer and not after. An observed DNS
    answer or the session's own ClientHello makes the name count again
-   (`SessionInfo::record_resolved_names`). Every other endpoint reads a
-   reverse-lookup name as a name.
+   (`SessionInfo::record_resolved_names`). The resolver's copy of an observed
+   DNS answer keeps that source, and a reverse lookup that completes later
+   does not replace it (`FlodbaddResolver::get_resolved_name`). Every other
+   endpoint reads a reverse-lookup name as a name.
 
 Evaluation covers egress sessions only (`is_egress_session`).
 
