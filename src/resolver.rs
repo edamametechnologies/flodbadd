@@ -484,6 +484,13 @@ impl FlodbaddResolver {
         );
     }
 
+    /// Records `domain` as the answer of a completed reverse lookup of `ip`
+    /// (tests: no resolver is queried).
+    #[cfg(test)]
+    pub(crate) fn record_reverse_lookup_for_tests(&self, ip: IpAddr, domain: &str) {
+        Self::record_lookup_result(&self.reverse_dns, ip, domain.to_string());
+    }
+
     /// The name the resolver has for `ip_addr`, with where it came from: an
     /// observed DNS answer (`Forward`) or a reverse lookup of the address
     /// (`Reverse`). `None` while the lookup is pending.

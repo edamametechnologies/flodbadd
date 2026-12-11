@@ -2565,12 +2565,18 @@ pub fn parse_custom_whitelists(whitelist_json: &str) -> Result<WhitelistsJSON> {
     Ok(parsed)
 }
 
+/// Whether a destination's name, with this source, came only from a reverse
+/// lookup of its address: no observed DNS answer and no TLS ClientHello
+/// named it. The one place the capture path and [`SessionFields::of`] decide
+/// it ([`endpoint_matches_fields`]).
+fn name_from_reverse_lookup_only(source: DomainResolutionType) -> bool {
+    source == DomainResolutionType::Reverse
+}
+
 /// The session attributes an endpoint is matched on.
 struct SessionFields<'a> {
     domain: Option<&'a str>,
-    /// The destination's name came only from a reverse lookup of its address
-    /// (`DomainResolutionType::Reverse`): no observed DNS answer and no TLS
-    /// ClientHello named it.
+    /// See [`name_from_reverse_lookup_only`].
     domain_from_reverse_lookup: bool,
     ip: String,
     port: u16,
@@ -2585,7 +2591,7 @@ impl<'a> SessionFields<'a> {
     fn of(session: &'a SessionInfo) -> Self {
         SessionFields {
             domain: session.dst_domain.as_deref(),
-            domain_from_reverse_lookup: session.dst_domain_type == DomainResolutionType::Reverse,
+            domain_from_reverse_lookup: name_from_reverse_lookup_only(session.dst_domain_type),
             ip: session.session.dst_ip.to_string(),
             port: session.session.dst_port,
             protocol: session.session.protocol.to_string(),
@@ -2787,7 +2793,7 @@ pub async fn is_session_in_whitelist(
 
     let fields = SessionFields {
         domain: session_domain,
-        domain_from_reverse_lookup: session_domain_source == DomainResolutionType::Reverse,
+        domain_from_reverse_lookup: name_from_reverse_lookup_only(session_domain_source),
         ip: session_ip.unwrap_or_default().to_string(),
         port,
         protocol: protocol.to_string(),
@@ -7860,6 +7866,49 @@ mod tests {
     /// session an owner entry covers while it has no name still conforms once
     /// the reverse lookup of its address names it, and no longer once an
     /// observed DNS answer gives the same name.
+    /// The capture path's matcher: an owner entry restricted to
+    /// destinations without a name covers a session named only by a
+    /// reverse lookup, and not one named by an observed DNS answer, by the
+    /// session's own ClientHello, or by a source not recorded.
+    #[tokio::test]
+    #[serial]
+    async fn test_is_session_in_whitelist_reads_only_a_reverse_lookup_name_as_no_name() {
+        overwrite_with_test_data(model(vec![wl(
+            "owner_only",
+            None,
+            vec![WhitelistEndpoint {
+                as_number: Some(8075),
+                port: Some(443),
+                unresolved_only: Some(true),
+                ..ep()
+            }],
+        )]))
+        .await;
+        let name = "files.example.net";
+        for (domain, source, expected) in [
+            (None, DomainResolutionType::None, true),
+            (Some(name), DomainResolutionType::Reverse, true),
+            (Some(name), DomainResolutionType::Forward, false),
+            (Some(name), DomainResolutionType::SNI, false),
+            (Some(name), DomainResolutionType::None, false),
+        ] {
+            let (ok, why) = is_session_in_whitelist(
+                domain,
+                Some("20.60.10.10"),
+                443,
+                "TCP",
+                "owner_only",
+                Some(8075),
+                Some("US"),
+                Some("MICROSOFT-CORP-MSN-AS-BLOCK"),
+                None,
+                source,
+            )
+            .await;
+            assert_eq!(ok, expected, "{:?} from {:?}: {:?}", domain, source, why);
+        }
+    }
+
     #[tokio::test]
     #[serial]
     async fn test_recompute_reads_a_reverse_lookup_name_as_no_name_for_owner_entries() {
