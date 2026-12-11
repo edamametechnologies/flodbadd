@@ -499,14 +499,17 @@ fn former_any_tenant_names_of_another_tenant_do_not_conform() {
             Some("Runner.Worker"),
         )
     ));
-    let vm_agent = session(
+    // An Azure storage account whose name starts with umsa (seen on the
+    // hosted Ubuntu runners): the pattern admits every account so named,
+    // whoever holds it, and only the Ubuntu list carries it.
+    let umsa_account = session(
         Some("umsa1cgfn35wzdf3p1m4.blob.core.windows.net"),
         "20.60.10.10",
         443,
         Some(MICROSOFT),
         None,
     );
-    assert!(conforms(&model, "github_ubuntu", &vm_agent));
+    assert!(conforms(&model, "github_ubuntu", &umsa_account));
     for list in [
         "edamame",
         "builder",
@@ -514,7 +517,7 @@ fn former_any_tenant_names_of_another_tenant_do_not_conform() {
         "github_macos",
         "github_windows",
     ] {
-        assert!(!conforms(&model, list, &vm_agent), "{}", list);
+        assert!(!conforms(&model, list, &umsa_account), "{}", list);
     }
     let mirror = session(
         Some("cloud-mirror-lb.eastus.cloudapp.azure.com"),
@@ -539,8 +542,10 @@ fn former_any_tenant_names_of_another_tenant_do_not_conform() {
 }
 
 /// No list holds a wildcard over a suffix under which any customer of the
-/// provider can name a host, except the one `builder` keeps and the Azure VM
-/// agent's storage accounts on the Ubuntu image. A pattern that ends in a
+/// provider can name a host, except the one `builder` keeps (a known wide
+/// entry) and, on the Ubuntu list, the Azure storage accounts whose names
+/// start with umsa (seen on the hosted Ubuntu runners; the pattern admits
+/// any account so named, not one owner's). A pattern that ends in a
 /// wildcard covers every suffix. Host-family forms are not published:
 /// releases before them read one as a literal name.
 #[test]
@@ -559,6 +564,7 @@ fn no_list_holds_a_wildcard_over_a_shared_suffix() {
     ];
     const KEPT: [(&str, &str); 2] = [
         ("builder", "*.amazonaws.com"),
+        // Azure storage accounts whose names start with umsa.
         ("github_ubuntu", "umsa*.blob.core.windows.net"),
     ];
     let json = builtin_json();
