@@ -105,9 +105,10 @@ src/
 └── error.rs              # Error types
 ```
 
-Six data sets are published models with an embedded snapshot (`*_db.rs`):
-whitelists, blacklists, device profiles, port vulnerabilities, vendor
-vulnerabilities and the sensitive-path catalog. The snapshot is what the
+Seven data sets are published models with an embedded snapshot (`*_db.rs`):
+whitelists, the shared-infrastructure owners the whitelist matcher reads,
+blacklists, device profiles, port vulnerabilities, vendor vulnerabilities and
+the sensitive-path catalog. The snapshot is what the
 library runs on before the first download and whenever the published model
 cannot be fetched. The ASN and OUI tables (`asn_v4_db.rs`, `asn_v6_db.rs`,
 `oui_db.rs`) are compiled in and change only with a release.
@@ -289,6 +290,62 @@ struct SessionInfo {
 }
 ```
 
+### Session Times
+
+A session's `start_time`, `end_time` and `last_activity` are the times the
+capture stamped on its packets, and so is `last_modified` once a packet
+updated the session. The crate compares them with the system clock: session
+status and retention (`update_sessions_status`), the analyzer's current
+sessions, staleness and re-analysis, the incremental blacklist and whitelist
+passes, and the incremental fetches below. Every live capture is opened by
+one function (`FlodbaddCapture::open_live_capture`), with the settings
+`CaptureOpenSettings::for_platform` gives:
+
+- Linux (packet sockets) and macOS (BPF) stamp packets with the system clock.
+  No timestamp type is requested.
+- Windows: Npcap's default stamps come from the performance counter,
+  synchronized with the system clock once per capture, when the capture
+  starts. They then drift from it, by more the longer the capture stays open
+  (15.6 s ahead on a host whose capture had been open for up to about five days), and
+  miss its adjustments, until a capture opened again starts in step. The
+  capture asks for `HostHighPrec` (the precise system time), else
+  `HostLowPrec` (the system time), and logs at `info` the type the driver
+  accepted, or why packets keep the driver's clock. It asks only Npcap 1.77
+  or later (`NPCAP_RELIABLE_TIMESTAMP_TYPES`): Npcap sets a type per capture
+  from 1.20, and its changelog lists wrong stamps after a type is set up to
+  1.76. With an older Npcap, the 0.96 release `windows_npcap` installs
+  included, packets keep the driver's clock. A capture that does not open
+  with the type the driver accepted is opened again, once, on the driver's
+  clock, with a warning, and an `info` line says it runs on that clock.
+- iOS and Android do not capture packets.
+
+Where a privileged helper runs the capture for an application, the
+application's users get the Windows change once that helper is built with
+this version.
+
+The system clock can step backwards (time synchronization), so a packet's
+time can be earlier than the previous one of its session. The segment
+statistics skip a negative interarrival (with a warning) and a negative gap
+ends no segment; `last_activity` takes the earlier time, and `end_time` can
+then precede `start_time`. Status, retention and the analyzer's staleness
+compare with the present: after a step back, a session stays active,
+current and kept longer by the size of the step. The analyzer's duration
+feature is clamped at zero.
+
+The analyzer and the incremental blacklist and whitelist passes compare a
+session's `last_modified` with the system time of their own previous run, as
+the incremental fetches below do, so an update stamped no later than that run
+(after a step back, with a packet clock behind the system clock, or for a
+packet handled after a run that came later than its stamp) is taken late. The
+analyzer scores a session again within `ANALYSIS_DELAY` of its previous
+analysis only when `last_modified` is later than that analysis (or its
+criticality, the model or the thresholds changed): such an update waits out
+the delay. The incremental blacklist and whitelist passes evaluate the
+sessions modified after their previous pass: such an update waits for the
+session's next one or a full pass, while the whitelist pass evaluates a
+session it has not classified yet, and its current exceptions, whatever their
+time.
+
 ## Session Fetching API
 
 Sessions can be retrieved with either full or incremental fetching:
@@ -316,6 +373,12 @@ let new_sessions = capture.get_sessions(true).await;
 - When `incremental=true`: returns sessions where `last_modified > last_fetch_timestamp`
 - Timestamp is updated after **every** fetch (both full and incremental)
 - Sessions are only returned once unless they are modified again
+- `last_modified` is a packet's time (see Session Times) and the fetch
+  timestamp is the system clock's: an update whose packet is stamped no later
+  than the previous fetch (a packet handled after a fetch that came later
+  than its stamp, a step of the system clock back, a packet clock behind the
+  system clock) is not returned incrementally until the session is modified
+  again; a full fetch returns it
 - Use `incremental=false` on startup to establish baseline, then `true` for polling
 
 **Typical usage pattern:**

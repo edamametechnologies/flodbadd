@@ -106,6 +106,456 @@ fn own_ips_of(interface: &FlodbaddInterface) -> HashSet<IpAddr> {
     ips
 }
 
+/// The platforms a live capture runs on (the module is compiled on these
+/// three only). A build has its own platform's variant; the tests have all
+/// three, to read each platform's settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CapturePlatform {
+    #[cfg(any(test, target_os = "linux"))]
+    Linux,
+    #[cfg(any(test, target_os = "macos"))]
+    MacOs,
+    #[cfg(any(test, target_os = "windows"))]
+    Windows,
+}
+
+impl CapturePlatform {
+    fn current() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            CapturePlatform::Linux
+        }
+        #[cfg(target_os = "macos")]
+        {
+            CapturePlatform::MacOs
+        }
+        #[cfg(target_os = "windows")]
+        {
+            CapturePlatform::Windows
+        }
+    }
+}
+
+/// The settings a live capture is opened with. Every capture flodbadd opens
+/// goes through `FlodbaddCapture::open_live_capture` with the settings of the
+/// platform it runs on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CaptureOpenSettings {
+    /// Deliver each packet as soon as it is available instead of in batches.
+    immediate_mode: bool,
+    /// The capture buffer in bytes; `None` keeps the library's default.
+    buffer_size: Option<i32>,
+    promisc: bool,
+    /// The read timeout, which bounds delivery latency on a quiet link.
+    timeout_ms: i32,
+    /// The packet timestamp types to request, in order of preference: the
+    /// first one the library accepts is used. Empty keeps the driver's
+    /// default clock.
+    timestamp_types: &'static [pcap::TimestampType],
+}
+
+impl CaptureOpenSettings {
+    fn for_platform(platform: CapturePlatform) -> Self {
+        // Capture delivery mode.
+        //
+        // On Linux, immediate_mode(true) makes libpcap return from each
+        // read as soon as a single packet is available. Combined with the
+        // kernel coalescing TCP segments via GRO into large "super
+        // packets", a busy interface then drives one userspace wakeup +
+        // syscall per delivered packet, which shows up as sustained
+        // capture-thread CPU (observed at ~40% of a core on a Linux
+        // desktop host). Disabling immediate mode and giving the kernel an
+        // 8 MiB capture ring lets packets be delivered in batches; the
+        // 100ms read timeout still bounds delivery latency on quiet
+        // links, so session/DNS/L7 processing is unaffected.
+        //
+        // macOS (BPF) and Windows (Npcap) do not exhibit the same
+        // per-packet syscall storm in the measured CPU profiles, so they keep
+        // immediate mode for the lowest-latency delivery.
+        let (immediate_mode, buffer_size) = match platform {
+            #[cfg(any(test, target_os = "linux"))]
+            CapturePlatform::Linux => (false, Some(8 * 1024 * 1024)),
+            #[cfg(any(test, target_os = "macos"))]
+            CapturePlatform::MacOs => (true, None),
+            #[cfg(any(test, target_os = "windows"))]
+            CapturePlatform::Windows => (true, None),
+        };
+        // Packet timestamps.
+        //
+        // Session times are packet times, and they are compared with the
+        // system clock: activity, retention and incremental fetches here,
+        // and by every reader that compares a session with a time of its
+        // own. Linux (the kernel's real-time clock) and macOS (BPF's
+        // `microtime`) stamp packets with the system clock by default.
+        // Npcap's default is the performance counter, synchronized with the
+        // system clock once per capture, when the capture starts. Its stamps
+        // then drift from the system clock, in either direction, by more the
+        // longer the capture stays open (measured 15.6 s ahead on a Windows
+        // 10 host whose capture had been open for up to about five days),
+        // and miss the clock's adjustments, until a capture opened again
+        // starts in step.
+        // Npcap 1.20 and later offer the system clock per capture:
+        // `HostHighPrec` (`KeQuerySystemTimePrecise`), else `HostLowPrec`
+        // (`KeQuerySystemTime`, a clock tick's resolution).
+        let timestamp_types: &'static [pcap::TimestampType] = match platform {
+            #[cfg(any(test, target_os = "windows"))]
+            CapturePlatform::Windows => &[
+                pcap::TimestampType::HostHighPrec,
+                pcap::TimestampType::HostLowPrec,
+            ],
+            #[cfg(any(test, target_os = "linux"))]
+            CapturePlatform::Linux => &[],
+            #[cfg(any(test, target_os = "macos"))]
+            CapturePlatform::MacOs => &[],
+        };
+        CaptureOpenSettings {
+            immediate_mode,
+            buffer_size,
+            promisc: false,
+            timeout_ms: 100,
+            timestamp_types,
+        }
+    }
+
+    /// The same settings with no timestamp type requested.
+    fn with_driver_default_clock(self) -> Self {
+        CaptureOpenSettings {
+            timestamp_types: &[],
+            ..self
+        }
+    }
+}
+
+/// What became of the timestamp types a capture requested.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TimestampRequest {
+    /// None was requested: the driver's default clock.
+    NotRequested,
+    /// The library accepted this type.
+    Accepted(pcap::TimestampType),
+    /// The library refused every type requested: the driver's default clock.
+    Refused,
+    /// The library loaded has no call to set a type: the driver's default
+    /// clock.
+    Unavailable,
+    /// The library loaded is a version whose per-capture timestamp types are
+    /// known to misbehave, so none was requested: the driver's default
+    /// clock.
+    Withheld,
+    /// The library accepted this type and the capture did not activate with
+    /// it, so it was opened again with no type: the driver's default clock.
+    FellBack(pcap::TimestampType),
+}
+
+/// The calls the open path makes on an inactive capture. A trait so a test
+/// can record the calls each platform's settings make, and follow the open
+/// path through a failed activation.
+trait InactiveCaptureSetup: Sized {
+    /// The capture once activated.
+    type Active;
+    fn set_immediate_mode(self, on: bool) -> Self;
+    fn set_buffer_size(self, bytes: i32) -> Self;
+    fn set_promisc(self, on: bool) -> Self;
+    fn set_timeout(self, ms: i32) -> Self;
+    /// Whether the library loaded sets timestamp types per capture without
+    /// known defects.
+    fn sets_timestamp_types_reliably(&self) -> bool;
+    /// Requests a packet timestamp type. Returns libpcap's answer
+    /// (`pcap_set_tstamp_type`: 0 when accepted), or `None` when the library
+    /// loaded has no such call.
+    fn request_timestamp_type(&mut self, tstamp: pcap::TimestampType) -> Option<i32>;
+    /// Activates the capture (`pcap_activate`).
+    fn activate(self) -> std::result::Result<Self::Active, pcap::Error>;
+}
+
+impl InactiveCaptureSetup for Capture<pcap::Inactive> {
+    type Active = Capture<pcap::Active>;
+
+    fn set_immediate_mode(self, on: bool) -> Self {
+        self.immediate_mode(on)
+    }
+
+    fn set_buffer_size(self, bytes: i32) -> Self {
+        self.buffer_size(bytes)
+    }
+
+    fn set_promisc(self, on: bool) -> Self {
+        self.promisc(on)
+    }
+
+    fn set_timeout(self, ms: i32) -> Self {
+        self.timeout(ms)
+    }
+
+    fn sets_timestamp_types_reliably(&self) -> bool {
+        libpcap_timestamps::sets_types_reliably()
+    }
+
+    fn request_timestamp_type(&mut self, tstamp: pcap::TimestampType) -> Option<i32> {
+        // The crate's own setter discards libpcap's answer, and is compiled
+        // only when its build script found libpcap 1.2.1 or later, which on
+        // Windows depends on where the build host's `wpcap.dll` is.
+        libpcap_timestamps::set_tstamp_type(self.as_ptr().cast(), tstamp as i32)
+    }
+
+    fn activate(self) -> std::result::Result<Capture<pcap::Active>, pcap::Error> {
+        self.open()
+    }
+}
+
+/// Applies `settings` to an inactive capture, in the order the open path
+/// has always set them, then requests the timestamp types in their order of
+/// preference until one is accepted.
+fn configure_capture<C: InactiveCaptureSetup>(
+    cap: C,
+    settings: &CaptureOpenSettings,
+) -> (C, TimestampRequest) {
+    let mut cap = cap.set_immediate_mode(settings.immediate_mode);
+    if let Some(bytes) = settings.buffer_size {
+        cap = cap.set_buffer_size(bytes);
+    }
+    let mut cap = cap
+        .set_promisc(settings.promisc)
+        .set_timeout(settings.timeout_ms);
+    if settings.timestamp_types.is_empty() {
+        return (cap, TimestampRequest::NotRequested);
+    }
+    if !cap.sets_timestamp_types_reliably() {
+        return (cap, TimestampRequest::Withheld);
+    }
+    let mut request = TimestampRequest::Refused;
+    for &tstamp in settings.timestamp_types {
+        match cap.request_timestamp_type(tstamp) {
+            Some(0) => {
+                request = TimestampRequest::Accepted(tstamp);
+                break;
+            }
+            Some(_) => request = TimestampRequest::Refused,
+            None => {
+                request = TimestampRequest::Unavailable;
+                break;
+            }
+        }
+    }
+    (cap, request)
+}
+
+/// Logs, once per opened capture, the packet timestamp type it requested and
+/// the library's answer. Nothing is logged when no type was requested.
+fn log_capture_clock(interface: &str, settings: &CaptureOpenSettings, request: TimestampRequest) {
+    match request {
+        TimestampRequest::NotRequested => {}
+        TimestampRequest::Accepted(tstamp) => info!(
+            "Capture on {}: packet timestamp type {:?} requested and accepted",
+            interface, tstamp
+        ),
+        TimestampRequest::Refused => info!(
+            "Capture on {}: packet timestamp types {:?} requested and not offered by the driver; packet times keep the driver's default clock",
+            interface, settings.timestamp_types
+        ),
+        TimestampRequest::Unavailable => info!(
+            "Capture on {}: packet timestamp types {:?} requested, but the capture library cannot set one; packet times keep the driver's default clock",
+            interface, settings.timestamp_types
+        ),
+        TimestampRequest::Withheld => info!(
+            "Capture on {}: packet timestamp types {:?} not requested, the capture library sets them reliably from Npcap {}.{}; packet times keep the driver's default clock",
+            interface,
+            settings.timestamp_types,
+            NPCAP_RELIABLE_TIMESTAMP_TYPES.0,
+            NPCAP_RELIABLE_TIMESTAMP_TYPES.1
+        ),
+        TimestampRequest::FellBack(tstamp) => info!(
+            "Capture on {}: packet times keep the driver's default clock, because the capture did not open with the accepted timestamp type {:?}",
+            interface, tstamp
+        ),
+    }
+}
+
+/// Why a live capture did not open.
+#[derive(Debug)]
+enum CaptureOpenFailure {
+    /// The handle could not be created (`pcap_create`).
+    Create(pcap::Error),
+    /// The handle did not activate (`pcap_activate`), with what became of
+    /// the timestamp types it requested.
+    Activate(pcap::Error, TimestampRequest),
+}
+
+/// Creates a capture handle with `create`, applies `settings` to it and
+/// activates it.
+fn open_configured<C: InactiveCaptureSetup>(
+    create: impl FnOnce() -> std::result::Result<C, pcap::Error>,
+    settings: &CaptureOpenSettings,
+) -> std::result::Result<(C::Active, TimestampRequest), CaptureOpenFailure> {
+    let cap = create().map_err(CaptureOpenFailure::Create)?;
+    let (cap, timestamps) = configure_capture(cap, settings);
+    cap.activate()
+        .map(|cap| (cap, timestamps))
+        .map_err(|e| CaptureOpenFailure::Activate(e, timestamps))
+}
+
+/// Opens a live capture on `interface` with `settings`, creating each handle
+/// with `create`, and logs the packet clock it opened on
+/// (`log_capture_clock`). libpcap fails the whole activation when the driver
+/// does not take a timestamp type it listed, so an activation that fails
+/// after the library accepted a type is tried once more with no type, on the
+/// driver's default clock, rather than leaving the interface without a
+/// capture; any other failure is not retried. Returns the settings of the
+/// last attempt and its outcome.
+fn open_with_clock_fallback<C: InactiveCaptureSetup>(
+    interface: &str,
+    mut settings: CaptureOpenSettings,
+    mut create: impl FnMut() -> std::result::Result<C, pcap::Error>,
+) -> (
+    CaptureOpenSettings,
+    std::result::Result<(C::Active, TimestampRequest), CaptureOpenFailure>,
+) {
+    let mut opened = open_configured(&mut create, &settings);
+    if let Err(CaptureOpenFailure::Activate(e, TimestampRequest::Accepted(tstamp))) = &opened {
+        let tstamp = *tstamp;
+        warn!(
+            "Capture on {} did not open with timestamp type {:?} ({}); opening it on the driver's default clock",
+            interface, tstamp, e
+        );
+        settings = settings.with_driver_default_clock();
+        opened = open_configured(&mut create, &settings)
+            .map(|(cap, _)| (cap, TimestampRequest::FellBack(tstamp)));
+    }
+    if let Ok((_, timestamps)) = &opened {
+        log_capture_clock(interface, &settings, *timestamps);
+    }
+    (settings, opened)
+}
+
+/// The first Npcap release whose per-capture timestamp types the capture
+/// requests. Npcap sets a timestamp type per capture handle from 1.20, and
+/// its changelog lists defects up to 1.76: inaccurate times while handles
+/// use different types (through 1.73), every packet with the same time
+/// (1.74, and after a change of type in 1.75 and 1.76).
+const NPCAP_RELIABLE_TIMESTAMP_TYPES: (u32, u32) = (1, 77);
+
+/// Whether a `pcap_lib_version()` text names an Npcap release that sets
+/// timestamp types per capture reliably (`NPCAP_RELIABLE_TIMESTAMP_TYPES`).
+/// Any other library, or a text that does not parse, is not asked.
+#[cfg(any(target_os = "windows", test))]
+fn npcap_sets_timestamp_types(lib_version: &str) -> bool {
+    let Some(rest) = lib_version.strip_prefix("Npcap version ") else {
+        return false;
+    };
+    let number: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    let mut parts = number.split('.').map(str::parse::<u32>);
+    match (parts.next(), parts.next()) {
+        (Some(Ok(major)), Some(Ok(minor))) => (major, minor) >= NPCAP_RELIABLE_TIMESTAMP_TYPES,
+        _ => false,
+    }
+}
+
+/// libpcap's `pcap_set_tstamp_type`, looked up in the `wpcap.dll` the process
+/// loaded rather than imported: a `wpcap.dll` older than libpcap 1.2 has no
+/// such call, and a missing import of the delay-loaded library stops the
+/// process at the call.
+#[cfg(target_os = "windows")]
+mod libpcap_timestamps {
+    use super::npcap_sets_timestamp_types;
+    use std::ffi::{c_char, c_int, c_void, CStr};
+    use std::sync::OnceLock;
+    use windows::core::{s, w, PCSTR};
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+
+    /// The address of `name` in the loaded `wpcap.dll`, if both exist.
+    ///
+    /// The module is the one the process's import of `wpcap.dll` loaded
+    /// (delay-loaded in MSVC builds, bound at process start in GNU builds),
+    /// through which the pcap crate calls `pcap_create`
+    /// and every other libpcap function: the loader binds an import to the
+    /// module already loaded under its name, and `GetModuleHandleW` finds
+    /// that module. The process never unloads it (nothing frees the library
+    /// or unloads the delay-loaded import), so an address read here stays
+    /// valid. The address has `FARPROC`'s type; each caller transmutes it to
+    /// its export's own signature.
+    pub(super) fn wpcap_proc(name: PCSTR) -> Option<unsafe extern "system" fn() -> isize> {
+        // SAFETY: both calls take a NUL-terminated literal and only read the
+        // process's module list.
+        let module = unsafe { GetModuleHandleW(w!("wpcap.dll")) }.ok()?;
+        unsafe { GetProcAddress(module, name) }
+    }
+
+    /// `pcap_lib_version()` of the loaded `wpcap.dll`.
+    pub(super) fn lib_version() -> Option<String> {
+        type LibVersion = unsafe extern "C" fn() -> *const c_char;
+        let proc = wpcap_proc(s!("pcap_lib_version"))?;
+        // SAFETY: `proc` is an export of the loaded `wpcap.dll`, which stays
+        // loaded (`wpcap_proc`). The export is libpcap's `const char
+        // *pcap_lib_version(void)`, with the C calling convention the
+        // transmuted type gives the call (see `set_tstamp_type`), and returns
+        // a NUL-terminated string the library keeps for the life of the
+        // process.
+        let version: LibVersion = unsafe { std::mem::transmute(proc) };
+        let text = unsafe { version() };
+        if text.is_null() {
+            return None;
+        }
+        Some(
+            unsafe { CStr::from_ptr(text) }
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
+
+    /// Whether the loaded `wpcap.dll` is an Npcap release that sets
+    /// timestamp types per capture reliably. The version is read and parsed
+    /// once per process: the module stays loaded, so its version cannot
+    /// change, and the library builds its version text on its first call.
+    /// The only caller asks after `pcap_create` made a handle through the
+    /// module, so the module is loaded when the version is read.
+    pub(super) fn sets_types_reliably() -> bool {
+        static RELIABLE: OnceLock<bool> = OnceLock::new();
+        *RELIABLE.get_or_init(|| {
+            lib_version().is_some_and(|version| npcap_sets_timestamp_types(&version))
+        })
+    }
+
+    pub(super) fn set_tstamp_type(handle: *mut c_void, tstamp: c_int) -> Option<c_int> {
+        type SetTstampType = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+        let proc = wpcap_proc(s!("pcap_set_tstamp_type"))?;
+        // SAFETY: `proc` is an export of the `wpcap.dll` whose `pcap_create`
+        // made `handle`, and that module stays loaded (`wpcap_proc`). The
+        // export is libpcap's `int pcap_set_tstamp_type(pcap_t *, int)`,
+        // declared with the C calling convention, which is the convention the
+        // transmuted type gives the call: on 64-bit Windows it is the same as
+        // the `"system"` convention of the address read, and on 32-bit x86
+        // the export is cdecl (`"C"`), not stdcall (`"system"`). `handle` is
+        // a live capture handle that is not yet activated.
+        let set: SetTstampType = unsafe { std::mem::transmute(proc) };
+        Some(unsafe { set(handle, tstamp) })
+    }
+}
+
+/// libpcap's `pcap_set_tstamp_type`, part of every libpcap since 1.2.
+#[cfg(not(target_os = "windows"))]
+mod libpcap_timestamps {
+    use std::ffi::{c_int, c_void};
+
+    extern "C" {
+        fn pcap_set_tstamp_type(handle: *mut c_void, tstamp: c_int) -> c_int;
+    }
+
+    /// No defect of per-capture timestamp types is known in the system
+    /// libpcap of Linux or macOS (where the capture requests none).
+    pub(super) fn sets_types_reliably() -> bool {
+        true
+    }
+
+    pub(super) fn set_tstamp_type(handle: *mut c_void, tstamp: c_int) -> Option<c_int> {
+        // SAFETY: `handle` is a live capture handle that is not yet
+        // activated.
+        Some(unsafe { pcap_set_tstamp_type(handle, tstamp) })
+    }
+}
+
 pub struct FlodbaddCapture {
     interfaces: Arc<CustomRwLock<FlodbaddInterfaces>>,
     capture_task_handles: Arc<CustomDashMap<String, TaskHandle>>,
@@ -972,52 +1422,89 @@ impl FlodbaddCapture {
     /// [`Whitelists::fold_host_families`]; `None` folds by digits only).
     /// Entries a person wrote are kept as they are.
     ///
+    /// The loaded list is read under the policy in force before the sessions
+    /// are matched, as [`Whitelists::augment_with_sessions`] reads its base: a
+    /// learned family the policy would not form is dropped, so the names of it
+    /// that the capture holds do not conform and are learned again under the
+    /// policy in the same run. The sessions matched are the capture's egress
+    /// sessions, against the whitelist it enforces; none while it enforces
+    /// none (an empty name with the built-in lists loaded). They are copied
+    /// before they are matched, as the capture's own evaluation copies them:
+    /// no part of the session map stays locked while they are matched.
+    ///
+    /// Two entries are one only when every field that changes what they allow
+    /// is the same (as when two custom whitelists are merged): entries a
+    /// person wrote with other names, addresses or ports are all kept. When
+    /// the loaded list is a custom one, its other whitelists are kept as they
+    /// are in the result, so a parent `custom_whitelist` extends is still
+    /// defined there.
+    ///
     /// # Returns
     /// * `Result<(String, f64)>` - The new whitelist JSON and the percentage of
-    ///   its entries that allow something the loaded one did not
+    ///   its entries that allow something the loaded one, read under the
+    ///   policy in force, did not: the names learned in place of a dropped
+    ///   family count, a removal does not
     pub async fn augment_custom_whitelists_with_ownership(
         &self,
         ownership: Option<&HostOwnership>,
     ) -> Result<(String, f64)> {
-        let old_whitelist_json = crate::whitelists::current_json().await;
-        // Ensure sessions are up to date so that exceptions have latest data
+        // Ensure the sessions are up to date
         self.update_sessions().await;
 
-        use crate::whitelists::{WhitelistEndpoint, WhitelistInfo, Whitelists, WhitelistsJSON};
+        use crate::whitelists::{
+            ReadUnderPolicy, WhitelistEndpoint, WhitelistInfo, Whitelists, WhitelistsJSON,
+            CUSTOM_WHITELIST_NAME,
+        };
         use chrono::Local;
         use serde_json;
 
-        // 1. Collect existing endpoints *and* inheritance from the current custom whitelist
-        let mut combined_endpoints: Vec<WhitelistEndpoint> = Vec::new();
-        let current_json = crate::whitelists::current_json().await;
-        let mut current_extends: Option<Vec<String>> = None;
-
-        if let Some(custom_info) = current_json
-            .whitelists
-            .iter()
-            .find(|info| info.name == "custom_whitelist")
-        {
-            combined_endpoints.extend(custom_info.endpoints.clone());
-            current_extends = custom_info.extends.clone();
-        }
-
-        // 2. Build endpoints from current whitelist exceptions (non-conforming sessions)
-        //    Re-use the helper that converts sessions → endpoints via Whitelists::new_from_sessions
-        let exception_keys = {
-            let guard = self.whitelist_exceptions.read().await;
-            guard.clone()
-        };
-
-        let mut exception_infos: Vec<crate::sessions::SessionInfo> = Vec::new();
-        for key in exception_keys {
-            if let Some(entry) = self.sessions.get(&key) {
-                exception_infos.push(entry.clone());
+        // 1. The loaded whitelists under the policy in force, and the
+        //    sessions they do not cover. Like the capture's own evaluation,
+        //    nothing is matched while no whitelist is enforced, and the
+        //    egress sessions are copied first, so no shard of the session map
+        //    stays locked while they are matched.
+        let loaded = whitelists::current_json().await;
+        let whitelist_name = self.whitelist_name.read().await.clone();
+        let custom = whitelists::is_custom().await;
+        let enforced = !whitelist_name.is_empty() || custom;
+        let read = ReadUnderPolicy::new(&loaded, &whitelist_name, ownership);
+        let mut non_conforming: Vec<SessionInfo> = Vec::new();
+        if enforced {
+            let egress: Vec<SessionInfo> = self
+                .sessions
+                .iter()
+                .filter(|entry| whitelists::is_egress_session(entry.value()))
+                .map(|entry| entry.value().clone())
+                .collect();
+            for (index, session) in egress.into_iter().enumerate() {
+                if !read.covers(&session) {
+                    non_conforming.push(session);
+                }
+                if (index + 1) % 200 == 0 {
+                    tokio::task::yield_now().await;
+                }
             }
         }
 
-        if !exception_infos.is_empty() {
-            let whitelist_from_exceptions = Whitelists::new_from_sessions(&exception_infos);
-            if let Some(info) = whitelist_from_exceptions.whitelists.get("custom_whitelist") {
+        // 2. The endpoints and inheritance of the custom whitelist as read
+        //    and, when the loaded list is a custom one, its other whitelists,
+        //    kept as they are: `custom_whitelist` may extend them
+        let mut combined_endpoints: Vec<WhitelistEndpoint> = Vec::new();
+        let mut current_extends: Option<Vec<String>> = None;
+        let mut other_lists: Vec<WhitelistInfo> = Vec::new();
+        for info in &read.kept.whitelists {
+            if info.name == CUSTOM_WHITELIST_NAME {
+                combined_endpoints.extend(info.endpoints.clone());
+                current_extends = info.extends.clone();
+            } else if custom {
+                other_lists.push(info.clone());
+            }
+        }
+
+        // 3. The entries learned from the sessions it does not cover
+        if !non_conforming.is_empty() {
+            let learned = Whitelists::new_from_sessions(&non_conforming);
+            if let Some(info) = learned.whitelists.get(CUSTOM_WHITELIST_NAME) {
                 combined_endpoints.extend(info.endpoints.clone());
             };
         }
@@ -1027,25 +1514,15 @@ impl FlodbaddCapture {
             endpoint.process = None;
         }
 
-        // 3. De-duplicate endpoints (same logic as in Whitelists::new_from_sessions)
+        // 4. De-duplicate endpoints by every field that changes what they
+        //    allow, as when two custom whitelists are merged: two entries a
+        //    person wrote with other names, addresses or ports are both kept
         let mut unique = std::collections::HashSet::new();
-        combined_endpoints.retain(|ep| {
-            let fingerprint = (
-                ep.domain.clone(),
-                ep.ip.clone(),
-                ep.port,
-                ep.protocol.clone(),
-                ep.as_number,
-                ep.as_country.clone(),
-                ep.as_owner.clone(),
-                ep.unresolved_only,
-            );
-            unique.insert(fingerprint)
-        });
+        combined_endpoints.retain(|ep| unique.insert(whitelists::endpoint_fingerprint(ep)));
 
-        // 4. Assemble the final Whitelists structure
+        // 5. Assemble the final Whitelists structure
         let raw_info = WhitelistInfo {
-            name: "custom_whitelist".to_string(),
+            name: CUSTOM_WHITELIST_NAME.to_string(),
             extends: current_extends, // preserve any existing inheritance chain
             endpoints: combined_endpoints,
         };
@@ -1058,16 +1535,17 @@ impl FlodbaddCapture {
             signature: None,
             whitelists: {
                 let map = CustomDashMap::new("whitelists");
-                map.insert("custom_whitelist".to_string(), whitelist_info);
+                map.insert(CUSTOM_WHITELIST_NAME.to_string(), whitelist_info);
                 std::sync::Arc::new(map)
             },
         };
 
-        let new_whitelist_json: WhitelistsJSON = whitelists.into();
-        // Check if the old whitelist is the same as the new one
-        let number_of_differences = new_whitelist_json
-            .clone()
-            .compare_whitelist(old_whitelist_json);
+        let mut new_whitelist_json: WhitelistsJSON = whitelists.into();
+        // Against the loaded list as the policy reads it: a dropped family
+        // allows nothing there, so the names learned in its place count. Only
+        // `custom_whitelist` is compared: the other lists are kept unchanged
+        let number_of_differences = new_whitelist_json.clone().compare_whitelist(read.kept);
+        new_whitelist_json.whitelists.extend(other_lists);
         let json_str = serde_json::to_string(&new_whitelist_json)?;
         Ok((json_str, number_of_differences))
     }
@@ -1470,6 +1948,21 @@ impl FlodbaddCapture {
         }
     }
 
+    /// Opens a live capture on `device` (named `interface`) with `settings`:
+    /// the one place flodbadd opens a capture (`open_with_clock_fallback`).
+    /// Returns the settings of the last attempt, and the active handle with
+    /// what became of the timestamp types it requested.
+    fn open_live_capture(
+        device: &pcap::Device,
+        interface: &str,
+        settings: CaptureOpenSettings,
+    ) -> (
+        CaptureOpenSettings,
+        std::result::Result<(Capture<pcap::Active>, TimestampRequest), CaptureOpenFailure>,
+    ) {
+        open_with_clock_fallback(interface, settings, || Capture::from_device(device.clone()))
+    }
+
     async fn start_capture_task_for_device(
         &self,
         device: &pcap::Device,
@@ -1501,9 +1994,14 @@ impl FlodbaddCapture {
 
         // Spawn the capture task
         let handle = tokio::spawn(async move {
-            let mut cap = match Capture::from_device(device_clone.clone()) {
-                Ok(cap) => cap,
-                Err(e) => {
+            let (settings, opened) = Self::open_live_capture(
+                &device_clone,
+                &interface_name_clone,
+                CaptureOpenSettings::for_platform(CapturePlatform::current()),
+            );
+            let mut cap = match opened {
+                Ok((cap, _)) => cap,
+                Err(failure) => {
                     // Gather diagnostics about the selected device and environment
                     let device_name = device_clone.name.clone();
                     let addr_list: Vec<String> = device_clone
@@ -1523,75 +2021,24 @@ impl FlodbaddCapture {
                     // upstream: the interface addresses and the device list
                     // identify the host and change with the network, so
                     // they go in the warning after it.
-                    error!("Failed to create capture on device: {}", e);
-                    warn!(
-                        "Capture creation failed (debug={:?}); device='{}', interface='{}', addresses={:?}, planned_settings={{immediate_mode=(linux:false,other:true), promisc=false, timeout_ms=100}}, available_devices={:?}",
-                        e,
-                        device_name,
-                        interface_name_clone,
-                        addr_list,
-                        available_devices
-                    );
-
-                    return;
-                }
-            };
-
-            // Capture delivery mode.
-            //
-            // On Linux, immediate_mode(true) makes libpcap return from each
-            // read as soon as a single packet is available. Combined with the
-            // kernel coalescing TCP segments via GRO into large "super
-            // packets", a busy interface then drives one userspace wakeup +
-            // syscall per delivered packet, which shows up as sustained
-            // capture-thread CPU (observed at ~40% of a core on a Linux
-            // desktop host). Disabling immediate mode and giving the kernel an
-            // 8 MiB capture ring lets packets be delivered in batches; the
-            // 100ms read timeout below still bounds delivery latency on quiet
-            // links, so session/DNS/L7 processing is unaffected.
-            //
-            // macOS (BPF) and Windows (Npcap) do not exhibit the same
-            // per-packet syscall storm in the measured CPU profiles, so they keep
-            // immediate mode for the lowest-latency delivery.
-            #[cfg(target_os = "linux")]
-            {
-                cap = cap.immediate_mode(false).buffer_size(8 * 1024 * 1024);
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                cap = cap.immediate_mode(true);
-            }
-
-            // Open the capture
-            // Type is changing from Inactive to Active, we need a let
-            let mut cap = match cap.promisc(false).timeout(100).open() {
-                // Reduced timeout to 100ms
-                Ok(cap) => cap,
-                Err(e) => {
-                    // Gather diagnostics to help understand why opening failed
-                    let device_name = device_clone.name.clone();
-                    let addr_list: Vec<String> = device_clone
-                        .addresses
-                        .iter()
-                        .map(|a| a.addr.to_string())
-                        .collect();
-                    let available_devices = match pcap::Device::list() {
-                        Ok(list) => list.into_iter().map(|d| d.name).collect::<Vec<_>>(),
-                        Err(le) => {
-                            warn!("Failed to list pcap devices for diagnostics: {}", le);
-                            Vec::new()
+                    let (stage, e) = match &failure {
+                        CaptureOpenFailure::Create(e) => {
+                            error!("Failed to create capture on device: {}", e);
+                            ("creation", e)
+                        }
+                        CaptureOpenFailure::Activate(e, _) => {
+                            error!("Failed to open pcap capture: {}", e);
+                            ("open", e)
                         }
                     };
-
-                    // As above: the addresses and the device list go in the
-                    // warning, not in the error line.
-                    error!("Failed to open pcap capture: {}", e);
                     warn!(
-                        "Pcap capture open failed (debug={:?}); device='{}', interface='{}', addresses={:?}, settings={{immediate_mode=(linux:false,other:true), promisc=false, timeout_ms=100}}, available_devices={:?}",
+                        "Pcap capture {} failed (debug={:?}); device='{}', interface='{}', addresses={:?}, settings={:?}, available_devices={:?}",
+                        stage,
                         e,
                         device_name,
                         interface_name_clone,
                         addr_list,
+                        settings,
                         available_devices
                     );
 
@@ -2867,6 +3314,12 @@ impl FlodbaddCapture {
                         match blacklists::update(branch, false).await {
                             Ok(_) => info!("Blacklist cloud model updated successfully."),
                             Err(e) => warn!("Failed to update blacklist cloud model: {}", e),
+                        }
+
+                        // The shared-infrastructure owners are read by every whitelist,
+                        // a custom one included: updated whatever list is loaded
+                        if let Err(e) = whitelists::update_shared_infrastructure(branch, false).await {
+                            warn!("Failed to update the shared-infrastructure owners: {}", e);
                         }
 
                         // Update whitelists - only update if not using custom whitelist
@@ -4255,6 +4708,377 @@ mod tests {
 
         // Cleanup
         let _ = capture.set_custom_blacklists("").await;
+    }
+
+    /// The capture's augment reads the loaded list under the policy in force
+    /// before it matches the sessions: a learned family the policy would not
+    /// form is dropped, and the names of it the capture holds are learned in
+    /// the same run, and counted as changes. Without a policy the family
+    /// stays and covers them.
+    #[tokio::test]
+    #[serial]
+    async fn test_augment_relearns_a_dropped_family_in_the_same_run() {
+        use crate::whitelists::{CUSTOM_WHITELIST_NAME, LEARNED_FAMILY_DESCRIPTION_PREFIX};
+        // `<chars>` where only digits may vary (a shared-hosting suffix).
+        let family = "results<chars>.blob.core.windows.net";
+        let loaded = serde_json::json!({
+            "date": "x",
+            "signature": null,
+            "whitelists": [{
+                "name": CUSTOM_WHITELIST_NAME,
+                "extends": null,
+                "endpoints": [{
+                    "domain": family,
+                    "port": 443,
+                    "protocol": "TCP",
+                    "description": format!("{LEARNED_FAMILY_DESCRIPTION_PREFIX}{family} from 2 names"),
+                }],
+            }],
+        });
+        let ownership = HostOwnership::from_lists(
+            &["blob.core.windows.net".to_string()],
+            &["com", "net", "org"].map(String::from),
+        )
+        .expect("both lists hold entries");
+
+        let capture = FlodbaddCapture::new();
+        capture.set_custom_whitelists(&loaded.to_string()).await;
+        assert!(whitelists::is_custom().await, "the list is loaded");
+        let now = Utc::now();
+        for (last, name) in [
+            (7, "resultsone.blob.core.windows.net"),
+            (8, "resultstwo.blob.core.windows.net"),
+        ] {
+            let info = SessionInfo {
+                session: Session {
+                    protocol: Protocol::TCP,
+                    src_ip: IpAddr::V4(Ipv4Addr::new(10, 1, 0, 4)),
+                    src_port: 50000 + u16::from(last),
+                    dst_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, last)),
+                    dst_port: 443,
+                },
+                stats: SessionStats::new(now),
+                status: SessionStatus::default(),
+                is_whitelisted: WhitelistState::Unknown,
+                criticality: String::new(),
+                uid: Uuid::new_v4().to_string(),
+                last_modified: now,
+                dst_domain: Some(name.to_string()),
+                is_local_src: true,
+                is_local_dst: false,
+                is_self_src: true,
+                is_self_dst: false,
+                ..Default::default()
+            };
+            capture.sessions.insert(info.session.clone(), info);
+        }
+        let domains = |json: &str| {
+            let parsed: WhitelistsJSON = serde_json::from_str(json).unwrap();
+            let mut domains: Vec<String> = parsed
+                .whitelists
+                .iter()
+                .filter(|w| w.name == CUSTOM_WHITELIST_NAME)
+                .flat_map(|w| w.endpoints.iter())
+                .flat_map(|e| e.domain.iter().chain(e.domains.iter().flatten()).cloned())
+                .collect();
+            domains.sort();
+            domains
+        };
+
+        // No policy: the family stays, and the sessions conform to it.
+        let (out, changed) = capture
+            .augment_custom_whitelists()
+            .await
+            .expect("augment ok");
+        assert_eq!(domains(&out), vec![family.to_string()]);
+        assert_eq!(changed, 0.0);
+
+        // The policy drops the family: its names are learned in this run.
+        let (out, changed) = capture
+            .augment_custom_whitelists_with_ownership(Some(&ownership))
+            .await
+            .expect("augment ok");
+        assert_eq!(
+            domains(&out),
+            vec![
+                "resultsone.blob.core.windows.net".to_string(),
+                "resultstwo.blob.core.windows.net".to_string(),
+            ],
+            "a dropped family's names the capture holds are learned in the run that drops it"
+        );
+        assert_eq!(changed, 100.0, "the names learned in its place count");
+
+        capture.set_custom_whitelists("").await;
+    }
+
+    /// A TCP session to port 443 of 192.0.2.`last`, named `name`: opened by
+    /// this host (`egress`), or toward it from outside.
+    fn augment_session(last: u8, name: &str, egress: bool) -> SessionInfo {
+        let now = Utc::now();
+        SessionInfo {
+            session: Session {
+                protocol: Protocol::TCP,
+                src_ip: IpAddr::V4(Ipv4Addr::new(10, 1, 0, 4)),
+                src_port: 51000 + u16::from(last),
+                dst_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, last)),
+                dst_port: 443,
+            },
+            stats: SessionStats::new(now),
+            status: SessionStatus::default(),
+            is_whitelisted: WhitelistState::Unknown,
+            criticality: String::new(),
+            uid: Uuid::new_v4().to_string(),
+            last_modified: now,
+            dst_domain: Some(name.to_string()),
+            is_local_src: egress,
+            is_local_dst: !egress,
+            is_self_src: egress,
+            is_self_dst: !egress,
+            ..Default::default()
+        }
+    }
+
+    /// The names of `custom_whitelist` in an augment's result, sorted.
+    fn custom_whitelist_names(json: &str) -> Vec<String> {
+        use crate::whitelists::CUSTOM_WHITELIST_NAME;
+        let parsed: WhitelistsJSON = serde_json::from_str(json).unwrap();
+        let mut names: Vec<String> = parsed
+            .whitelists
+            .iter()
+            .filter(|w| w.name == CUSTOM_WHITELIST_NAME)
+            .flat_map(|w| w.endpoints.iter())
+            .flat_map(|e| e.domain.iter().chain(e.domains.iter().flatten()).cloned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// One whitelist `name` of one entry, `domain` on TCP port 443.
+    fn one_entry_list(name: &str, domain: &str) -> WhitelistsJSON {
+        serde_json::from_value(serde_json::json!({
+            "date": "x",
+            "signature": null,
+            "whitelists": [{
+                "name": name,
+                "extends": null,
+                "endpoints": [{"domain": domain, "port": 443, "protocol": "TCP"}],
+            }],
+        }))
+        .unwrap()
+    }
+
+    /// With a named list enforced (not a custom one), the augment learns the
+    /// sessions that list does not cover, and not those it covers.
+    #[tokio::test]
+    #[serial]
+    async fn test_augment_matches_the_named_list_it_enforces() {
+        whitelists::overwrite_with_test_data(Whitelists::new_from_json(one_entry_list(
+            "named_review",
+            "covered.example.com",
+        )))
+        .await;
+        let capture = FlodbaddCapture::new();
+        *capture.whitelist_name.write().await = "named_review".to_string();
+        for (last, name) in [(21, "covered.example.com"), (22, "other.example.com")] {
+            let info = augment_session(last, name, true);
+            capture.sessions.insert(info.session.clone(), info);
+        }
+        let (out, _) = capture.augment_custom_whitelists().await.unwrap();
+        whitelists::reset_to_default().await;
+        assert_eq!(
+            custom_whitelist_names(&out),
+            vec!["other.example.com".to_string()]
+        );
+    }
+
+    /// With no whitelist enforced, nothing is learned.
+    #[tokio::test]
+    #[serial]
+    async fn test_augment_learns_nothing_while_no_whitelist_is_enforced() {
+        whitelists::reset_to_default().await;
+        let capture = FlodbaddCapture::new();
+        assert!(capture.whitelist_name.read().await.is_empty());
+        let info = augment_session(23, "other.example.com", true);
+        capture.sessions.insert(info.session.clone(), info);
+        let (out, changed) = capture.augment_custom_whitelists().await.unwrap();
+        assert!(custom_whitelist_names(&out).is_empty(), "{out}");
+        assert_eq!(changed, 0.0);
+        // The loaded lists (the built-in ones here) are kept only beside a
+        // custom list: otherwise the output is the custom list alone.
+        assert!(!whitelists::is_custom().await);
+        let parsed: WhitelistsJSON = serde_json::from_str(&out).unwrap();
+        let lists: Vec<&str> = parsed.whitelists.iter().map(|w| w.name.as_str()).collect();
+        assert_eq!(lists, vec![crate::whitelists::CUSTOM_WHITELIST_NAME]);
+    }
+
+    /// A session toward this host is not learned.
+    #[tokio::test]
+    #[serial]
+    async fn test_augment_does_not_learn_an_inbound_session() {
+        use crate::whitelists::CUSTOM_WHITELIST_NAME;
+        let capture = FlodbaddCapture::new();
+        let custom = serde_json::to_string(&one_entry_list(
+            CUSTOM_WHITELIST_NAME,
+            "covered.example.com",
+        ))
+        .unwrap();
+        capture.set_custom_whitelists(&custom).await;
+        let info = augment_session(24, "inbound.example.com", false);
+        capture.sessions.insert(info.session.clone(), info);
+        let (out, _) = capture.augment_custom_whitelists().await.unwrap();
+        capture.set_custom_whitelists("").await;
+        assert_eq!(
+            custom_whitelist_names(&out),
+            vec!["covered.example.com".to_string()]
+        );
+    }
+
+    /// Entries a person wrote with the same port and protocol but other
+    /// names, other addresses or other ports are all kept by the augment:
+    /// everything each of them allowed is still allowed by the result.
+    #[tokio::test]
+    #[serial]
+    async fn test_augment_keeps_written_entries_that_differ_in_names_addresses_or_ports() {
+        use crate::whitelists::{PortSpec, CUSTOM_WHITELIST_NAME};
+        let custom = serde_json::json!({
+            "date": "x",
+            "signature": null,
+            "whitelists": [{
+                "name": CUSTOM_WHITELIST_NAME,
+                "extends": null,
+                "endpoints": [
+                    {"domains": ["a.example.com", "b.example.com"], "port": 443, "protocol": "TCP", "description": "person one"},
+                    {"domains": ["c.example.com", "d.example.com"], "port": 443, "protocol": "TCP", "description": "person two"},
+                    {"ips": ["203.0.113.1", "203.0.113.2"], "port": 443, "protocol": "TCP", "description": "person three"},
+                    {"ips": ["203.0.113.3"], "port": 443, "protocol": "TCP", "description": "person four"},
+                    {"domain": "p.example.com", "ports": [8443], "protocol": "TCP", "description": "person five"},
+                    {"domain": "p.example.com", "ports": [9443], "protocol": "TCP", "description": "person six"},
+                ],
+            }],
+        });
+        let capture = FlodbaddCapture::new();
+        capture.set_custom_whitelists(&custom.to_string()).await;
+        assert!(whitelists::is_custom().await);
+        let (out, _) = capture.augment_custom_whitelists().await.unwrap();
+        capture.set_custom_whitelists("").await;
+
+        // Every (name or address, port) an entry of the result allows.
+        let parsed: WhitelistsJSON = serde_json::from_str(&out).unwrap();
+        let mut allowed = std::collections::BTreeSet::new();
+        for endpoint in parsed
+            .whitelists
+            .iter()
+            .filter(|w| w.name == CUSTOM_WHITELIST_NAME)
+            .flat_map(|w| w.endpoints.iter())
+        {
+            let targets: Vec<String> = endpoint
+                .domain
+                .iter()
+                .chain(endpoint.domains.iter().flatten())
+                .chain(endpoint.ip.iter())
+                .chain(endpoint.ips.iter().flatten())
+                .cloned()
+                .collect();
+            let mut ports: Vec<u16> = endpoint.port.into_iter().collect();
+            for spec in endpoint.ports.iter().flatten() {
+                match spec {
+                    PortSpec::Single(port) => ports.push(*port),
+                    PortSpec::Range { start, end } => ports.extend(*start..=*end),
+                }
+            }
+            for target in &targets {
+                for port in &ports {
+                    allowed.insert((target.clone(), *port));
+                }
+            }
+        }
+        for (target, port) in [
+            ("a.example.com", 443),
+            ("b.example.com", 443),
+            ("c.example.com", 443),
+            ("d.example.com", 443),
+            ("203.0.113.1", 443),
+            ("203.0.113.2", 443),
+            ("203.0.113.3", 443),
+            ("p.example.com", 8443),
+            ("p.example.com", 9443),
+        ] {
+            assert!(
+                allowed.contains(&(target.to_string(), port)),
+                "{target}:{port} is no longer allowed: {out}"
+            );
+        }
+    }
+
+    /// The other whitelists of a loaded custom list are kept as they are,
+    /// so the result still defines the parent `custom_whitelist` extends and
+    /// can be loaded again; the percentage of changes counts the entries of
+    /// `custom_whitelist` only.
+    #[tokio::test]
+    #[serial]
+    async fn test_augment_keeps_the_other_lists_of_a_custom_whitelist() {
+        use crate::whitelists::CUSTOM_WHITELIST_NAME;
+        let custom = serde_json::json!({
+            "date": "x",
+            "signature": null,
+            "whitelists": [
+                {
+                    "name": "parent_review",
+                    "extends": null,
+                    "endpoints": [{"domain": "parent.example.com", "port": 443, "protocol": "TCP"}],
+                },
+                {
+                    "name": CUSTOM_WHITELIST_NAME,
+                    "extends": ["parent_review"],
+                    "endpoints": [{"domain": "own.example.com", "port": 443, "protocol": "TCP"}],
+                },
+            ],
+        });
+        let capture = FlodbaddCapture::new();
+        capture.set_custom_whitelists(&custom.to_string()).await;
+        assert!(whitelists::is_custom().await, "the list is loaded");
+        for (last, name) in [(25, "parent.example.com"), (26, "new.example.com")] {
+            let info = augment_session(last, name, true);
+            capture.sessions.insert(info.session.clone(), info);
+        }
+        let (out, changed) = capture.augment_custom_whitelists().await.unwrap();
+        capture.set_custom_whitelists("").await;
+
+        assert!(
+            whitelists::parse_custom_whitelists(&out).is_ok(),
+            "the result can be loaded again: {out}"
+        );
+        let parsed: WhitelistsJSON = serde_json::from_str(&out).unwrap();
+        let parent = parsed
+            .whitelists
+            .iter()
+            .find(|w| w.name == "parent_review")
+            .expect("the parent is kept");
+        assert_eq!(parent.endpoints.len(), 1);
+        assert_eq!(
+            parent.endpoints[0].domain.as_deref(),
+            Some("parent.example.com")
+        );
+        let own = parsed
+            .whitelists
+            .iter()
+            .find(|w| w.name == CUSTOM_WHITELIST_NAME)
+            .expect("custom_whitelist");
+        assert_eq!(own.extends, Some(vec!["parent_review".to_string()]));
+        assert_eq!(
+            custom_whitelist_names(&out),
+            vec!["new.example.com".to_string(), "own.example.com".to_string()],
+            "the session the parent covers is not learned"
+        );
+
+        let custom_only = WhitelistsJSON {
+            date: parsed.date.clone(),
+            signature: None,
+            whitelists: vec![own.clone()],
+        };
+        let loaded: WhitelistsJSON = serde_json::from_value(custom).unwrap();
+        assert_eq!(changed, custom_only.compare_whitelist(loaded));
+        assert!(changed > 0.0);
     }
 
     /// Clearing the sessions empties every session list the readers use
@@ -7783,5 +8607,855 @@ mod tests {
         assert_eq!(outcome, CaptureRestart::NoInterfaces);
         assert!(!outcome.restarted());
         assert!(capture.capture_task_handles.contains_key("en0"));
+    }
+}
+
+/// The calls each platform's open settings make on an inactive capture, and
+/// the open path through a failed activation, with a recorder in place of
+/// libpcap.
+///
+/// What these tests do not witness:
+/// - that the production adapter (`impl InactiveCaptureSetup for
+///   Capture<pcap::Inactive>`) hands each setting to libpcap as given
+///   (immediate mode, buffer size, promiscuous mode, timeout): libpcap reads
+///   none of them back before activation, so a live capture on each platform
+///   is the only witness;
+/// - that the adapter asks the Npcap version gate on Windows
+///   (`libpcap_timestamps::sets_types_reliably`): the gate reads the loaded
+///   `wpcap.dll`, which only the ignored Windows measurement
+///   (`windows_capture_clock_tests`) has;
+/// - that the open path logs the clock it opened on (`log_capture_clock`):
+///   the crate's tests install no logger.
+#[cfg(test)]
+mod capture_open_settings_tests {
+    use super::*;
+    use pcap::TimestampType;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    /// libpcap's answer to a timestamp type the handle does not offer
+    /// (`PCAP_WARNING_TSTAMP_TYPE_NOTSUP`).
+    const TSTAMP_TYPE_NOT_SUPPORTED: i32 = 3;
+
+    /// An inactive capture that records the calls made on it and answers
+    /// timestamp requests like a driver offering `offered`.
+    #[derive(Debug, Default, Clone)]
+    struct RecordedSetup {
+        calls: Vec<String>,
+        offered: Vec<TimestampType>,
+        /// The library has no call to set a type.
+        no_setter: bool,
+        /// The library is a release whose per-capture types misbehave.
+        unreliable: bool,
+        /// The type the handle accepted.
+        accepted: Option<TimestampType>,
+        /// The activation fails once a type was accepted, as libpcap's does
+        /// when the driver does not take a type it listed.
+        fails_with_a_type: bool,
+        /// The activation fails whatever was requested.
+        fails: bool,
+        /// The calls of each handle activated, in order, shared by the
+        /// handles of one open.
+        activated: Rc<RefCell<Vec<Vec<String>>>>,
+    }
+
+    impl RecordedSetup {
+        fn offering(offered: &[TimestampType]) -> Self {
+            RecordedSetup {
+                offered: offered.to_vec(),
+                ..RecordedSetup::default()
+            }
+        }
+    }
+
+    impl InactiveCaptureSetup for RecordedSetup {
+        /// The calls made on the handle.
+        type Active = Vec<String>;
+
+        fn set_immediate_mode(mut self, on: bool) -> Self {
+            self.calls.push(format!("immediate_mode={on}"));
+            self
+        }
+
+        fn set_buffer_size(mut self, bytes: i32) -> Self {
+            self.calls.push(format!("buffer_size={bytes}"));
+            self
+        }
+
+        fn set_promisc(mut self, on: bool) -> Self {
+            self.calls.push(format!("promisc={on}"));
+            self
+        }
+
+        fn set_timeout(mut self, ms: i32) -> Self {
+            self.calls.push(format!("timeout_ms={ms}"));
+            self
+        }
+
+        fn sets_timestamp_types_reliably(&self) -> bool {
+            !self.unreliable
+        }
+
+        fn request_timestamp_type(&mut self, tstamp: TimestampType) -> Option<i32> {
+            self.calls.push(format!("tstamp_type={tstamp:?}"));
+            if self.no_setter {
+                return None;
+            }
+            Some(if self.offered.contains(&tstamp) {
+                self.accepted = Some(tstamp);
+                0
+            } else {
+                TSTAMP_TYPE_NOT_SUPPORTED
+            })
+        }
+
+        fn activate(mut self) -> std::result::Result<Vec<String>, pcap::Error> {
+            self.calls.push("activate".to_string());
+            self.activated.borrow_mut().push(self.calls.clone());
+            if self.fails || (self.fails_with_a_type && self.accepted.is_some()) {
+                return Err(pcap::Error::PcapError("not activated".to_string()));
+            }
+            Ok(self.calls)
+        }
+    }
+
+    /// What an open through `open_with_clock_fallback` came to, each handle
+    /// it creates answering like `handle()`.
+    struct OpenRecord {
+        /// The calls of each handle activated, in order.
+        activated: Vec<Vec<String>>,
+        /// The settings of the last attempt.
+        settings: CaptureOpenSettings,
+        /// The calls of the capture opened and the clock it opened on, or
+        /// why it did not open.
+        outcome: std::result::Result<(Vec<String>, TimestampRequest), CaptureOpenFailure>,
+    }
+
+    fn opened_with(
+        settings: CaptureOpenSettings,
+        handle: impl Fn() -> RecordedSetup,
+    ) -> OpenRecord {
+        let activated = Rc::new(RefCell::new(Vec::new()));
+        let (settings, outcome) = open_with_clock_fallback("test0", settings, || {
+            Ok(RecordedSetup {
+                activated: activated.clone(),
+                ..handle()
+            })
+        });
+        let activated = activated.borrow().clone();
+        OpenRecord {
+            activated,
+            settings,
+            outcome,
+        }
+    }
+
+    fn windows() -> CaptureOpenSettings {
+        CaptureOpenSettings::for_platform(CapturePlatform::Windows)
+    }
+
+    /// A capture that does not activate with the type the library accepted
+    /// opens once more, with no type, and records that it runs on the
+    /// driver's clock because of that type.
+    #[test]
+    fn a_capture_refused_with_its_accepted_type_opens_again_on_the_driver_clock() {
+        let record = opened_with(windows(), || RecordedSetup {
+            fails_with_a_type: true,
+            ..RecordedSetup::offering(&[TimestampType::HostHighPrec])
+        });
+        assert_eq!(
+            record.activated,
+            vec![
+                vec![
+                    "immediate_mode=true".to_string(),
+                    "promisc=false".to_string(),
+                    "timeout_ms=100".to_string(),
+                    "tstamp_type=HostHighPrec".to_string(),
+                    "activate".to_string(),
+                ],
+                vec![
+                    "immediate_mode=true".to_string(),
+                    "promisc=false".to_string(),
+                    "timeout_ms=100".to_string(),
+                    "activate".to_string(),
+                ],
+            ]
+        );
+        assert_eq!(record.settings, windows().with_driver_default_clock());
+        let (calls, clock) = record.outcome.expect("the second open succeeds");
+        assert_eq!(calls, record.activated[1]);
+        assert_eq!(
+            clock,
+            TimestampRequest::FellBack(TimestampType::HostHighPrec)
+        );
+
+        // The second attempt is the last: a capture that does not open on
+        // the driver's clock either reports that failure.
+        let record = opened_with(windows(), || RecordedSetup {
+            fails: true,
+            ..RecordedSetup::offering(&[TimestampType::HostLowPrec])
+        });
+        assert_eq!(record.activated.len(), 2);
+        assert!(!record.activated[1]
+            .iter()
+            .any(|call| call.starts_with("tstamp_type=")));
+        assert_eq!(record.settings, windows().with_driver_default_clock());
+        assert!(matches!(
+            record.outcome,
+            Err(CaptureOpenFailure::Activate(
+                _,
+                TimestampRequest::NotRequested
+            ))
+        ));
+    }
+
+    /// Only an activation that failed after the library accepted a type is
+    /// tried again: any other failure is reported as it is, with the
+    /// settings it was tried with.
+    #[test]
+    fn only_a_capture_refused_with_an_accepted_type_opens_again() {
+        for (label, settings, handle, request) in [
+            (
+                "no type requested",
+                CaptureOpenSettings::for_platform(CapturePlatform::Linux),
+                RecordedSetup {
+                    fails: true,
+                    ..RecordedSetup::offering(&[TimestampType::HostHighPrec])
+                },
+                TimestampRequest::NotRequested,
+            ),
+            (
+                "every type refused",
+                windows(),
+                RecordedSetup {
+                    fails: true,
+                    ..RecordedSetup::offering(&[TimestampType::Host])
+                },
+                TimestampRequest::Refused,
+            ),
+            (
+                "no call to set a type",
+                windows(),
+                RecordedSetup {
+                    fails: true,
+                    no_setter: true,
+                    ..RecordedSetup::default()
+                },
+                TimestampRequest::Unavailable,
+            ),
+            (
+                "type withheld",
+                windows(),
+                RecordedSetup {
+                    fails: true,
+                    unreliable: true,
+                    ..RecordedSetup::offering(&[TimestampType::HostHighPrec])
+                },
+                TimestampRequest::Withheld,
+            ),
+        ] {
+            let record = opened_with(settings, || handle.clone());
+            assert_eq!(record.activated.len(), 1, "{label}");
+            assert_eq!(record.settings, settings, "{label}");
+            match record.outcome {
+                Err(CaptureOpenFailure::Activate(_, failed)) => {
+                    assert_eq!(failed, request, "{label}")
+                }
+                other => panic!("{label}: {other:?}"),
+            }
+        }
+
+        // A handle that could not be created is not created again.
+        let mut creations = 0;
+        let (settings, outcome) =
+            open_with_clock_fallback::<RecordedSetup>("test0", windows(), || {
+                creations += 1;
+                Err(pcap::Error::PcapError("no such device".to_string()))
+            });
+        assert_eq!(creations, 1);
+        assert_eq!(settings, windows());
+        assert!(matches!(outcome, Err(CaptureOpenFailure::Create(_))));
+
+        // A capture that opens with the type the library accepted opens once.
+        let record = opened_with(windows(), || {
+            RecordedSetup::offering(&[TimestampType::HostHighPrec])
+        });
+        assert_eq!(record.activated.len(), 1);
+        assert_eq!(record.settings, windows());
+        assert_eq!(
+            record.outcome.expect("the capture opens").1,
+            TimestampRequest::Accepted(TimestampType::HostHighPrec)
+        );
+    }
+
+    fn configured(
+        platform: CapturePlatform,
+        setup: RecordedSetup,
+    ) -> (Vec<String>, TimestampRequest) {
+        let settings = CaptureOpenSettings::for_platform(platform);
+        let (setup, request) = configure_capture(setup, &settings);
+        (setup.calls, request)
+    }
+
+    #[test]
+    fn linux_and_macos_open_with_the_driver_clock() {
+        let all = [
+            TimestampType::Host,
+            TimestampType::HostLowPrec,
+            TimestampType::HostHighPrec,
+        ];
+        assert_eq!(
+            configured(CapturePlatform::Linux, RecordedSetup::offering(&all)),
+            (
+                vec![
+                    "immediate_mode=false".to_string(),
+                    "buffer_size=8388608".to_string(),
+                    "promisc=false".to_string(),
+                    "timeout_ms=100".to_string(),
+                ],
+                TimestampRequest::NotRequested
+            )
+        );
+        assert_eq!(
+            configured(CapturePlatform::MacOs, RecordedSetup::offering(&all)),
+            (
+                vec![
+                    "immediate_mode=true".to_string(),
+                    "promisc=false".to_string(),
+                    "timeout_ms=100".to_string(),
+                ],
+                TimestampRequest::NotRequested
+            )
+        );
+    }
+
+    /// Windows asks Npcap for the system clock: the precise one, else the
+    /// one at a clock tick's resolution.
+    #[test]
+    fn windows_opens_on_the_system_clock() {
+        assert_eq!(
+            configured(
+                CapturePlatform::Windows,
+                RecordedSetup::offering(&[
+                    TimestampType::Host,
+                    TimestampType::HostLowPrec,
+                    TimestampType::HostHighPrec,
+                ])
+            ),
+            (
+                vec![
+                    "immediate_mode=true".to_string(),
+                    "promisc=false".to_string(),
+                    "timeout_ms=100".to_string(),
+                    "tstamp_type=HostHighPrec".to_string(),
+                ],
+                TimestampRequest::Accepted(TimestampType::HostHighPrec)
+            )
+        );
+        let (calls, request) = configured(
+            CapturePlatform::Windows,
+            RecordedSetup::offering(&[TimestampType::Host, TimestampType::HostLowPrec]),
+        );
+        assert_eq!(
+            request,
+            TimestampRequest::Accepted(TimestampType::HostLowPrec)
+        );
+        assert_eq!(
+            calls[3..],
+            ["tstamp_type=HostHighPrec", "tstamp_type=HostLowPrec"]
+        );
+        // A driver that offers only its own clock keeps it.
+        let (_, request) = configured(
+            CapturePlatform::Windows,
+            RecordedSetup::offering(&[TimestampType::Host]),
+        );
+        assert_eq!(request, TimestampRequest::Refused);
+        // An Npcap release whose per-capture types misbehave is not asked.
+        let (calls, request) = configured(
+            CapturePlatform::Windows,
+            RecordedSetup {
+                unreliable: true,
+                ..RecordedSetup::offering(&[TimestampType::HostHighPrec])
+            },
+        );
+        assert_eq!(request, TimestampRequest::Withheld);
+        assert!(!calls.iter().any(|call| call.starts_with("tstamp_type=")));
+    }
+
+    #[test]
+    fn npcap_releases_asked_for_a_timestamp_type() {
+        for (version, asked) in [
+            ("Npcap version 1.84, based on libpcap version 1.10.6", true),
+            ("Npcap version 1.77, based on libpcap version 1.10.4", true),
+            ("Npcap version 2.0, based on libpcap version 1.11.0", true),
+            ("Npcap version 1.76, based on libpcap version 1.10.4", false),
+            ("Npcap version 1.20, based on libpcap version 1.10.0", false),
+            ("Npcap version 0.96, based on libpcap version 1.8.1", false),
+            (
+                "WinPcap version 4.1.3 (packet.dll version 4.1.0.2980), based on libpcap version 1.0 branch 1_0_rel0b (20091008)",
+                false,
+            ),
+            ("Npcap version 1", false),
+            ("", false),
+        ] {
+            assert_eq!(npcap_sets_timestamp_types(version), asked, "{version}");
+        }
+    }
+
+    #[test]
+    fn requested_types_are_tried_in_order_until_one_is_accepted() {
+        let settings = CaptureOpenSettings {
+            timestamp_types: &[TimestampType::HostHighPrec, TimestampType::HostLowPrec],
+            ..CaptureOpenSettings::for_platform(CapturePlatform::MacOs)
+        };
+        let tstamp_calls = |setup: &RecordedSetup| -> Vec<String> {
+            setup
+                .calls
+                .iter()
+                .filter(|call| call.starts_with("tstamp_type="))
+                .cloned()
+                .collect()
+        };
+
+        let (setup, request) = configure_capture(
+            RecordedSetup::offering(&[TimestampType::HostHighPrec, TimestampType::HostLowPrec]),
+            &settings,
+        );
+        assert_eq!(
+            request,
+            TimestampRequest::Accepted(TimestampType::HostHighPrec)
+        );
+        assert_eq!(tstamp_calls(&setup), vec!["tstamp_type=HostHighPrec"]);
+
+        let (setup, request) = configure_capture(
+            RecordedSetup::offering(&[TimestampType::HostLowPrec]),
+            &settings,
+        );
+        assert_eq!(
+            request,
+            TimestampRequest::Accepted(TimestampType::HostLowPrec)
+        );
+        assert_eq!(
+            tstamp_calls(&setup),
+            vec!["tstamp_type=HostHighPrec", "tstamp_type=HostLowPrec"]
+        );
+
+        // A driver that offers only its own clock refuses both.
+        let (setup, request) =
+            configure_capture(RecordedSetup::offering(&[TimestampType::Host]), &settings);
+        assert_eq!(request, TimestampRequest::Refused);
+        assert_eq!(
+            tstamp_calls(&setup),
+            vec!["tstamp_type=HostHighPrec", "tstamp_type=HostLowPrec"]
+        );
+
+        // A library without the call is asked once.
+        let (setup, request) = configure_capture(
+            RecordedSetup {
+                no_setter: true,
+                ..RecordedSetup::default()
+            },
+            &settings,
+        );
+        assert_eq!(request, TimestampRequest::Unavailable);
+        assert_eq!(tstamp_calls(&setup), vec!["tstamp_type=HostHighPrec"]);
+
+        // An unreliable library is not asked at all.
+        let (setup, request) = configure_capture(
+            RecordedSetup {
+                unreliable: true,
+                ..RecordedSetup::offering(&[TimestampType::HostHighPrec])
+            },
+            &settings,
+        );
+        assert_eq!(request, TimestampRequest::Withheld);
+        assert!(tstamp_calls(&setup).is_empty());
+
+        // The retry after a failed activation requests nothing.
+        let (setup, request) = configure_capture(
+            RecordedSetup::offering(&[TimestampType::HostHighPrec]),
+            &settings.with_driver_default_clock(),
+        );
+        assert_eq!(request, TimestampRequest::NotRequested);
+        assert!(tstamp_calls(&setup).is_empty());
+    }
+
+    #[test]
+    fn the_current_platform_is_the_target_os() {
+        let expected = if cfg!(target_os = "windows") {
+            CapturePlatform::Windows
+        } else if cfg!(target_os = "macos") {
+            CapturePlatform::MacOs
+        } else {
+            CapturePlatform::Linux
+        };
+        assert_eq!(CapturePlatform::current(), expected);
+    }
+}
+
+/// How far a live capture's packet clock is from the system clock on
+/// Windows, under the open settings production uses and under each
+/// timestamp type the driver can be asked for. Needs an elevated shell,
+/// Npcap, and a public host reachable over TCP
+/// (`FLODBADD_CAPTURE_CLOCK_TARGET`, `1.1.1.1:443` by default):
+///
+/// `cargo test --features packetcapture,asyncpacketcapture --lib -- --ignored --nocapture --test-threads=1 windows_capture_clock`
+#[cfg(all(test, target_os = "windows"))]
+mod windows_capture_clock_tests {
+    use super::*;
+    use pcap::TimestampType;
+    use std::ffi::{c_int, c_void};
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::{Duration as StdDuration, SystemTime, UNIX_EPOCH};
+    use windows::core::s;
+
+    /// Connections made per timestamp type.
+    const CONNECTIONS: usize = 10;
+
+    fn micros(t: SystemTime) -> i64 {
+        t.duration_since(UNIX_EPOCH)
+            .expect("after 1970")
+            .as_micros() as i64
+    }
+
+    fn tstamp_name(value: c_int) -> String {
+        match value {
+            0 => "host".to_string(),
+            1 => "host_lowprec".to_string(),
+            2 => "host_hiprec".to_string(),
+            3 => "adapter".to_string(),
+            4 => "adapter_unsynced".to_string(),
+            5 => "host_hiprec_unsynced".to_string(),
+            other => format!("type {other}"),
+        }
+    }
+
+    /// The timestamp types the driver offers on `device`
+    /// (`pcap_list_tstamp_types` on a created handle), or why they could not
+    /// be read.
+    fn offered_types(device: &pcap::Device) -> Result<Vec<c_int>, String> {
+        type ListTypes = unsafe extern "C" fn(*mut c_void, *mut *mut c_int) -> c_int;
+        type FreeTypes = unsafe extern "C" fn(*mut c_int);
+        let cap = Capture::from_device(device.clone()).map_err(|e| e.to_string())?;
+        let list: ListTypes = unsafe {
+            std::mem::transmute(
+                libpcap_timestamps::wpcap_proc(s!("pcap_list_tstamp_types"))
+                    .ok_or("wpcap.dll exports no pcap_list_tstamp_types")?,
+            )
+        };
+        let free: FreeTypes = unsafe {
+            std::mem::transmute(
+                libpcap_timestamps::wpcap_proc(s!("pcap_free_tstamp_types"))
+                    .ok_or("wpcap.dll exports no pcap_free_tstamp_types")?,
+            )
+        };
+        let mut types: *mut c_int = std::ptr::null_mut();
+        let count = unsafe { list(cap.as_ptr().cast(), &mut types) };
+        if count < 0 || types.is_null() {
+            return Err(format!("pcap_list_tstamp_types answered {count}"));
+        }
+        let values = unsafe { std::slice::from_raw_parts(types, count as usize) }.to_vec();
+        unsafe { free(types) };
+        Ok(values)
+    }
+
+    /// `pcap_set_tstamp_type`'s answer for `tstamp` on a fresh handle.
+    fn set_answer(device: &pcap::Device, tstamp: c_int) -> String {
+        match Capture::from_device(device.clone()) {
+            Ok(cap) => match libpcap_timestamps::set_tstamp_type(cap.as_ptr().cast(), tstamp) {
+                Some(code) => code.to_string(),
+                None => "no pcap_set_tstamp_type".to_string(),
+            },
+            Err(e) => e.to_string(),
+        }
+    }
+
+    /// The source port of a packet if it is a SYN without ACK.
+    fn syn_source_port(data: &[u8]) -> Option<u16> {
+        match parse_packet_pcap(data, Utc::now())? {
+            ParsedPacket::SessionPacket(packet) => {
+                let flags = packet.flags?;
+                (flags & pnet_packet::tcp::TcpFlags::SYN != 0
+                    && flags & pnet_packet::tcp::TcpFlags::ACK == 0)
+                    .then_some(packet.session.src_port)
+            }
+            _ => None,
+        }
+    }
+
+    struct ClockReading {
+        label: &'static str,
+        request: TimestampRequest,
+        /// Per connection: the SYN's capture timestamp minus the system time
+        /// read just before `connect`, in microseconds.
+        offsets_us: Vec<i64>,
+        /// Per connection: how long `connect` took, in microseconds.
+        connect_us: Vec<i64>,
+        /// Every captured timestamp of the target's traffic, in order.
+        stamps_us: Vec<i64>,
+    }
+
+    impl ClockReading {
+        fn summary(&self) -> String {
+            let mut offsets = self.offsets_us.clone();
+            offsets.sort_unstable();
+            let mut connect = self.connect_us.clone();
+            connect.sort_unstable();
+            let ms = |us: i64| us as f64 / 1000.0;
+            let mut distinct = self.stamps_us.clone();
+            distinct.dedup();
+            let min_step = self
+                .stamps_us
+                .windows(2)
+                .map(|pair| pair[1] - pair[0])
+                .filter(|step| *step > 0)
+                .min();
+            let backwards = self
+                .stamps_us
+                .windows(2)
+                .filter(|pair| pair[1] < pair[0])
+                .count();
+            format!(
+                "{:<14} request={:?} syn_minus_system_ms min/median/max={:.3}/{:.3}/{:.3} connect_ms median={:.3} packets={} distinct_stamps={} min_positive_step_us={} steps_backwards={}",
+                self.label,
+                self.request,
+                ms(offsets[0]),
+                ms(offsets[offsets.len() / 2]),
+                ms(offsets[offsets.len() - 1]),
+                ms(connect[connect.len() / 2]),
+                self.stamps_us.len(),
+                distinct.len(),
+                min_step.map_or("-".to_string(), |step| step.to_string()),
+                backwards
+            )
+        }
+
+        fn max_abs_offset_us(&self) -> i64 {
+            self.offsets_us
+                .iter()
+                .map(|offset| offset.abs())
+                .max()
+                .unwrap_or(i64::MAX)
+        }
+    }
+
+    /// An inactive capture that requests its types whatever the library's
+    /// release, so each type the driver offers can be measured.
+    struct Ungated(Capture<pcap::Inactive>);
+
+    impl InactiveCaptureSetup for Ungated {
+        type Active = Capture<pcap::Active>;
+
+        fn set_immediate_mode(self, on: bool) -> Self {
+            Ungated(self.0.set_immediate_mode(on))
+        }
+
+        fn set_buffer_size(self, bytes: i32) -> Self {
+            Ungated(self.0.set_buffer_size(bytes))
+        }
+
+        fn set_promisc(self, on: bool) -> Self {
+            Ungated(self.0.set_promisc(on))
+        }
+
+        fn set_timeout(self, ms: i32) -> Self {
+            Ungated(self.0.set_timeout(ms))
+        }
+
+        fn sets_timestamp_types_reliably(&self) -> bool {
+            true
+        }
+
+        fn request_timestamp_type(&mut self, tstamp: TimestampType) -> Option<i32> {
+            self.0.request_timestamp_type(tstamp)
+        }
+
+        fn activate(self) -> std::result::Result<Capture<pcap::Active>, pcap::Error> {
+            self.0.activate()
+        }
+    }
+
+    /// Opens a capture with `settings`: through the production open when
+    /// `gated`, else once with the same settings and every type requested.
+    fn open_for_reading(
+        device: &pcap::Device,
+        settings: &CaptureOpenSettings,
+        gated: bool,
+    ) -> Result<(Capture<pcap::Active>, TimestampRequest), String> {
+        let opened = if gated {
+            FlodbaddCapture::open_live_capture(device, &device.name, *settings).1
+        } else {
+            open_configured(
+                || Capture::from_device(device.clone()).map(Ungated),
+                settings,
+            )
+        };
+        opened.map_err(|failure| format!("{failure:?}"))
+    }
+
+    fn read_clock(
+        label: &'static str,
+        device: &pcap::Device,
+        settings: &CaptureOpenSettings,
+        gated: bool,
+        target: SocketAddr,
+    ) -> ClockReading {
+        let (mut cap, request) = open_for_reading(device, settings, gated)
+            .unwrap_or_else(|failure| panic!("{label}: capture did not open: {failure}"));
+        cap.filter(
+            &format!("tcp and host {} and port {}", target.ip(), target.port()),
+            true,
+        )
+        .expect("filter compiles");
+
+        let mut reading = ClockReading {
+            label,
+            request,
+            offsets_us: Vec::new(),
+            connect_us: Vec::new(),
+            stamps_us: Vec::new(),
+        };
+        for _ in 0..CONNECTIONS {
+            let requested = SystemTime::now();
+            let stream = TcpStream::connect_timeout(&target, StdDuration::from_secs(5))
+                .unwrap_or_else(|e| panic!("{label}: {target} unreachable: {e}"));
+            let connected = SystemTime::now();
+            let local_port = stream.local_addr().expect("local address").port();
+            drop(stream);
+
+            let deadline = std::time::Instant::now() + StdDuration::from_secs(3);
+            let mut syn_stamp = None;
+            while std::time::Instant::now() < deadline {
+                match cap.next_packet() {
+                    Ok(packet) => {
+                        let stamp = packet.header.ts.tv_sec as i64 * 1_000_000
+                            + packet.header.ts.tv_usec as i64;
+                        reading.stamps_us.push(stamp);
+                        if syn_stamp.is_none() && syn_source_port(packet.data) == Some(local_port) {
+                            syn_stamp = Some(stamp);
+                        }
+                    }
+                    Err(pcap::Error::TimeoutExpired) => {
+                        if syn_stamp.is_some() {
+                            break;
+                        }
+                    }
+                    Err(e) => panic!("{label}: capture read failed: {e}"),
+                }
+            }
+            let syn_stamp = syn_stamp.unwrap_or_else(|| {
+                panic!("{label}: the SYN of port {local_port} was not captured")
+            });
+            reading.offsets_us.push(syn_stamp - micros(requested));
+            reading
+                .connect_us
+                .push(micros(connected) - micros(requested));
+            std::thread::sleep(StdDuration::from_millis(50));
+        }
+        reading
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn windows_capture_clock_follows_the_system_clock_under_the_production_open_settings() {
+        let target: SocketAddr = std::env::var("FLODBADD_CAPTURE_CLOCK_TARGET")
+            .unwrap_or_else(|_| "1.1.1.1:443".to_string())
+            .parse()
+            .expect("FLODBADD_CAPTURE_CLOCK_TARGET is ip:port");
+        let interface = get_default_interface().expect("an interface carries the default route");
+        let device = FlodbaddCapture::get_device_from_interface(&interface)
+            .await
+            .expect("the default route's interface has an Npcap device");
+
+        let offered = offered_types(&device);
+        let library = libpcap_timestamps::lib_version().unwrap_or_else(|| "unknown".to_string());
+        println!("library: {library}");
+        println!(
+            "sets timestamp types reliably: {}",
+            npcap_sets_timestamp_types(&library)
+        );
+        println!("device: {} ({:?})", device.name, device.desc);
+        println!(
+            "offered timestamp types: {}",
+            match &offered {
+                Ok(types) => types
+                    .iter()
+                    .map(|value| tstamp_name(*value))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                Err(why) => why.clone(),
+            }
+        );
+        println!(
+            "pcap_set_tstamp_type answers: {}",
+            [0, 1, 2, 5]
+                .iter()
+                .map(|value| format!("{}={}", tstamp_name(*value), set_answer(&device, *value)))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+
+        let production = CaptureOpenSettings::for_platform(CapturePlatform::current());
+        let variants: [(&'static str, CaptureOpenSettings); 5] = [
+            ("production", production),
+            ("default", production.with_driver_default_clock()),
+            (
+                "host",
+                CaptureOpenSettings {
+                    timestamp_types: &[TimestampType::Host],
+                    ..production
+                },
+            ),
+            (
+                "host_lowprec",
+                CaptureOpenSettings {
+                    timestamp_types: &[TimestampType::HostLowPrec],
+                    ..production
+                },
+            ),
+            (
+                "host_hiprec",
+                CaptureOpenSettings {
+                    timestamp_types: &[TimestampType::HostHighPrec],
+                    ..production
+                },
+            ),
+        ];
+        let readings: Vec<ClockReading> = variants
+            .iter()
+            .enumerate()
+            .map(|(index, (label, settings))| {
+                // The first is the production open, the others measure the
+                // driver's answer to each type.
+                read_clock(label, &device, settings, index == 0, target)
+            })
+            .collect();
+        for reading in &readings {
+            println!("{}", reading.summary());
+        }
+
+        let production = &readings[0];
+        if npcap_sets_timestamp_types(&library) {
+            assert!(
+                matches!(
+                    production.request,
+                    TimestampRequest::Accepted(TimestampType::HostHighPrec)
+                        | TimestampRequest::Accepted(TimestampType::HostLowPrec)
+                ),
+                "the production settings open with a clock synchronized with the system clock, got {:?}",
+                production.request
+            );
+        } else {
+            assert_eq!(
+                production.request,
+                TimestampRequest::Withheld,
+                "{library} is not asked for a timestamp type"
+            );
+        }
+        assert!(
+            production.max_abs_offset_us() < 1_000_000,
+            "the packet clock is within 1 s of the system clock under the production settings: {}",
+            production.summary()
+        );
     }
 }
