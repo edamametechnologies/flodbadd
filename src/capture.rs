@@ -188,11 +188,14 @@ impl CaptureOpenSettings {
         // own. Linux (the kernel's real-time clock) and macOS (BPF's
         // `microtime`) stamp packets with the system clock by default.
         // Npcap's default is the performance counter, synchronized with the
-        // system clock once and drifting from it afterwards, in either
-        // direction (measured 15.6 s ahead on a Windows 10 host booted three
-        // months earlier). Npcap 1.20 and later offer the system clock per
-        // capture: `HostHighPrec` (`KeQuerySystemTimePrecise`), else
-        // `HostLowPrec` (`KeQuerySystemTime`, a clock tick's resolution).
+        // system clock once per capture, when the capture starts. Its stamps
+        // then drift from the system clock, in either direction, by more the
+        // longer the capture stays open (measured 15.6 s ahead on a Windows
+        // 10 host whose capture had been open about five days), and miss the
+        // clock's adjustments, until a capture opened again starts in step.
+        // Npcap 1.20 and later offer the system clock per capture:
+        // `HostHighPrec` (`KeQuerySystemTimePrecise`), else `HostLowPrec`
+        // (`KeQuerySystemTime`, a clock tick's resolution).
         let timestamp_types: &'static [pcap::TimestampType] = match platform {
             #[cfg(any(test, target_os = "windows"))]
             CapturePlatform::Windows => &[

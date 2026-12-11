@@ -295,24 +295,27 @@ A session's `start_time`, `end_time` and `last_activity` are the times the
 capture stamped on its packets, and so is `last_modified` once a packet
 updated the session. The crate compares them with the system clock: session
 status and retention (`update_sessions_status`), the analyzer's current
-sessions and staleness, and the incremental fetches below. Every live
-capture is opened by one function (`FlodbaddCapture::open_live_capture`),
-with the settings `CaptureOpenSettings::for_platform` gives:
+sessions, staleness and re-analysis, the incremental blacklist and whitelist
+passes, and the incremental fetches below. Every live capture is opened by
+one function (`FlodbaddCapture::open_live_capture`), with the settings
+`CaptureOpenSettings::for_platform` gives:
 
 - Linux (packet sockets) and macOS (BPF) stamp packets with the system clock.
   No timestamp type is requested.
 - Windows: Npcap's default stamps come from the performance counter,
-  synchronized with the system clock once, when the driver starts. They
-  drift from it and miss its adjustments (15.6 s ahead on a host booted
-  three months earlier). The capture asks for `HostHighPrec` (the precise
-  system time), else `HostLowPrec` (the system time), and logs at `info`
-  the type the driver accepted, or why packets keep the driver's clock. It
-  asks only Npcap 1.77 or later (`NPCAP_RELIABLE_TIMESTAMP_TYPES`): Npcap
-  sets a type per capture from 1.20, and its changelog lists wrong stamps
-  after a type is set up to 1.76. With an older Npcap, the 0.96 release
-  `windows_npcap` installs included, packets keep the driver's clock. A
-  capture that does not open with the type it was given is opened again on
-  the driver's clock, with a warning.
+  synchronized with the system clock once per capture, when the capture
+  starts. They then drift from it, by more the longer the capture stays open
+  (15.6 s ahead on a host whose capture had been open about five days), and
+  miss its adjustments, until a capture opened again starts in step. The
+  capture asks for `HostHighPrec` (the precise system time), else
+  `HostLowPrec` (the system time), and logs at `info` the type the driver
+  accepted, or why packets keep the driver's clock. It asks only Npcap 1.77
+  or later (`NPCAP_RELIABLE_TIMESTAMP_TYPES`): Npcap sets a type per capture
+  from 1.20, and its changelog lists wrong stamps after a type is set up to
+  1.76. With an older Npcap, the 0.96 release `windows_npcap` installs
+  included, packets keep the driver's clock. A capture that does not open
+  with the type the driver accepted is opened again, once, on the driver's
+  clock, with a warning, and an `info` line says it runs on that clock.
 - iOS and Android do not capture packets.
 
 Where a privileged helper runs the capture for an application, the
@@ -327,6 +330,20 @@ then precede `start_time`. Status, retention and the analyzer's staleness
 compare with the present: after a step back, a session stays active,
 current and kept longer by the size of the step. The analyzer's duration
 feature is clamped at zero.
+
+The analyzer and the incremental blacklist and whitelist passes compare a
+session's `last_modified` with the system time of their own previous run, as
+the incremental fetches below do, so an update stamped no later than that run
+(after a step back, with a packet clock behind the system clock, or for a
+packet handled after a run that came later than its stamp) is taken late. The
+analyzer scores a session again within `ANALYSIS_DELAY` of its previous
+analysis only when `last_modified` is later than that analysis (or its
+criticality, the model or the thresholds changed): such an update waits out
+the delay. The incremental blacklist and whitelist passes evaluate the
+sessions modified after their previous pass: such an update waits for the
+session's next one or a full pass, while the whitelist pass evaluates a
+session it has not classified yet, and its current exceptions, whatever their
+time.
 
 ## Session Fetching API
 
