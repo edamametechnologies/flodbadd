@@ -238,11 +238,17 @@ enum TimestampRequest {
     /// known to misbehave, so none was requested: the driver's default
     /// clock.
     Withheld,
+    /// The library accepted this type and the capture did not activate with
+    /// it, so it was opened again with no type: the driver's default clock.
+    FellBack(pcap::TimestampType),
 }
 
 /// The calls the open path makes on an inactive capture. A trait so a test
-/// can record the calls each platform's settings make.
+/// can record the calls each platform's settings make, and follow the open
+/// path through a failed activation.
 trait InactiveCaptureSetup: Sized {
+    /// The capture once activated.
+    type Active;
     fn set_immediate_mode(self, on: bool) -> Self;
     fn set_buffer_size(self, bytes: i32) -> Self;
     fn set_promisc(self, on: bool) -> Self;
@@ -254,9 +260,13 @@ trait InactiveCaptureSetup: Sized {
     /// (`pcap_set_tstamp_type`: 0 when accepted), or `None` when the library
     /// loaded has no such call.
     fn request_timestamp_type(&mut self, tstamp: pcap::TimestampType) -> Option<i32>;
+    /// Activates the capture (`pcap_activate`).
+    fn activate(self) -> std::result::Result<Self::Active, pcap::Error>;
 }
 
 impl InactiveCaptureSetup for Capture<pcap::Inactive> {
+    type Active = Capture<pcap::Active>;
+
     fn set_immediate_mode(self, on: bool) -> Self {
         self.immediate_mode(on)
     }
@@ -282,6 +292,10 @@ impl InactiveCaptureSetup for Capture<pcap::Inactive> {
         // only when its build script found libpcap 1.2.1 or later, which on
         // Windows depends on where the build host's `wpcap.dll` is.
         libpcap_timestamps::set_tstamp_type(self.as_ptr().cast(), tstamp as i32)
+    }
+
+    fn activate(self) -> std::result::Result<Capture<pcap::Active>, pcap::Error> {
+        self.open()
     }
 }
 
@@ -346,6 +360,10 @@ fn log_capture_clock(interface: &str, settings: &CaptureOpenSettings, request: T
             NPCAP_RELIABLE_TIMESTAMP_TYPES.0,
             NPCAP_RELIABLE_TIMESTAMP_TYPES.1
         ),
+        TimestampRequest::FellBack(tstamp) => info!(
+            "Capture on {}: packet times keep the driver's default clock, because the capture did not open with the accepted timestamp type {:?}",
+            interface, tstamp
+        ),
     }
 }
 
@@ -357,6 +375,52 @@ enum CaptureOpenFailure {
     /// The handle did not activate (`pcap_activate`), with what became of
     /// the timestamp types it requested.
     Activate(pcap::Error, TimestampRequest),
+}
+
+/// Creates a capture handle with `create`, applies `settings` to it and
+/// activates it.
+fn open_configured<C: InactiveCaptureSetup>(
+    create: impl FnOnce() -> std::result::Result<C, pcap::Error>,
+    settings: &CaptureOpenSettings,
+) -> std::result::Result<(C::Active, TimestampRequest), CaptureOpenFailure> {
+    let cap = create().map_err(CaptureOpenFailure::Create)?;
+    let (cap, timestamps) = configure_capture(cap, settings);
+    cap.activate()
+        .map(|cap| (cap, timestamps))
+        .map_err(|e| CaptureOpenFailure::Activate(e, timestamps))
+}
+
+/// Opens a live capture on `interface` with `settings`, creating each handle
+/// with `create`, and logs the packet clock it opened on
+/// (`log_capture_clock`). libpcap fails the whole activation when the driver
+/// does not take a timestamp type it listed, so an activation that fails
+/// after the library accepted a type is tried once more with no type, on the
+/// driver's default clock, rather than leaving the interface without a
+/// capture; any other failure is not retried. Returns the settings of the
+/// last attempt and its outcome.
+fn open_with_clock_fallback<C: InactiveCaptureSetup>(
+    interface: &str,
+    mut settings: CaptureOpenSettings,
+    mut create: impl FnMut() -> std::result::Result<C, pcap::Error>,
+) -> (
+    CaptureOpenSettings,
+    std::result::Result<(C::Active, TimestampRequest), CaptureOpenFailure>,
+) {
+    let mut opened = open_configured(&mut create, &settings);
+    if let Err(CaptureOpenFailure::Activate(e, TimestampRequest::Accepted(tstamp))) = &opened {
+        let tstamp = *tstamp;
+        warn!(
+            "Capture on {} did not open with timestamp type {:?} ({}); opening it on the driver's default clock",
+            interface, tstamp, e
+        );
+        settings = settings.with_driver_default_clock();
+        opened = open_configured(&mut create, &settings)
+            .map(|(cap, _)| (cap, TimestampRequest::FellBack(tstamp)));
+    }
+    if let Ok((_, timestamps)) = &opened {
+        log_capture_clock(interface, &settings, *timestamps);
+    }
+    (settings, opened)
 }
 
 /// The first Npcap release whose per-capture timestamp types the capture
@@ -1826,18 +1890,19 @@ impl FlodbaddCapture {
         }
     }
 
-    /// Opens a live capture on `device` with `settings`: the one place
-    /// flodbadd opens a capture. Returns the active handle and what became of
-    /// the timestamp types it requested.
+    /// Opens a live capture on `device` (named `interface`) with `settings`:
+    /// the one place flodbadd opens a capture (`open_with_clock_fallback`).
+    /// Returns the settings of the last attempt, and the active handle with
+    /// what became of the timestamp types it requested.
     fn open_live_capture(
         device: &pcap::Device,
-        settings: &CaptureOpenSettings,
-    ) -> std::result::Result<(Capture<pcap::Active>, TimestampRequest), CaptureOpenFailure> {
-        let cap = Capture::from_device(device.clone()).map_err(CaptureOpenFailure::Create)?;
-        let (cap, timestamps) = configure_capture(cap, settings);
-        cap.open()
-            .map(|cap| (cap, timestamps))
-            .map_err(|e| CaptureOpenFailure::Activate(e, timestamps))
+        interface: &str,
+        settings: CaptureOpenSettings,
+    ) -> (
+        CaptureOpenSettings,
+        std::result::Result<(Capture<pcap::Active>, TimestampRequest), CaptureOpenFailure>,
+    ) {
+        open_with_clock_fallback(interface, settings, || Capture::from_device(device.clone()))
     }
 
     async fn start_capture_task_for_device(
@@ -1871,26 +1936,13 @@ impl FlodbaddCapture {
 
         // Spawn the capture task
         let handle = tokio::spawn(async move {
-            let mut settings = CaptureOpenSettings::for_platform(CapturePlatform::current());
-            let mut opened = Self::open_live_capture(&device_clone, &settings);
-            if let Err(CaptureOpenFailure::Activate(e, TimestampRequest::Accepted(tstamp))) =
-                &opened
-            {
-                // libpcap fails the whole activation when the driver does not
-                // take a timestamp type it listed: the capture opens again on
-                // the driver's default clock rather than not at all.
-                warn!(
-                    "Capture on {} did not open with timestamp type {:?} ({}); opening it on the driver's default clock",
-                    interface_name_clone, tstamp, e
-                );
-                settings = settings.with_driver_default_clock();
-                opened = Self::open_live_capture(&device_clone, &settings);
-            }
+            let (settings, opened) = Self::open_live_capture(
+                &device_clone,
+                &interface_name_clone,
+                CaptureOpenSettings::for_platform(CapturePlatform::current()),
+            );
             let mut cap = match opened {
-                Ok((cap, timestamps)) => {
-                    log_capture_clock(&interface_name_clone, &settings, timestamps);
-                    cap
-                }
+                Ok((cap, _)) => cap,
                 Err(failure) => {
                     // Gather diagnostics about the selected device and environment
                     let device_name = device_clone.name.clone();
@@ -8081,11 +8133,28 @@ mod tests {
     }
 }
 
-/// The calls each platform's open settings make on an inactive capture.
+/// The calls each platform's open settings make on an inactive capture, and
+/// the open path through a failed activation, with a recorder in place of
+/// libpcap.
+///
+/// What these tests do not witness:
+/// - that the production adapter (`impl InactiveCaptureSetup for
+///   Capture<pcap::Inactive>`) hands each setting to libpcap as given
+///   (immediate mode, buffer size, promiscuous mode, timeout): libpcap reads
+///   none of them back before activation, so a live capture on each platform
+///   is the only witness;
+/// - that the adapter asks the Npcap version gate on Windows
+///   (`libpcap_timestamps::sets_types_reliably`): the gate reads the loaded
+///   `wpcap.dll`, which only the ignored Windows measurement
+///   (`windows_capture_clock_tests`) has;
+/// - that the open path logs the clock it opened on (`log_capture_clock`):
+///   the crate's tests install no logger.
 #[cfg(test)]
 mod capture_open_settings_tests {
     use super::*;
     use pcap::TimestampType;
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
     /// libpcap's answer to a timestamp type the handle does not offer
     /// (`PCAP_WARNING_TSTAMP_TYPE_NOTSUP`).
@@ -8093,7 +8162,7 @@ mod capture_open_settings_tests {
 
     /// An inactive capture that records the calls made on it and answers
     /// timestamp requests like a driver offering `offered`.
-    #[derive(Debug, Default)]
+    #[derive(Debug, Default, Clone)]
     struct RecordedSetup {
         calls: Vec<String>,
         offered: Vec<TimestampType>,
@@ -8101,6 +8170,16 @@ mod capture_open_settings_tests {
         no_setter: bool,
         /// The library is a release whose per-capture types misbehave.
         unreliable: bool,
+        /// The type the handle accepted.
+        accepted: Option<TimestampType>,
+        /// The activation fails once a type was accepted, as libpcap's does
+        /// when the driver does not take a type it listed.
+        fails_with_a_type: bool,
+        /// The activation fails whatever was requested.
+        fails: bool,
+        /// The calls of each handle activated, in order, shared by the
+        /// handles of one open.
+        activated: Rc<RefCell<Vec<Vec<String>>>>,
     }
 
     impl RecordedSetup {
@@ -8113,6 +8192,9 @@ mod capture_open_settings_tests {
     }
 
     impl InactiveCaptureSetup for RecordedSetup {
+        /// The calls made on the handle.
+        type Active = Vec<String>;
+
         fn set_immediate_mode(mut self, on: bool) -> Self {
             self.calls.push(format!("immediate_mode={on}"));
             self
@@ -8143,11 +8225,190 @@ mod capture_open_settings_tests {
                 return None;
             }
             Some(if self.offered.contains(&tstamp) {
+                self.accepted = Some(tstamp);
                 0
             } else {
                 TSTAMP_TYPE_NOT_SUPPORTED
             })
         }
+
+        fn activate(mut self) -> std::result::Result<Vec<String>, pcap::Error> {
+            self.calls.push("activate".to_string());
+            self.activated.borrow_mut().push(self.calls.clone());
+            if self.fails || (self.fails_with_a_type && self.accepted.is_some()) {
+                return Err(pcap::Error::PcapError("not activated".to_string()));
+            }
+            Ok(self.calls)
+        }
+    }
+
+    /// What an open through `open_with_clock_fallback` came to, each handle
+    /// it creates answering like `handle()`.
+    struct OpenRecord {
+        /// The calls of each handle activated, in order.
+        activated: Vec<Vec<String>>,
+        /// The settings of the last attempt.
+        settings: CaptureOpenSettings,
+        /// The calls of the capture opened and the clock it opened on, or
+        /// why it did not open.
+        outcome: std::result::Result<(Vec<String>, TimestampRequest), CaptureOpenFailure>,
+    }
+
+    fn opened_with(
+        settings: CaptureOpenSettings,
+        handle: impl Fn() -> RecordedSetup,
+    ) -> OpenRecord {
+        let activated = Rc::new(RefCell::new(Vec::new()));
+        let (settings, outcome) = open_with_clock_fallback("test0", settings, || {
+            Ok(RecordedSetup {
+                activated: activated.clone(),
+                ..handle()
+            })
+        });
+        let activated = activated.borrow().clone();
+        OpenRecord {
+            activated,
+            settings,
+            outcome,
+        }
+    }
+
+    fn windows() -> CaptureOpenSettings {
+        CaptureOpenSettings::for_platform(CapturePlatform::Windows)
+    }
+
+    /// A capture that does not activate with the type the library accepted
+    /// opens once more, with no type, and records that it runs on the
+    /// driver's clock because of that type.
+    #[test]
+    fn a_capture_refused_with_its_accepted_type_opens_again_on_the_driver_clock() {
+        let record = opened_with(windows(), || RecordedSetup {
+            fails_with_a_type: true,
+            ..RecordedSetup::offering(&[TimestampType::HostHighPrec])
+        });
+        assert_eq!(
+            record.activated,
+            vec![
+                vec![
+                    "immediate_mode=true".to_string(),
+                    "promisc=false".to_string(),
+                    "timeout_ms=100".to_string(),
+                    "tstamp_type=HostHighPrec".to_string(),
+                    "activate".to_string(),
+                ],
+                vec![
+                    "immediate_mode=true".to_string(),
+                    "promisc=false".to_string(),
+                    "timeout_ms=100".to_string(),
+                    "activate".to_string(),
+                ],
+            ]
+        );
+        assert_eq!(record.settings, windows().with_driver_default_clock());
+        let (calls, clock) = record.outcome.expect("the second open succeeds");
+        assert_eq!(calls, record.activated[1]);
+        assert_eq!(
+            clock,
+            TimestampRequest::FellBack(TimestampType::HostHighPrec)
+        );
+
+        // The second attempt is the last: a capture that does not open on
+        // the driver's clock either reports that failure.
+        let record = opened_with(windows(), || RecordedSetup {
+            fails: true,
+            ..RecordedSetup::offering(&[TimestampType::HostLowPrec])
+        });
+        assert_eq!(record.activated.len(), 2);
+        assert!(!record.activated[1]
+            .iter()
+            .any(|call| call.starts_with("tstamp_type=")));
+        assert_eq!(record.settings, windows().with_driver_default_clock());
+        assert!(matches!(
+            record.outcome,
+            Err(CaptureOpenFailure::Activate(
+                _,
+                TimestampRequest::NotRequested
+            ))
+        ));
+    }
+
+    /// Only an activation that failed after the library accepted a type is
+    /// tried again: any other failure is reported as it is, with the
+    /// settings it was tried with.
+    #[test]
+    fn only_a_capture_refused_with_an_accepted_type_opens_again() {
+        for (label, settings, handle, request) in [
+            (
+                "no type requested",
+                CaptureOpenSettings::for_platform(CapturePlatform::Linux),
+                RecordedSetup {
+                    fails: true,
+                    ..RecordedSetup::offering(&[TimestampType::HostHighPrec])
+                },
+                TimestampRequest::NotRequested,
+            ),
+            (
+                "every type refused",
+                windows(),
+                RecordedSetup {
+                    fails: true,
+                    ..RecordedSetup::offering(&[TimestampType::Host])
+                },
+                TimestampRequest::Refused,
+            ),
+            (
+                "no call to set a type",
+                windows(),
+                RecordedSetup {
+                    fails: true,
+                    no_setter: true,
+                    ..RecordedSetup::default()
+                },
+                TimestampRequest::Unavailable,
+            ),
+            (
+                "type withheld",
+                windows(),
+                RecordedSetup {
+                    fails: true,
+                    unreliable: true,
+                    ..RecordedSetup::offering(&[TimestampType::HostHighPrec])
+                },
+                TimestampRequest::Withheld,
+            ),
+        ] {
+            let record = opened_with(settings, || handle.clone());
+            assert_eq!(record.activated.len(), 1, "{label}");
+            assert_eq!(record.settings, settings, "{label}");
+            match record.outcome {
+                Err(CaptureOpenFailure::Activate(_, failed)) => {
+                    assert_eq!(failed, request, "{label}")
+                }
+                other => panic!("{label}: {other:?}"),
+            }
+        }
+
+        // A handle that could not be created is not created again.
+        let mut creations = 0;
+        let (settings, outcome) =
+            open_with_clock_fallback::<RecordedSetup>("test0", windows(), || {
+                creations += 1;
+                Err(pcap::Error::PcapError("no such device".to_string()))
+            });
+        assert_eq!(creations, 1);
+        assert_eq!(settings, windows());
+        assert!(matches!(outcome, Err(CaptureOpenFailure::Create(_))));
+
+        // A capture that opens with the type the library accepted opens once.
+        let record = opened_with(windows(), || {
+            RecordedSetup::offering(&[TimestampType::HostHighPrec])
+        });
+        assert_eq!(record.activated.len(), 1);
+        assert_eq!(record.settings, windows());
+        assert_eq!(
+            record.outcome.expect("the capture opens").1,
+            TimestampRequest::Accepted(TimestampType::HostHighPrec)
+        );
     }
 
     fn configured(
@@ -8506,6 +8767,8 @@ mod windows_capture_clock_tests {
     struct Ungated(Capture<pcap::Inactive>);
 
     impl InactiveCaptureSetup for Ungated {
+        type Active = Capture<pcap::Active>;
+
         fn set_immediate_mode(self, on: bool) -> Self {
             Ungated(self.0.set_immediate_mode(on))
         }
@@ -8529,24 +8792,28 @@ mod windows_capture_clock_tests {
         fn request_timestamp_type(&mut self, tstamp: TimestampType) -> Option<i32> {
             self.0.request_timestamp_type(tstamp)
         }
+
+        fn activate(self) -> std::result::Result<Capture<pcap::Active>, pcap::Error> {
+            self.0.activate()
+        }
     }
 
     /// Opens a capture with `settings`: through the production open when
-    /// `gated`, else with the same settings and every type requested.
+    /// `gated`, else once with the same settings and every type requested.
     fn open_for_reading(
         device: &pcap::Device,
         settings: &CaptureOpenSettings,
         gated: bool,
     ) -> Result<(Capture<pcap::Active>, TimestampRequest), String> {
-        if gated {
-            return FlodbaddCapture::open_live_capture(device, settings)
-                .map_err(|failure| format!("{failure:?}"));
-        }
-        let cap = Capture::from_device(device.clone()).map_err(|e| e.to_string())?;
-        let (Ungated(cap), request) = configure_capture(Ungated(cap), settings);
-        cap.open()
-            .map(|cap| (cap, request))
-            .map_err(|e| e.to_string())
+        let opened = if gated {
+            FlodbaddCapture::open_live_capture(device, &device.name, *settings).1
+        } else {
+            open_configured(
+                || Capture::from_device(device.clone()).map(Ungated),
+                settings,
+            )
+        };
+        opened.map_err(|failure| format!("{failure:?}"))
     }
 
     fn read_clock(
