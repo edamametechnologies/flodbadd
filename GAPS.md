@@ -99,7 +99,7 @@ DNS resolution uses two complementary approaches that feed into a unified domain
 
 Forward DNS (from packet capture) takes priority over reverse DNS when both are available.
 
-A session records each name together with its source (`SessionInfo::record_resolved_names`, on both ends of the session): its own ClientHello, an observed DNS answer for the address, or a reverse lookup, ranked in that order by `DomainResolutionType::source_rank` (3, 2, 1). A different name replaces the current one and brings its own source; the same name from a better-ranked source raises the source. A destination named from the session's ClientHello keeps that name, because the resolver's names are per address and addresses are shared.
+A session records each name together with its source (`SessionInfo::record_resolved_names`, on both ends of the session): its own ClientHello, an observed DNS answer for the address, or a reverse lookup, ranked in that order by `DomainResolutionType::source_rank` (3, 2, 1). A different name from a source ranked the same or higher replaces the current one and brings its own source, so a reverse lookup that completes after the resolver evicted a DNS answer does not replace that answer's name; the same name from a better-ranked source raises the source. A destination named from the session's ClientHello keeps that name, because the resolver's names are per address and addresses are shared.
 
 ### DNS-Specific Gaps
 
