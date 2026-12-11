@@ -4442,6 +4442,12 @@ mod tests {
         let (out, changed) = capture.augment_custom_whitelists().await.unwrap();
         assert!(custom_whitelist_names(&out).is_empty(), "{out}");
         assert_eq!(changed, 0.0);
+        // The loaded lists (the built-in ones here) are kept only beside a
+        // custom list: otherwise the output is the custom list alone.
+        assert!(!whitelists::is_custom().await);
+        let parsed: WhitelistsJSON = serde_json::from_str(&out).unwrap();
+        let lists: Vec<&str> = parsed.whitelists.iter().map(|w| w.name.as_str()).collect();
+        assert_eq!(lists, vec![crate::whitelists::CUSTOM_WHITELIST_NAME]);
     }
 
     /// A session toward this host is not learned.

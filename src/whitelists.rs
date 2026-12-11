@@ -4104,7 +4104,7 @@ mod tests {
     /// puts its list in force (a process of its own: the model starts once).
     #[test]
     fn test_the_first_reader_starts_the_model() {
-        let status = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+        let output = std::process::Command::new(std::env::current_exe().expect("the test binary"))
             .args([
                 "--ignored",
                 "--exact",
@@ -4112,11 +4112,20 @@ mod tests {
                 "--test-threads=1",
             ])
             .env("FLODBADD_OWNERS_FIRST_READER_CHILD", "1")
-            .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .status()
+            .output()
             .expect("run the test binary");
-        assert!(status.success(), "the child failed: {status}");
+        assert!(
+            output.status.success(),
+            "the child failed: {}",
+            output.status
+        );
+        // libtest exits 0 when no test matches: the child must have run.
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("1 passed"),
+            "the child test did not run: {stdout}"
+        );
     }
 
     /// An owner list that changes is put in force for the matcher and
@@ -4161,6 +4170,8 @@ mod tests {
         let _restored = EmbeddedOwnersRestored::new();
         let older = shipped_with("olderhost").shared_infrastructure_owners;
         let later = shipped_with("laterhost").shared_infrastructure_owners;
+        NEED_FULL_RECOMPUTE_WHITELIST.store(false, Ordering::SeqCst);
+        let revision = WHITELIST_REVISION.load(Ordering::SeqCst);
         let mut reads = 0;
         let replaced = put_in_force(|| {
             reads += 1;
@@ -4180,6 +4191,15 @@ mod tests {
         .await;
         assert_eq!(reads, 2, "the model is read again");
         assert!(!replaced, "the later list was already in force");
+        assert!(
+            !NEED_FULL_RECOMPUTE_WHITELIST.load(Ordering::SeqCst),
+            "a swap that did not happen requests no recompute"
+        );
+        assert_eq!(
+            WHITELIST_REVISION.load(Ordering::SeqCst),
+            revision,
+            "a swap that did not happen leaves the revision"
+        );
         assert_eq!(shared_infrastructure_owners(), later);
         assert!(!is_shared_infrastructure_owner("AS-OLDERHOST-1"));
     }
