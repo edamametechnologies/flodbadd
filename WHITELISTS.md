@@ -299,7 +299,15 @@ one entry. The learning paths call it after factorizing:
   capture's augment matches every egress session the capture holds, those its
   own evaluation has not reached yet included, not only the live list's
   exceptions, against the whitelist it enforces; none while it enforces none
-  (an empty name with the built-in lists loaded).
+  (an empty name with the built-in lists loaded). It copies the egress
+  sessions first and matches the copies, as the evaluation does, so no part
+  of the session map stays locked while they are matched. Its result keeps
+  every entry of the loaded `custom_whitelist` that differs in what it allows
+  (the deduplication of `Whitelists::merge_custom_whitelists`: entries a person
+  wrote with other names, addresses or ports are all kept) and, when the
+  loaded list is a custom one, its other whitelists as they are, so a parent
+  `custom_whitelist` extends is still defined; the percentage of changes
+  counts the entries of `custom_whitelist` only.
 - **The family entry** keeps the members' ports and protocol, the union of
   their stand-in addresses, the AS fields they all agree on, and a description
   naming the pattern and its member count (`Learned family <pattern> from <n>
@@ -526,11 +534,17 @@ their own, `shared-infrastructure-db.json`, with its embedded snapshot in
 `shared_infrastructure_db.rs` (`SharedInfrastructureJSON`,
 `shared_infrastructure_owners`):
 
+- The list in force is the one the model holds, from the model's start: the
+  first reader of the keywords starts the model, which starts from its
+  verified kept copy when the process keeps one that passes its checks, and
+  puts that list in force at once, before any update attempt.
 - `update_shared_infrastructure` fetches it. The capture's hourly model
   refresh calls it whatever whitelist is loaded, a custom one included: the
   keywords say which owners are shared, not what a list allows. A change of
   the list re-evaluates every session (`NEED_FULL_RECOMPUTE_WHITELIST`) and
-  moves `WHITELIST_REVISION`.
+  moves `WHITELIST_REVISION`. Two refreshes on two threads never leave an
+  older list in force: one replaces the list in force only if nothing
+  replaced it since it began, and otherwise reads the model again.
 - The list is read strictly (`shared_infrastructure_from_published_json`):
   each entry is a non-empty lowercase printable ASCII keyword without leading
   or trailing spaces, and the list is not empty. A file with one entry that
