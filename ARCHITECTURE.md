@@ -305,7 +305,7 @@ one function (`FlodbaddCapture::open_live_capture`), with the settings
 - Windows: Npcap's default stamps come from the performance counter,
   synchronized with the system clock once per capture, when the capture
   starts. They then drift from it, by more the longer the capture stays open
-  (15.6 s ahead on a host whose capture had been open about five days), and
+  (15.6 s ahead on a host whose capture had been open for up to about five days), and
   miss its adjustments, until a capture opened again starts in step. The
   capture asks for `HostHighPrec` (the precise system time), else
   `HostLowPrec` (the system time), and logs at `info` the type the driver

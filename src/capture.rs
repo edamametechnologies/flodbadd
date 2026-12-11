@@ -191,8 +191,9 @@ impl CaptureOpenSettings {
         // system clock once per capture, when the capture starts. Its stamps
         // then drift from the system clock, in either direction, by more the
         // longer the capture stays open (measured 15.6 s ahead on a Windows
-        // 10 host whose capture had been open about five days), and miss the
-        // clock's adjustments, until a capture opened again starts in step.
+        // 10 host whose capture had been open for up to about five days),
+        // and miss the clock's adjustments, until a capture opened again
+        // starts in step.
         // Npcap 1.20 and later offer the system clock per capture:
         // `HostHighPrec` (`KeQuerySystemTimePrecise`), else `HostLowPrec`
         // (`KeQuerySystemTime`, a clock tick's resolution).
@@ -466,8 +467,9 @@ mod libpcap_timestamps {
 
     /// The address of `name` in the loaded `wpcap.dll`, if both exist.
     ///
-    /// The module is the one the process's delay-loaded import of
-    /// `wpcap.dll` loaded, through which the pcap crate calls `pcap_create`
+    /// The module is the one the process's import of `wpcap.dll` loaded
+    /// (delay-loaded in MSVC builds, bound at process start in GNU builds),
+    /// through which the pcap crate calls `pcap_create`
     /// and every other libpcap function: the loader binds an import to the
     /// module already loaded under its name, and `GetModuleHandleW` finds
     /// that module. The process never unloads it (nothing frees the library
