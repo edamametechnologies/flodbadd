@@ -4,7 +4,7 @@
 //! next model refresh, so it is replayed before it ships: every recorded
 //! session is evaluated against each named list of the old file and of the
 //! new one, with the matcher the capture uses (`Whitelists::match_session`,
-//! and `endpoint_matches_with_reason`, which it applies to each entry). The
+//! and `endpoint_matches_fields`, which it applies to each entry). The
 //! report says, per list and per session, whether the session conforms on
 //! each side and which entries cover it there.
 //!
@@ -22,8 +22,11 @@
 //! The sessions file is a JSON array of objects with `ip`, `port`, `protocol`
 //! (`TCP` or `UDP`), and `domain`, `as_number`, `as_country`, `as_owner` and
 //! `process`, each of which may be null (a null `domain` is a destination
-//! without a name). Other fields are ignored. Without `WHITELIST_REPLAY_LISTS`
-//! every list of the new file is replayed.
+//! without a name). An optional `domain_source` (`Forward`, `SNI` or
+//! `Reverse`) says where the name came from; without it the name is read as
+//! one the session's own traffic gave (not a reverse lookup). Other fields
+//! are ignored. Without `WHITELIST_REPLAY_LISTS` every list of the new file
+//! is replayed.
 
 use super::*;
 use crate::asn_db::Record;
@@ -39,6 +42,7 @@ struct RecordedSession {
     as_country: Option<String>,
     as_owner: Option<String>,
     process: Option<String>,
+    domain_source: Option<String>,
 }
 
 impl RecordedSession {
@@ -57,6 +61,13 @@ impl RecordedSession {
         } else {
             "fd00::4".parse().unwrap()
         };
+        let dst_domain_type = match self.domain_source.as_deref() {
+            None => DomainResolutionType::None,
+            Some("Forward") => DomainResolutionType::Forward,
+            Some("SNI") => DomainResolutionType::SNI,
+            Some("Reverse") => DomainResolutionType::Reverse,
+            Some(other) => panic!("unknown domain_source {:?} in a recorded session", other),
+        };
         SessionInfo {
             session: Session {
                 protocol,
@@ -68,6 +79,7 @@ impl RecordedSession {
             is_local_src: true,
             is_self_src: true,
             dst_domain: self.domain.clone(),
+            dst_domain_type,
             dst_asn: self.as_number.map(|as_number| Record {
                 as_number,
                 country: self.as_country.clone().unwrap_or_default(),
@@ -104,20 +116,7 @@ fn replay_list(
             let covering: Vec<usize> = entries
                 .iter()
                 .enumerate()
-                .filter(|(_, endpoint)| {
-                    endpoint_matches_with_reason(
-                        fields.domain,
-                        Some(fields.ip.as_str()),
-                        fields.port,
-                        &fields.protocol,
-                        fields.as_number,
-                        fields.as_country,
-                        fields.as_owner,
-                        fields.process,
-                        endpoint,
-                    )
-                    .0
-                })
+                .filter(|(_, endpoint)| endpoint_matches_fields(&fields, endpoint).0)
                 .map(|(index, _)| index)
                 .collect();
             assert_eq!(
