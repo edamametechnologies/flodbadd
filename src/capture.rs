@@ -460,10 +460,20 @@ fn npcap_sets_timestamp_types(lib_version: &str) -> bool {
 mod libpcap_timestamps {
     use super::npcap_sets_timestamp_types;
     use std::ffi::{c_char, c_int, c_void, CStr};
+    use std::sync::OnceLock;
     use windows::core::{s, w, PCSTR};
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 
     /// The address of `name` in the loaded `wpcap.dll`, if both exist.
+    ///
+    /// The module is the one the process's delay-loaded import of
+    /// `wpcap.dll` loaded, through which the pcap crate calls `pcap_create`
+    /// and every other libpcap function: the loader binds an import to the
+    /// module already loaded under its name, and `GetModuleHandleW` finds
+    /// that module. The process never unloads it (nothing frees the library
+    /// or unloads the delay-loaded import), so an address read here stays
+    /// valid. The address has `FARPROC`'s type; each caller transmutes it to
+    /// its export's own signature.
     pub(super) fn wpcap_proc(name: PCSTR) -> Option<unsafe extern "system" fn() -> isize> {
         // SAFETY: both calls take a NUL-terminated literal and only read the
         // process's module list.
@@ -475,9 +485,12 @@ mod libpcap_timestamps {
     pub(super) fn lib_version() -> Option<String> {
         type LibVersion = unsafe extern "C" fn() -> *const c_char;
         let proc = wpcap_proc(s!("pcap_lib_version"))?;
-        // SAFETY: the export has libpcap's signature, `const char
-        // *pcap_lib_version(void)`, and returns a static NUL-terminated
-        // string.
+        // SAFETY: `proc` is an export of the loaded `wpcap.dll`, which stays
+        // loaded (`wpcap_proc`). The export is libpcap's `const char
+        // *pcap_lib_version(void)`, with the C calling convention the
+        // transmuted type gives the call (see `set_tstamp_type`), and returns
+        // a NUL-terminated string the library keeps for the life of the
+        // process.
         let version: LibVersion = unsafe { std::mem::transmute(proc) };
         let text = unsafe { version() };
         if text.is_null() {
@@ -491,17 +504,29 @@ mod libpcap_timestamps {
     }
 
     /// Whether the loaded `wpcap.dll` is an Npcap release that sets
-    /// timestamp types per capture reliably.
+    /// timestamp types per capture reliably. The version is read and parsed
+    /// once per process: the module stays loaded, so its version cannot
+    /// change, and the library builds its version text on its first call.
+    /// The only caller asks after `pcap_create` made a handle through the
+    /// module, so the module is loaded when the version is read.
     pub(super) fn sets_types_reliably() -> bool {
-        lib_version().is_some_and(|version| npcap_sets_timestamp_types(&version))
+        static RELIABLE: OnceLock<bool> = OnceLock::new();
+        *RELIABLE.get_or_init(|| {
+            lib_version().is_some_and(|version| npcap_sets_timestamp_types(&version))
+        })
     }
 
     pub(super) fn set_tstamp_type(handle: *mut c_void, tstamp: c_int) -> Option<c_int> {
         type SetTstampType = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
         let proc = wpcap_proc(s!("pcap_set_tstamp_type"))?;
-        // SAFETY: the export has libpcap's signature, `int
-        // pcap_set_tstamp_type(pcap_t *, int)`, and `handle` is a live
-        // capture handle that is not yet activated.
+        // SAFETY: `proc` is an export of the `wpcap.dll` whose `pcap_create`
+        // made `handle`, and that module stays loaded (`wpcap_proc`). The
+        // export is libpcap's `int pcap_set_tstamp_type(pcap_t *, int)`,
+        // declared with the C calling convention, which is the convention the
+        // transmuted type gives the call: on 64-bit Windows it is the same as
+        // the `"system"` convention of the address read, and on 32-bit x86
+        // the export is cdecl (`"C"`), not stdcall (`"system"`). `handle` is
+        // a live capture handle that is not yet activated.
         let set: SetTstampType = unsafe { std::mem::transmute(proc) };
         Some(unsafe { set(handle, tstamp) })
     }
