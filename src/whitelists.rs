@@ -7862,10 +7862,6 @@ mod tests {
         assert!(conformance.load(Ordering::Relaxed));
     }
 
-    /// The capture's pass reads where a destination's name came from. A
-    /// session an owner entry covers while it has no name still conforms once
-    /// the reverse lookup of its address names it, and no longer once an
-    /// observed DNS answer gives the same name.
     /// The capture path's matcher: an owner entry restricted to
     /// destinations without a name covers a session named only by a
     /// reverse lookup, and not one named by an observed DNS answer, by the
@@ -7909,6 +7905,10 @@ mod tests {
         }
     }
 
+    /// The capture's pass reads where a destination's name came from. A
+    /// session an owner entry covers while it has no name still conforms once
+    /// the reverse lookup of its address names it, and no longer once an
+    /// observed DNS answer gives the same name.
     #[tokio::test]
     #[serial]
     async fn test_recompute_reads_a_reverse_lookup_name_as_no_name_for_owner_entries() {
