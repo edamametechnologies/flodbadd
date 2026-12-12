@@ -2160,6 +2160,7 @@ impl FlodbaddCapture {
                                             }
                                             ParsedPacket::DnsSessionPacket(cp, dp) => {
                                                 let dns_packet = cp.session.clone();
+                                                let dns_seen_at = cp.timestamp;
                                                 let l7_opt = {
                                                     let l7_guard = l7_clone.read().await;
                                                     l7_guard.clone()
@@ -2175,7 +2176,7 @@ impl FlodbaddCapture {
                                                 .await;
                                                 let dns_guard = dns_packet_processor.read().await;
                                                 if let Some(dns_packet_processor) = dns_guard.as_ref() {
-                                                    dns_packet_processor.process_captured_dns_packet(dp.dns_payload, &dns_packet).await;
+                                                    dns_packet_processor.process_captured_dns_packet(dp.dns_payload, &dns_packet, dns_seen_at).await;
                                                 }
                                             }
                                         }
@@ -2392,6 +2393,7 @@ impl FlodbaddCapture {
                                         }
                                         Some(ParsedPacket::DnsSessionPacket(cp, dp)) => {
                                             let dns_packet = cp.session.clone();
+                                            let dns_seen_at = cp.timestamp;
                                             let l7_opt = {
                                                 let l7_guard = l7.read().await;
                                                 l7_guard.clone()
@@ -2407,7 +2409,7 @@ impl FlodbaddCapture {
                                             .await;
                                             let dns_guard = dns_packet_processor.read().await;
                                             if let Some(dns_packet_processor) = dns_guard.as_ref() {
-                                                dns_packet_processor.process_captured_dns_packet(dp.dns_payload, &dns_packet).await;
+                                                dns_packet_processor.process_captured_dns_packet(dp.dns_payload, &dns_packet, dns_seen_at).await;
                                             }
                                         }
                                         None => {
@@ -2487,9 +2489,10 @@ impl FlodbaddCapture {
 
     /// What the capture measured about a session's destination name for
     /// its destination address ([`destination_name_confirmation`]): what the
-    /// DNS answers it observed say about the name for the address
-    /// (`observed_answers`), and what the reverse lookup of the address and
-    /// the forward check of its reverse name say (`resolver`).
+    /// DNS answers it observed by the session's first packet say about the
+    /// name for the address (`observed_answers`), and what the reverse lookup
+    /// of the address and the forward check of its reverse name say
+    /// (`resolver`).
     fn measure_destination_name(
         session_info: &SessionInfo,
         observed_answers: &ObservedAnswers,
@@ -2498,7 +2501,7 @@ impl FlodbaddCapture {
         let name = session_info.dst_domain.as_deref();
         let dst_ip = &session_info.session.dst_ip;
         let observed = name.map_or(ObservedName::NotObserved, |name| {
-            observed_answers.observation(dst_ip, name)
+            observed_answers.observation(dst_ip, name, session_info.stats.start_time)
         });
         let reverse = name.map_or(ReverseNameCheck::NotThisName, |name| {
             resolver.reverse_name_check(dst_ip, name)
@@ -3954,10 +3957,18 @@ mod tests {
         (session, info)
     }
 
-    const ANSWERED_BY_TEST: AnswerSource = AnswerSource {
-        server: None,
-        from_queried_server: false,
-    };
+    /// An answer the capture saw before the tests' sessions began.
+    fn answered_early() -> AnswerSource {
+        answered_at(DateTime::<Utc>::from(std::time::UNIX_EPOCH))
+    }
+
+    /// An answer from 192.0.2.53 the capture saw at `seen_at`.
+    fn answered_at(seen_at: DateTime<Utc>) -> AnswerSource {
+        AnswerSource {
+            server: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 53)),
+            seen_at,
+        }
+    }
 
     /// One pass of the name pass over `sessions`, with a resolver that is
     /// not started (no lookup leaves the host) unless one is given.
@@ -4003,7 +4014,7 @@ mod tests {
         observed.record(
             IpAddr::V4(Ipv4Addr::new(198, 51, 100, 8)),
             "dst.example",
-            ANSWERED_BY_TEST,
+            answered_early(),
         );
 
         name_pass(
@@ -4022,7 +4033,7 @@ mod tests {
             assert_eq!(entry.last_modified, last_modified);
         }
 
-        observed.record(session.dst_ip, "DST.example.", ANSWERED_BY_TEST);
+        observed.record(session.dst_ip, "DST.example.", answered_early());
         name_pass(
             &sessions,
             &resolver,
@@ -4043,11 +4054,11 @@ mod tests {
             observed.record(
                 IpAddr::V4(Ipv4Addr::new(203, 0, 113, i)),
                 &format!("other-{i}.example"),
-                ANSWERED_BY_TEST,
+                answered_early(),
             );
         }
         assert_ne!(
-            observed.observation(&session.dst_ip, "dst.example"),
+            observed.observation(&session.dst_ip, "dst.example", Utc::now()),
             ObservedName::ForThisAddress
         );
         name_pass(
@@ -4078,7 +4089,7 @@ mod tests {
         let dns_resolutions = resolutions("test_renamed_resolutions");
         dns_resolutions.insert(session.dst_ip, "old.example".to_string());
         let observed = ObservedAnswers::new();
-        observed.record(session.dst_ip, "old.example", ANSWERED_BY_TEST);
+        observed.record(session.dst_ip, "old.example", answered_early());
 
         name_pass(
             &sessions,
@@ -4108,7 +4119,7 @@ mod tests {
             assert_eq!(entry.dst_name_confirmation, NameConfirmation::Unobserved);
         }
 
-        observed.record(session.dst_ip, "new.example", ANSWERED_BY_TEST);
+        observed.record(session.dst_ip, "new.example", answered_early());
         name_pass(
             &sessions,
             &resolver,
@@ -4124,8 +4135,8 @@ mod tests {
     }
 
     /// A name confirmed by the forward check of the address's reverse name
-    /// stays confirmed while the session keeps it; a refuted one is measured
-    /// again at each pass.
+    /// stays confirmed while the session keeps it; one the check did not
+    /// confirm is measured again at each pass.
     #[tokio::test]
     async fn a_reverse_confirmed_name_stays_confirmed() {
         let (session, info) = client_hello_named_session("rev.example");
@@ -4140,7 +4151,7 @@ mod tests {
         resolver.cache_reverse_name_for_tests(
             session.dst_ip,
             "rev.example",
-            ReverseNameCheck::Refuted,
+            ReverseNameCheck::OtherAddresses,
         );
         name_pass(
             &sessions,
@@ -4152,7 +4163,7 @@ mod tests {
         .await;
         assert_eq!(
             sessions.get(&session).unwrap().dst_name_confirmation,
-            NameConfirmation::Refuted
+            NameConfirmation::RefutedOtherAddresses
         );
 
         resolver.cache_reverse_name_for_tests(
@@ -4176,7 +4187,7 @@ mod tests {
         resolver.cache_reverse_name_for_tests(
             session.dst_ip,
             "rev.example",
-            ReverseNameCheck::Refuted,
+            ReverseNameCheck::OtherAddresses,
         );
         name_pass(
             &sessions,
@@ -4203,7 +4214,7 @@ mod tests {
         let resolver = Arc::new(FlodbaddResolver::new());
         let dns_resolutions = resolutions("test_finished_resolutions");
         let observed = ObservedAnswers::new();
-        observed.record(session.dst_ip, "finished.example", ANSWERED_BY_TEST);
+        observed.record(session.dst_ip, "finished.example", answered_early());
 
         name_pass(&sessions, &resolver, &dns_resolutions, Some(&observed), &[]).await;
         assert_eq!(
@@ -4235,14 +4246,14 @@ mod tests {
         assert_eq!(measure(&info), NameConfirmation::Unobserved);
 
         // Another name answered for the address says nothing of this one.
-        observed.record(dst_ip, "other.example", ANSWERED_BY_TEST);
+        observed.record(dst_ip, "other.example", answered_early());
         assert_eq!(measure(&info), NameConfirmation::Unobserved);
 
         // The name answered for another address only.
         observed.record(
             IpAddr::V4(Ipv4Addr::new(198, 51, 100, 8)),
             "dst.example",
-            ANSWERED_BY_TEST,
+            answered_early(),
         );
         assert_eq!(measure(&info), NameConfirmation::NotThisName);
 
@@ -4252,7 +4263,18 @@ mod tests {
                 ReverseNameCheck::Confirmed,
                 NameConfirmation::ReverseConfirmed,
             ),
-            (ReverseNameCheck::Refuted, NameConfirmation::Refuted),
+            (
+                ReverseNameCheck::NoSuchName,
+                NameConfirmation::RefutedNoSuchName,
+            ),
+            (
+                ReverseNameCheck::NoRecords,
+                NameConfirmation::RefutedNoRecords,
+            ),
+            (
+                ReverseNameCheck::OtherAddresses,
+                NameConfirmation::RefutedOtherAddresses,
+            ),
             (ReverseNameCheck::Unanswered, NameConfirmation::Unmeasured),
         ] {
             resolver.cache_reverse_name_for_tests(dst_ip, "DST.example", check);
@@ -4260,7 +4282,7 @@ mod tests {
         }
 
         // An answer for this address decides.
-        observed.record(dst_ip, "dst.example", ANSWERED_BY_TEST);
+        observed.record(dst_ip, "dst.example", answered_early());
         assert_eq!(measure(&info), NameConfirmation::Answered);
 
         for name in [None, Some("Unknown"), Some("Resolving"), Some("")] {
@@ -4268,6 +4290,99 @@ mod tests {
             unnamed.dst_domain = name.map(str::to_string);
             assert_eq!(measure(&unnamed), NameConfirmation::NoName, "{name:?}");
         }
+    }
+
+    /// An answer counts for a session only when the capture saw it by the
+    /// session's first packet: one seen later does not read answered, for
+    /// the session's address or for another; the pair answered again before
+    /// that packet does.
+    #[test]
+    fn an_answer_seen_after_the_first_packet_is_not_answered() {
+        let resolver = FlodbaddResolver::new();
+        let observed = ObservedAnswers::new();
+        let (_, info) = client_hello_named_session("dst.example");
+        let dst_ip = info.session.dst_ip;
+        let first_packet = info.stats.start_time;
+        let measure = || FlodbaddCapture::measure_destination_name(&info, &observed, &resolver);
+
+        observed.record(
+            dst_ip,
+            "dst.example",
+            answered_at(first_packet + ChronoDuration::seconds(1)),
+        );
+        assert_eq!(measure(), NameConfirmation::Unobserved);
+
+        observed.record(
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 8)),
+            "dst.example",
+            answered_at(first_packet - ChronoDuration::seconds(5)),
+        );
+        assert_eq!(measure(), NameConfirmation::NotThisName);
+
+        observed.record(
+            dst_ip,
+            "dst.example",
+            answered_at(first_packet - ChronoDuration::seconds(1)),
+        );
+        assert_eq!(measure(), NameConfirmation::Answered);
+    }
+
+    /// The session update hands the DNS packet processor's observed answers
+    /// to the name pass: a session to an address a captured answer gave
+    /// before the session began reads answered after `update_sessions`.
+    #[tokio::test]
+    async fn the_session_update_measures_with_the_observed_answers() {
+        let capture = FlodbaddCapture::new();
+        capture.set_destination_name_measurement(true);
+        let processor = Arc::new(capture.new_dns_packet_processor());
+        *capture.resolver.write().await = Some(Arc::new(FlodbaddResolver::new()));
+        *capture.dns_packet_processor.write().await = Some(processor.clone());
+
+        let client = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
+        let server = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 53));
+        let dst_ip = Ipv4Addr::new(198, 51, 100, 61);
+        let (query, answer) = dns_exchange(0x6301, "update.example.", dst_ip);
+        let to_server = Session {
+            protocol: Protocol::UDP,
+            src_ip: client,
+            src_port: 50_310,
+            dst_ip: server,
+            dst_port: 53,
+        };
+        let from_server = Session {
+            protocol: Protocol::UDP,
+            src_ip: server,
+            src_port: 53,
+            dst_ip: client,
+            dst_port: 50_310,
+        };
+        let now = Utc::now();
+        processor
+            .process_captured_dns_packet(query, &to_server, now - ChronoDuration::seconds(2))
+            .await;
+        processor
+            .process_captured_dns_packet(answer, &from_server, now - ChronoDuration::seconds(1))
+            .await;
+
+        let session = Session {
+            protocol: Protocol::TCP,
+            src_ip: client,
+            src_port: 50_311,
+            dst_ip: IpAddr::V4(dst_ip),
+            dst_port: 8443,
+        };
+        let mut info = SessionInfo::default();
+        info.session = session.clone();
+        info.src_domain = Some("client.local".to_string());
+        info.stats.start_time = now;
+        info.stats.last_activity = now;
+        capture.sessions.insert(session.clone(), info);
+        capture.current_sessions.write().await.push(session.clone());
+
+        capture.update_sessions().await;
+        let entry = capture.sessions.get(&session).expect("session kept");
+        assert_eq!(entry.dst_domain.as_deref(), Some("update.example"));
+        assert_eq!(entry.dst_name_confirmation, NameConfirmation::Answered);
     }
 
     /// A DNS query for `name` (A) and its answer giving `ip`, with id `id`.
@@ -4367,7 +4482,11 @@ mod tests {
             let (query, _) = dns_exchange(id, name, ip);
             for processor in [&as_built, &plain] {
                 processor
-                    .process_captured_dns_packet(query.clone(), &packet(port, server, true))
+                    .process_captured_dns_packet(
+                        query.clone(),
+                        &packet(port, server, true),
+                        Utc::now(),
+                    )
                     .await;
             }
         }
@@ -4375,7 +4494,11 @@ mod tests {
             let (_, answer) = dns_exchange(id, name, ip);
             for processor in [&as_built, &plain] {
                 processor
-                    .process_captured_dns_packet(answer.clone(), &packet(port, server, false))
+                    .process_captured_dns_packet(
+                        answer.clone(),
+                        &packet(port, server, false),
+                        Utc::now(),
+                    )
                     .await;
             }
         }

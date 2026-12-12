@@ -1,11 +1,15 @@
 // The match basis and the destination-name measurement leave the matcher's
-// decisions as they were: `previous_match_endpoints` is `match_endpoints` as
-// it was before the basis (flodbadd d95b52e), copied verbatim, and every
-// decision and reason is compared with it. A child of `whitelists`.
+// decisions as they were: `previous_match_endpoints` and
+// `previous_endpoint_matches_fields` are `match_endpoints` and
+// `endpoint_matches_fields` as they were before the basis (with the
+// reverse-lookup name source), copied verbatim, and every decision and
+// reason is compared with them, over sessions named from each source. The
+// basis is checked against the entry that matched, its name read as that
+// matcher reads it. A child of `whitelists`.
 
 use super::*;
 use crate::asn_db::Record;
-use crate::sessions::{Protocol, Session, SessionL7};
+use crate::sessions::{DomainResolutionType, Protocol, Session, SessionL7};
 use std::net::Ipv4Addr;
 
 fn previous_match_endpoints(
@@ -23,17 +27,7 @@ fn previous_match_endpoints(
         );
     }
     for endpoint in endpoints {
-        let (matches, _reason) = endpoint_matches_with_reason(
-            fields.domain,
-            Some(fields.ip.as_str()),
-            fields.port,
-            &fields.protocol,
-            fields.as_number,
-            fields.as_country,
-            fields.as_owner,
-            fields.process,
-            endpoint,
-        );
+        let (matches, _reason) = previous_endpoint_matches_fields(fields, endpoint);
         if matches {
             return (true, None);
         }
@@ -53,6 +47,66 @@ fn previous_match_endpoints(
             fields.process
         )),
     )
+}
+
+fn previous_endpoint_matches_fields(
+    fields: &SessionFields,
+    endpoint: &WhitelistEndpoint,
+) -> (bool, Option<String>) {
+    let domain = if fields.domain_from_reverse_lookup && endpoint.is_unresolved_only() {
+        None
+    } else {
+        fields.domain
+    };
+    endpoint_matches_with_reason(
+        domain,
+        Some(fields.ip.as_str()),
+        fields.port,
+        &fields.protocol,
+        fields.as_number,
+        fields.as_country,
+        fields.as_owner,
+        fields.process,
+        endpoint,
+    )
+}
+
+/// The basis of the first endpoint of `name` the previous matcher matches,
+/// with the name as that endpoint reads it (none for an entry restricted to
+/// destinations without a name when the name came from a reverse lookup
+/// alone), and whether the name was read so.
+fn expected_basis(
+    model: &Whitelists,
+    name: &str,
+    session: &SessionInfo,
+) -> Option<(MatchBasis, bool)> {
+    let endpoints = model.get_all_endpoints(name, &mut HashSet::new()).ok()?;
+    let fields = SessionFields::of(session);
+    let endpoint = endpoints
+        .iter()
+        .find(|endpoint| previous_endpoint_matches_fields(&fields, endpoint).0)?;
+    let read_as_unnamed = session.dst_domain_type == DomainResolutionType::Reverse
+        && endpoint.unresolved_only == Some(true);
+    let domain = if read_as_unnamed {
+        None
+    } else {
+        session.dst_domain.as_deref()
+    };
+    let has_domains = endpoint.domain.is_some()
+        || endpoint
+            .domains
+            .as_ref()
+            .map_or(false, |domains| !domains.is_empty());
+    let has_ips =
+        endpoint.ip.is_some() || endpoint.ips.as_ref().map_or(false, |ips| !ips.is_empty());
+    let basis = if has_domains && is_identifying_domain(domain) {
+        MatchBasis::Name
+    } else if has_domains || has_ips {
+        MatchBasis::Address
+    } else {
+        MatchBasis::Network
+    };
+    Some((basis, read_as_unnamed))
 }
 
 /// `Whitelists::match_session` as it was before the basis.
@@ -139,14 +193,12 @@ const OWNERS: &[&str] = &[
     "Cloudflare, Inc.",
 ];
 const PROCESSES: &[&str] = &["curl", "git", "node", "cargo"];
-const ALL_CONFIRMATIONS: [NameConfirmation; 7] = [
-    NameConfirmation::Unmeasured,
-    NameConfirmation::NoName,
-    NameConfirmation::Answered,
-    NameConfirmation::ReverseConfirmed,
-    NameConfirmation::Refuted,
-    NameConfirmation::NotThisName,
-    NameConfirmation::Unobserved,
+const ALL_CONFIRMATIONS: [NameConfirmation; 9] = NameConfirmation::ALL;
+const SOURCES: &[DomainResolutionType] = &[
+    DomainResolutionType::Forward,
+    DomainResolutionType::SNI,
+    DomainResolutionType::Reverse,
+    DomainResolutionType::None,
 ];
 
 fn random_endpoint(rng: &mut Lcg) -> WhitelistEndpoint {
@@ -227,6 +279,7 @@ fn random_session(rng: &mut Lcg) -> SessionInfo {
     if rng.chance(80) {
         info.dst_domain = Some(rng.pick(NAMES).to_string());
     }
+    info.dst_domain_type = *rng.pick(SOURCES);
     if rng.chance(80) {
         info.dst_asn = Some(Record {
             as_number: *rng.pick(&[54113u32, 36459, 16509, 64500]),
@@ -243,16 +296,18 @@ fn random_session(rng: &mut Lcg) -> SessionInfo {
     info
 }
 
-/// Random whitelists (with `extends`) and sessions: `match_session` and
-/// `match_session_with_basis` give the previous decision and reason for
-/// every pair, whatever the measurement, and the basis is set exactly when
-/// the session conforms.
+/// Random whitelists (with `extends`) and sessions named from each source:
+/// `match_session` and `match_session_with_basis` give the previous
+/// decision and reason for every pair, whatever the measurement, and the
+/// basis is the matched entry's, set exactly when the session conforms.
 #[test]
 fn the_matcher_decides_as_before_on_random_inputs() {
     let mut rng = Lcg(0x5eed_4e43);
     let mut compared = 0usize;
     let mut conforming = 0usize;
     let mut by_name = 0usize;
+    let mut read_as_unnamed = 0usize;
+    let mut named_read_as_unnamed = 0usize;
     for round in 0..400 {
         let base: Vec<WhitelistEndpoint> = (0..(1 + rng.next() % 6))
             .map(|_| random_endpoint(&mut rng))
@@ -290,9 +345,23 @@ fn the_matcher_decides_as_before_on_random_inputs() {
                 assert_eq!(now, previous, "{name} {session:?}");
                 assert_eq!((c, r), previous, "{name} {session:?}");
                 assert_eq!(basis.is_some(), c);
+                let expected = expected_basis(&model, name, &session);
+                assert_eq!(
+                    basis,
+                    expected.map(|(basis, _)| basis),
+                    "{name} {session:?}"
+                );
                 if basis == Some(MatchBasis::Name) {
                     by_name += 1;
                     assert!(is_identifying_domain(session.dst_domain.as_deref()));
+                }
+                if let Some((basis, true)) = expected {
+                    read_as_unnamed += 1;
+                    if is_identifying_domain(session.dst_domain.as_deref())
+                        && basis == MatchBasis::Address
+                    {
+                        named_read_as_unnamed += 1;
+                    }
                 }
                 // The measurement does not enter the decision.
                 for other in ALL_CONFIRMATIONS {
@@ -308,9 +377,13 @@ fn the_matcher_decides_as_before_on_random_inputs() {
             }
         }
     }
-    println!("compared {compared}, conforming {conforming}, by name {by_name}");
+    println!(
+        "compared {compared}, conforming {conforming}, by name {by_name}, \
+         reverse-lookup names read as none {read_as_unnamed} \
+         ({named_read_as_unnamed} identifying, matched by address)"
+    );
     assert!(
-        conforming > 1000 && by_name > 300,
+        conforming > 1000 && by_name > 300 && named_read_as_unnamed > 0,
         "the corpus exercises matches"
     );
 }
@@ -331,6 +404,10 @@ fn the_matcher_decides_as_before_on_the_published_lists() {
             let (c, r, basis) = model.match_session_with_basis(name, &session);
             assert_eq!((c, r), previous);
             assert_eq!(basis.is_some(), c);
+            assert_eq!(
+                basis,
+                expected_basis(&model, name, &session).map(|(basis, _)| basis)
+            );
             compared += 1;
         }
     }

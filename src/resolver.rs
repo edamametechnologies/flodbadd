@@ -94,8 +94,12 @@ enum ForwardCheck {
     Pending,
     /// The forward lookup returned the address.
     Confirmed,
-    /// The forward lookup answered without the address.
-    Refuted,
+    /// The forward lookup answered that no such name exists.
+    NoSuchName,
+    /// The forward lookup answered with no address of the family.
+    NoRecords,
+    /// The forward lookup answered with other addresses of the family only.
+    OtherAddresses,
     /// No provider answered the forward lookup.
     Unanswered,
 }
@@ -231,11 +235,14 @@ async fn udp_exchange(
         .map_err(|_| ExchangeFailure::Unusable("the query does not encode"))?;
     let socket = UdpSocket::bind(local_address(&server, bind)).await?;
     socket.connect(server).await?;
-    let _registered = own.register(OwnQueryKey {
+    let key = OwnQueryKey {
         protocol: Protocol::UDP,
         local_port: socket.local_addr()?.port(),
         id: query.metadata.id,
-    });
+    };
+    let _registered = own.register(key.clone());
+    // The capture can read the query as soon as it leaves.
+    debug_assert!(own.contains(&key), "registered before the query leaves");
     socket.send(&bytes).await?;
     let mut buffer = vec![0u8; FORWARD_CHECK_MAX_MESSAGE];
     let receive = async {
@@ -271,11 +278,14 @@ async fn tcp_exchange(
         };
         socket.bind(local_address(&server, bind))?;
         let mut stream = socket.connect(server).await?;
-        let _registered = own.register(OwnQueryKey {
+        let key = OwnQueryKey {
             protocol: Protocol::TCP,
             local_port: stream.local_addr()?.port(),
             id: query.metadata.id,
-        });
+        };
+        let _registered = own.register(key.clone());
+        // The capture can read the query as soon as it leaves.
+        debug_assert!(own.contains(&key), "registered before the query leaves");
         let mut framed = (bytes.len() as u16).to_be_bytes().to_vec();
         framed.extend_from_slice(&bytes);
         stream.write_all(&framed).await?;
@@ -296,27 +306,30 @@ async fn tcp_exchange(
 }
 
 /// What a forward answer says about `ip`: confirmed when it carries the
-/// address, refuted when the server answered without it (no such name, no
-/// record of the family, other addresses), unanswered on any other code.
-/// The answer is read for `ip` only: its addresses name nothing.
+/// address; when the server answered without it, no such name, no address
+/// of the family, or other addresses of the family only; unanswered on any
+/// other code. The answer is read for `ip` only: its addresses name nothing.
 fn judge_forward_answer(response: &Message, ip: IpAddr) -> ForwardCheck {
     match response.metadata.response_code {
         ResponseCode::NoError => {
-            let carries_ip = response
+            let addresses: Vec<IpAddr> = response
                 .answers
                 .iter()
-                .any(|record| match (&record.data, ip) {
-                    (RData::A(a), IpAddr::V4(v4)) => a.0 == v4,
-                    (RData::AAAA(aaaa), IpAddr::V6(v6)) => aaaa.0 == v6,
-                    _ => false,
-                });
-            if carries_ip {
+                .filter_map(|record| match (&record.data, ip) {
+                    (RData::A(a), IpAddr::V4(_)) => Some(IpAddr::V4(a.0)),
+                    (RData::AAAA(aaaa), IpAddr::V6(_)) => Some(IpAddr::V6(aaaa.0)),
+                    _ => None,
+                })
+                .collect();
+            if addresses.contains(&ip) {
                 ForwardCheck::Confirmed
+            } else if addresses.is_empty() {
+                ForwardCheck::NoRecords
             } else {
-                ForwardCheck::Refuted
+                ForwardCheck::OtherAddresses
             }
         }
-        ResponseCode::NXDomain => ForwardCheck::Refuted,
+        ResponseCode::NXDomain => ForwardCheck::NoSuchName,
         _ => ForwardCheck::Unanswered,
     }
 }
@@ -1261,7 +1274,9 @@ impl FlodbaddResolver {
                 match entry.forward_check {
                     ForwardCheck::NotReverse => ReverseNameCheck::NotThisName,
                     ForwardCheck::Confirmed => ReverseNameCheck::Confirmed,
-                    ForwardCheck::Refuted => ReverseNameCheck::Refuted,
+                    ForwardCheck::NoSuchName => ReverseNameCheck::NoSuchName,
+                    ForwardCheck::NoRecords => ReverseNameCheck::NoRecords,
+                    ForwardCheck::OtherAddresses => ReverseNameCheck::OtherAddresses,
                     ForwardCheck::NotChecked | ForwardCheck::Pending | ForwardCheck::Unanswered => {
                         ReverseNameCheck::Unanswered
                     }
@@ -1290,7 +1305,9 @@ impl FlodbaddResolver {
         let forward_check = match check {
             ReverseNameCheck::NotThisName => ForwardCheck::NotReverse,
             ReverseNameCheck::Confirmed => ForwardCheck::Confirmed,
-            ReverseNameCheck::Refuted => ForwardCheck::Refuted,
+            ReverseNameCheck::NoSuchName => ForwardCheck::NoSuchName,
+            ReverseNameCheck::NoRecords => ForwardCheck::NoRecords,
+            ReverseNameCheck::OtherAddresses => ForwardCheck::OtherAddresses,
             ReverseNameCheck::Unanswered => ForwardCheck::Pending,
         };
         self.reverse_dns.insert(
@@ -1814,10 +1831,18 @@ mod tests {
                 };
                 if let Some(capture) = &server.capture {
                     capture
-                        .process_captured_dns_packet(query, &packet_of(peer, local))
+                        .process_captured_dns_packet(
+                            query,
+                            &packet_of(peer, local),
+                            chrono::Utc::now(),
+                        )
                         .await;
                     capture
-                        .process_captured_dns_packet(answer.clone(), &packet_of(local, peer))
+                        .process_captured_dns_packet(
+                            answer.clone(),
+                            &packet_of(local, peer),
+                            chrono::Utc::now(),
+                        )
                         .await;
                 }
                 let _ = socket.send_to(&answer, peer).await;
@@ -1898,9 +1923,10 @@ mod tests {
     const LOOKED_UP_V6: IpAddr = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 7));
 
     /// The forward lookup of a name confirms the address when it returns
-    /// it, refutes it when it answers without it, and leaves it unanswered
-    /// on a server failure. Every query runs from an exchange recorded as
-    /// the resolver's own.
+    /// it; when it answers without it, it tells no such name, no address of
+    /// the family and other addresses of the family only apart; a server
+    /// failure leaves it unanswered. Every query runs from an exchange
+    /// recorded as the resolver's own.
     #[tokio::test]
     async fn forward_check_reads_the_address_answer() {
         let other = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99));
@@ -1927,7 +1953,15 @@ mod tests {
                 .resolver
                 .forward_check("refute.fc.example", LOOKED_UP, &local.own)
                 .await,
-            ForwardCheck::Refuted
+            ForwardCheck::OtherAddresses
+        );
+        let local = local_provider(AddressAnswer::Addresses(vec![])).await;
+        assert_eq!(
+            local
+                .resolver
+                .forward_check("nodata.fc.example", LOOKED_UP, &local.own)
+                .await,
+            ForwardCheck::NoRecords
         );
 
         // An IPv6 address is checked against the AAAA records only.
@@ -1945,7 +1979,7 @@ mod tests {
                 .resolver
                 .forward_check("v4only.fc.example", LOOKED_UP_V6, &local.own)
                 .await,
-            ForwardCheck::Refuted
+            ForwardCheck::NoRecords
         );
 
         let local = local_provider(AddressAnswer::NoSuchName).await;
@@ -1954,7 +1988,7 @@ mod tests {
                 .resolver
                 .forward_check("nxdomain.fc.example", LOOKED_UP, &local.own)
                 .await,
-            ForwardCheck::Refuted
+            ForwardCheck::NoSuchName
         );
 
         let local = local_provider(AddressAnswer::ServerFailure).await;
@@ -2037,6 +2071,47 @@ mod tests {
         assert_eq!(udp_seen.own(), 1);
         assert_eq!(tcp_seen.queries(), 1);
         assert_eq!(tcp_seen.own(), 1);
+    }
+
+    /// Each exchange is registered before its query leaves, and stays so
+    /// while the server answers: over UDP and over TCP the server reads every
+    /// query as a registered one.
+    #[tokio::test]
+    async fn an_exchange_is_registered_before_its_query_leaves() {
+        let own = OwnQueries::new();
+        let udp_seen = Seen::new();
+        let tcp_seen = Seen::new();
+        let udp_port = udp_address_server(
+            UdpServer {
+                addresses: AddressAnswer::Addresses(vec![LOOKED_UP]),
+                ptr_name: LOCAL_PTR,
+                cut: false,
+                capture: None,
+            },
+            own.clone(),
+            udp_seen.clone(),
+        )
+        .await;
+        let tcp_port = tcp_address_server(
+            AddressAnswer::Addresses(vec![LOOKED_UP]),
+            own.clone(),
+            tcp_seen.clone(),
+        )
+        .await;
+        let mut query = Message::new(0x5a01, MessageType::Query, OpCode::Query);
+        query.add_query(Query::query(
+            Name::from_ascii("registered.fc.example.").unwrap(),
+            RecordType::A,
+        ));
+        let local = |port| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+        assert!(udp_exchange(local(udp_port), None, &query, &own)
+            .await
+            .is_ok());
+        assert!(tcp_exchange(local(tcp_port), None, &query, &own)
+            .await
+            .is_ok());
+        assert_eq!((udp_seen.queries(), udp_seen.own()), (1, 1));
+        assert_eq!((tcp_seen.queries(), tcp_seen.own()), (1, 1));
     }
 
     /// The servers a provider asks are the ones it was built with, once each,
@@ -2145,7 +2220,7 @@ mod tests {
             let observed = capture.observed_answers().unwrap();
             assert!(observed.is_empty(), "{display}");
             assert_eq!(
-                observed.observation(&LOOKED_UP, wire),
+                observed.observation(&LOOKED_UP, wire, chrono::Utc::now()),
                 ObservedName::NotObserved
             );
             assert_eq!(capture.dns_cache_size(), 0, "{display}");
@@ -2182,7 +2257,12 @@ mod tests {
             (ForwardCheck::NotChecked, ReverseNameCheck::Unanswered),
             (ForwardCheck::Pending, ReverseNameCheck::Unanswered),
             (ForwardCheck::Confirmed, ReverseNameCheck::Confirmed),
-            (ForwardCheck::Refuted, ReverseNameCheck::Refuted),
+            (ForwardCheck::NoSuchName, ReverseNameCheck::NoSuchName),
+            (ForwardCheck::NoRecords, ReverseNameCheck::NoRecords),
+            (
+                ForwardCheck::OtherAddresses,
+                ReverseNameCheck::OtherAddresses,
+            ),
             (ForwardCheck::Unanswered, ReverseNameCheck::Unanswered),
         ] {
             resolver
@@ -2253,7 +2333,7 @@ mod tests {
             &reverse_dns,
             ip,
             "host.example",
-            ForwardCheck::Refuted,
+            ForwardCheck::OtherAddresses,
         );
         assert_eq!(
             reverse_dns.get(&ip).unwrap().forward_check,
@@ -2385,7 +2465,8 @@ mod tests {
 
     /// Started, a resolver that checks its names forward names the address
     /// from its reverse lookup and then checks the name: confirmed when the
-    /// forward lookup returns the address, refuted when it does not. A
+    /// forward lookup returns the address, other addresses when it returns
+    /// others only. A
     /// resolver that does not check them names the address the same way and
     /// sends no forward query.
     #[tokio::test]
@@ -2394,7 +2475,7 @@ mod tests {
             (vec![LOOKED_UP], ReverseNameCheck::Confirmed),
             (
                 vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99))],
-                ReverseNameCheck::Refuted,
+                ReverseNameCheck::OtherAddresses,
             ),
         ] {
             let local = local_provider(AddressAnswer::Addresses(addresses)).await;

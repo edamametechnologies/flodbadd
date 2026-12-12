@@ -92,23 +92,44 @@ pub enum NameConfirmation {
     Unmeasured,
     /// The destination has no name (or only the resolver's placeholder).
     NoName,
-    /// The capture observed a DNS answer giving this address for this name.
+    /// The capture observed a DNS answer giving this address for this name,
+    /// by the session's first packet.
     Answered,
     /// A reverse lookup of the address gave this name, and a forward lookup
     /// of the name returned the address.
     ReverseConfirmed,
     /// A reverse lookup of the address gave this name, and a forward lookup
-    /// of the name answered without the address (no such name, no record of
-    /// the address's family, or other addresses only).
-    Refuted,
-    /// The capture observed DNS answers for this name that gave other
-    /// addresses only.
+    /// of the name answered that no such name exists.
+    RefutedNoSuchName,
+    /// A reverse lookup of the address gave this name, and a forward lookup
+    /// of the name answered with no address of the address's family.
+    RefutedNoRecords,
+    /// A reverse lookup of the address gave this name, and a forward lookup
+    /// of the name answered with other addresses of its family only.
+    RefutedOtherAddresses,
+    /// The DNS answers for this name the capture observed by the session's
+    /// first packet gave other addresses only.
     NotThisName,
-    /// The capture observed no DNS answer for this name at all.
+    /// The capture observed no DNS answer for this name at all by the
+    /// session's first packet.
     Unobserved,
 }
 
 impl NameConfirmation {
+    /// Every value, for the tests that go through them all.
+    #[cfg(test)]
+    pub(crate) const ALL: [NameConfirmation; 9] = [
+        NameConfirmation::Unmeasured,
+        NameConfirmation::NoName,
+        NameConfirmation::Answered,
+        NameConfirmation::ReverseConfirmed,
+        NameConfirmation::RefutedNoSuchName,
+        NameConfirmation::RefutedNoRecords,
+        NameConfirmation::RefutedOtherAddresses,
+        NameConfirmation::NotThisName,
+        NameConfirmation::Unobserved,
+    ];
+
     /// The JSON spelling (`snake_case`), for summaries.
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -116,22 +137,24 @@ impl NameConfirmation {
             NameConfirmation::NoName => "no_name",
             NameConfirmation::Answered => "answered",
             NameConfirmation::ReverseConfirmed => "reverse_confirmed",
-            NameConfirmation::Refuted => "refuted",
+            NameConfirmation::RefutedNoSuchName => "refuted_no_such_name",
+            NameConfirmation::RefutedNoRecords => "refuted_no_records",
+            NameConfirmation::RefutedOtherAddresses => "refuted_other_addresses",
             NameConfirmation::NotThisName => "not_this_name",
             NameConfirmation::Unobserved => "unobserved",
         }
     }
 }
 
-/// What the DNS answers the capture observed say about a name for an
-/// address (`ObservedAnswers::observation`, with the packet capture).
+/// What the DNS answers the capture observed by a time say about a name
+/// for an address (`ObservedAnswers::observation`, with the packet capture).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObservedName {
-    /// An answer gave this address for the name.
+    /// An answer seen by then gave this address for the name.
     ForThisAddress,
-    /// Answers gave the name other addresses only.
+    /// Answers seen by then gave the name other addresses only.
     ForOtherAddressesOnly,
-    /// No answer for the name was observed.
+    /// No answer for the name was seen by then.
     NotObserved,
 }
 
@@ -146,8 +169,14 @@ pub enum ReverseNameCheck {
     /// the address.
     Confirmed,
     /// The reverse name is this name, and the forward lookup of it answered
-    /// without the address.
-    Refuted,
+    /// that no such name exists.
+    NoSuchName,
+    /// The reverse name is this name, and the forward lookup of it answered
+    /// with no address of the address's family.
+    NoRecords,
+    /// The reverse name is this name, and the forward lookup of it answered
+    /// with other addresses of the family only.
+    OtherAddresses,
     /// The reverse name is this name, and its forward lookup has not
     /// answered (not run yet, or no answer).
     Unanswered,
@@ -165,7 +194,8 @@ fn is_name_placeholder(name: &str) -> bool {
 /// no name; an answer observed for this address, whatever the name's source
 /// (the TLS ClientHello, a DNS answer, a reverse lookup); the forward check
 /// of the address's reverse name, when the reverse name is this name
-/// (confirmed, refuted, or not answered yet: unmeasured); answers observed
+/// (confirmed; refuted with no such name, with no records, or with other
+/// addresses only; or not answered yet: unmeasured); answers observed
 /// for the name with other addresses only; no answer observed for the name.
 pub fn destination_name_confirmation(
     name: Option<&str>,
@@ -181,7 +211,9 @@ pub fn destination_name_confirmation(
     }
     match reverse {
         ReverseNameCheck::Confirmed => NameConfirmation::ReverseConfirmed,
-        ReverseNameCheck::Refuted => NameConfirmation::Refuted,
+        ReverseNameCheck::NoSuchName => NameConfirmation::RefutedNoSuchName,
+        ReverseNameCheck::NoRecords => NameConfirmation::RefutedNoRecords,
+        ReverseNameCheck::OtherAddresses => NameConfirmation::RefutedOtherAddresses,
         ReverseNameCheck::Unanswered => NameConfirmation::Unmeasured,
         ReverseNameCheck::NotThisName => match observed {
             ObservedName::ForOtherAddressesOnly => NameConfirmation::NotThisName,
@@ -1249,7 +1281,14 @@ mod tests {
         use ObservedName as O;
         use ReverseNameCheck as R;
         let name = Some("dst.example");
-        let reverses = [R::NotThisName, R::Confirmed, R::Refuted, R::Unanswered];
+        let reverses = [
+            R::NotThisName,
+            R::Confirmed,
+            R::NoSuchName,
+            R::NoRecords,
+            R::OtherAddresses,
+            R::Unanswered,
+        ];
         for reverse in reverses {
             assert_eq!(
                 destination_name_confirmation(name, O::ForThisAddress, reverse),
@@ -1275,7 +1314,9 @@ mod tests {
         for observed in [O::ForOtherAddressesOnly, O::NotObserved] {
             for (reverse, expected) in [
                 (R::Confirmed, C::ReverseConfirmed),
-                (R::Refuted, C::Refuted),
+                (R::NoSuchName, C::RefutedNoSuchName),
+                (R::NoRecords, C::RefutedNoRecords),
+                (R::OtherAddresses, C::RefutedOtherAddresses),
                 (R::Unanswered, C::Unmeasured),
             ] {
                 assert_eq!(
@@ -1312,7 +1353,9 @@ mod tests {
             (C::NoName, "no_name"),
             (C::Answered, "answered"),
             (C::ReverseConfirmed, "reverse_confirmed"),
-            (C::Refuted, "refuted"),
+            (C::RefutedNoSuchName, "refuted_no_such_name"),
+            (C::RefutedNoRecords, "refuted_no_records"),
+            (C::RefutedOtherAddresses, "refuted_other_addresses"),
             (C::NotThisName, "not_this_name"),
             (C::Unobserved, "unobserved"),
         ] {
@@ -1402,15 +1445,7 @@ mod tests {
     /// shape decodes the other.
     #[test]
     fn test_session_encoding_is_unchanged_by_the_measurement() {
-        for confirmation in [
-            NameConfirmation::Unmeasured,
-            NameConfirmation::NoName,
-            NameConfirmation::Answered,
-            NameConfirmation::ReverseConfirmed,
-            NameConfirmation::Refuted,
-            NameConfirmation::NotThisName,
-            NameConfirmation::Unobserved,
-        ] {
+        for confirmation in NameConfirmation::ALL {
             let mut info = SessionInfo::default();
             info.dst_domain = Some("dst.example".into());
             info.src_domain = Some("src.local".into());

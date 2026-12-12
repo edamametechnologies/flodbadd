@@ -1,6 +1,7 @@
 use crate::dns_ebpf;
 use crate::sessions::{ObservedName, Protocol, Session};
 use crate::task::TaskHandle;
+use chrono::{DateTime, Utc};
 use dashmap::mapref::entry::Entry;
 use dns_parser::Packet as DnsPacket;
 use hickory_resolver::proto::rr::Name;
@@ -30,8 +31,10 @@ const OBSERVED_KEPT_PERCENT: usize = 90;
 /// Estimated bytes of one entry of [`ObservedAnswers`] besides its name: the
 /// key, the value and the map's own share.
 const OBSERVED_ENTRY_OVERHEAD: usize = 96;
-/// How long an ended exchange stays in [`OwnQueries`].
-const OWN_QUERY_GRACE: Duration = Duration::from_secs(10);
+/// How long an ended exchange stays in [`OwnQueries`]: the capture reads an
+/// exchange's packets after the resolver ended it, by as much as its
+/// backlog.
+const OWN_QUERY_GRACE: Duration = Duration::from_secs(60);
 
 /// The form of a DNS name that every name comparison uses: its ASCII form
 /// (the `xn--` labels of an internationalized name), lowercased, without a
@@ -48,27 +51,44 @@ pub fn canonical_dns_name(name: &str) -> String {
     }
 }
 
-/// Where an observed DNS answer came from.
+/// An observed DNS answer: where it came from, and when the capture saw it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AnswerSource {
-    /// The address the answer came from, when the capture knows it.
-    pub server: Option<IpAddr>,
-    /// Whether it came from the address its query was sent to.
-    pub from_queried_server: bool,
+    /// The address the answer came from: the server its query was sent to,
+    /// as the packet carries it. Nothing authenticates it, and the
+    /// configured resolvers are not told apart from other servers.
+    pub server: IpAddr,
+    /// The capture time of the answer's packet.
+    pub seen_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone)]
 struct ObservedPair {
-    source: AnswerSource,
+    /// The answer seen first for the pair (the earliest capture time).
+    first: AnswerSource,
+    /// When an answer last gave the pair, for the eviction order.
     updated_at: Instant,
+}
+
+/// A name of held pairs.
+#[derive(Debug, Clone, Copy)]
+struct ObservedNameEntry {
+    /// The number of pairs held for the name.
+    pairs: usize,
+    /// When the capture first saw an answer for the name, of those held
+    /// since the name was last absent. A pair evicted meanwhile can leave it
+    /// earlier than the held pairs' (the session pass then reads answers for
+    /// other addresses, where none was seen before its session: neither is
+    /// an answer for the session's address).
+    first_seen: DateTime<Utc>,
 }
 
 #[derive(Debug)]
 struct ObservedAnswersInner {
     /// (address, name) for each address an answer gave for a name.
     pairs: CustomDashMap<(IpAddr, String), ObservedPair>,
-    /// Each name of a held pair, with the number of pairs held for it.
-    names: CustomDashMap<String, usize>,
+    /// Each name of a held pair.
+    names: CustomDashMap<String, ObservedNameEntry>,
     /// The estimated bytes of both maps.
     bytes: AtomicUsize,
     /// An eviction pass is running.
@@ -78,13 +98,13 @@ struct ObservedAnswersInner {
 }
 
 /// The DNS answers the capture observed: each address an answer gave for
-/// the name its query asked, with the answer's source ([`AnswerSource`]).
-/// Names are held in their canonical form ([`canonical_dns_name`]). The
-/// per-address map that names sessions
+/// the name its query asked, with the first such answer's source and time
+/// ([`AnswerSource`]). Names are held in their canonical form
+/// ([`canonical_dns_name`]). The per-address map that names sessions
 /// ([`DnsPacketProcessor::get_dns_resolutions`]) keeps the last name of each
 /// address only; this record tells whether an answer was observed for a
-/// name and an address, or for the name and other addresses only
-/// ([`ObservedAnswers::observation`]), which the session pass records as
+/// name and an address before a time, or for the name and other addresses
+/// only ([`ObservedAnswers::observation`]), which the session pass records as
 /// [`crate::sessions::NameConfirmation`]. Bounded by [`OBSERVED_PAIRS_MAX`]
 /// and [`OBSERVED_BYTES_MAX`]: the insert that goes past a bound drops the
 /// least recently answered pairs in one pass, and a name goes with its last
@@ -123,12 +143,19 @@ impl ObservedAnswers {
         name.len() + OBSERVED_ENTRY_OVERHEAD
     }
 
-    /// Count one more held pair for `name`.
-    fn hold_name(&self, name: &str) {
+    /// Count one more held pair for `name`, answered at `seen_at`.
+    fn hold_name(&self, name: &str, seen_at: DateTime<Utc>) {
         match self.inner.names.entry(name.to_string()) {
-            Entry::Occupied(mut held) => *held.get_mut() += 1,
+            Entry::Occupied(mut held) => {
+                let held = held.get_mut();
+                held.pairs += 1;
+                held.first_seen = held.first_seen.min(seen_at);
+            }
             Entry::Vacant(free) => {
-                free.insert(1);
+                free.insert(ObservedNameEntry {
+                    pairs: 1,
+                    first_seen: seen_at,
+                });
                 self.inner
                     .bytes
                     .fetch_add(Self::entry_cost(name), Ordering::Relaxed);
@@ -139,18 +166,20 @@ impl ObservedAnswers {
     /// Count one held pair fewer for `name`; the name goes with its last.
     fn release_name(&self, name: &str) {
         if let Entry::Occupied(mut held) = self.inner.names.entry(name.to_string()) {
-            if *held.get() <= 1 {
+            if held.get().pairs <= 1 {
                 held.remove();
                 self.inner
                     .bytes
                     .fetch_sub(Self::entry_cost(name), Ordering::Relaxed);
             } else {
-                *held.get_mut() -= 1;
+                held.get_mut().pairs -= 1;
             }
         }
     }
 
-    /// Record that an answer from `source` gave `ip` for `name`.
+    /// Record that an answer from `source` gave `ip` for `name`. A pair
+    /// answered again keeps its first answer, unless this one was seen
+    /// earlier: its time never moves later.
     pub fn record(&self, ip: IpAddr, name: &str, source: AnswerSource) {
         let name = canonical_dns_name(name);
         if name.is_empty() {
@@ -159,17 +188,19 @@ impl ObservedAnswers {
         let now = Instant::now();
         // The name is counted before its pair exists, so that an eviction
         // running meanwhile never leaves a name counted without its pair.
-        self.hold_name(&name);
+        self.hold_name(&name, source.seen_at);
         let already_held = match self.inner.pairs.entry((ip, name.clone())) {
             Entry::Occupied(mut held) => {
                 let pair = held.get_mut();
-                pair.source = source;
+                if source.seen_at < pair.first.seen_at {
+                    pair.first = source;
+                }
                 pair.updated_at = now;
                 true
             }
             Entry::Vacant(free) => {
                 free.insert(ObservedPair {
-                    source,
+                    first: source,
                     updated_at: now,
                 });
                 self.inner
@@ -215,25 +246,36 @@ impl ObservedAnswers {
         self.inner.evicting.store(false, Ordering::Release);
     }
 
-    /// What the answers observed (and still held) say about `name` for
-    /// `ip` ([`ObservedName`]); names compare in their canonical form.
-    pub fn observation(&self, ip: &IpAddr, name: &str) -> ObservedName {
+    /// What the answers observed (and still held) by `before` say about
+    /// `name` for `ip` ([`ObservedName`]): an answer the capture saw later
+    /// does not count. Names compare in their canonical form.
+    pub fn observation(&self, ip: &IpAddr, name: &str, before: DateTime<Utc>) -> ObservedName {
         let name = canonical_dns_name(name);
-        if self.inner.pairs.contains_key(&(*ip, name.clone())) {
+        let for_this_address = self
+            .inner
+            .pairs
+            .get(&(*ip, name.clone()))
+            .map_or(false, |pair| pair.value().first.seen_at <= before);
+        if for_this_address {
             ObservedName::ForThisAddress
-        } else if self.inner.names.contains_key(&name) {
+        } else if self
+            .inner
+            .names
+            .get(&name)
+            .map_or(false, |held| held.value().first_seen <= before)
+        {
             ObservedName::ForOtherAddressesOnly
         } else {
             ObservedName::NotObserved
         }
     }
 
-    /// The source of the answer that last gave `ip` for `name`.
-    pub fn answer_source(&self, ip: &IpAddr, name: &str) -> Option<AnswerSource> {
+    /// The first answer that gave `ip` for `name`, while held.
+    pub fn answer(&self, ip: &IpAddr, name: &str) -> Option<AnswerSource> {
         self.inner
             .pairs
             .get(&(*ip, canonical_dns_name(name)))
-            .map(|pair| pair.value().source)
+            .map(|pair| pair.value().first)
     }
 
     /// The number of name-and-address pairs held.
@@ -364,8 +406,27 @@ struct PendingQuery {
     pid: Option<u32>,
     /// Process name that made this query (from eBPF, if available)
     process_name: Option<String>,
-    /// The address the query was sent to, when the capture passed the packet.
-    server: Option<IpAddr>,
+    /// The query's packet, when the capture passed it: its transport, the
+    /// client's address and port, and the server's.
+    packet: Option<Session>,
+}
+
+impl PendingQuery {
+    /// Whether `response` (a response's packet, its first question
+    /// `question`) is this query's answer as the capture can tell: on the
+    /// query's transport, from the address and port the query went to, back
+    /// to the address and port it came from, for the name it asked.
+    fn answered_by(&self, response: &Session, question: Option<&str>) -> bool {
+        let (Some(query), Some(question)) = (&self.packet, question) else {
+            return false;
+        };
+        response.protocol == query.protocol
+            && response.src_ip == query.dst_ip
+            && response.src_port == query.dst_port
+            && response.dst_ip == query.src_ip
+            && response.dst_port == query.src_port
+            && canonical_dns_name(question) == canonical_dns_name(&self.domain_name)
+    }
 }
 
 /// DNS resolution entry with timestamp for LRU eviction
@@ -511,10 +572,15 @@ impl DnsPacketProcessor {
             .await
     }
 
-    /// Process a DNS packet the capture saw, with the packet's own session
-    /// (its sender is `packet.src_ip`, `packet.src_port`).
-    pub(crate) async fn process_captured_dns_packet(&self, dns_payload: Vec<u8>, packet: &Session) {
-        self.process_dns_packet_inner(dns_payload, None, Some(packet))
+    /// Process a DNS packet the capture saw at `seen_at`, with the packet's
+    /// own session (its sender is `packet.src_ip`, `packet.src_port`).
+    pub(crate) async fn process_captured_dns_packet(
+        &self,
+        dns_payload: Vec<u8>,
+        packet: &Session,
+        seen_at: DateTime<Utc>,
+    ) {
+        self.process_dns_packet_inner(dns_payload, None, Some((packet, seen_at)))
             .await
     }
 
@@ -533,8 +599,9 @@ impl DnsPacketProcessor {
         &self,
         dns_payload: Vec<u8>,
         src_port: Option<u16>,
-        packet: Option<&Session>,
+        captured: Option<(&Session, DateTime<Utc>)>,
     ) {
+        let packet = captured.map(|(packet, _)| packet);
         match DnsPacket::parse(&dns_payload) {
             Ok(dns_packet) => {
                 trace!("DNS Packet: {:?}", dns_packet);
@@ -597,7 +664,7 @@ impl DnsPacketProcessor {
                                 timestamp: Instant::now(),
                                 pid,
                                 process_name,
-                                server: packet.map(|packet| packet.dst_ip),
+                                packet: packet.cloned(),
                             },
                         );
                     }
@@ -629,21 +696,27 @@ impl DnsPacketProcessor {
                             debug!("DNS Response for {} ({})", domain_name, tx_id);
                         }
 
-                        // While names are measured, an answer is observed for
-                        // its query's name only when its question is that name.
-                        let observed = self.observed.as_ref().and_then(|observed| {
-                            let same_question =
-                                dns_packet.questions.get(0).map_or(false, |question| {
-                                    canonical_dns_name(&question.qname.to_string())
-                                        == canonical_dns_name(&domain_name)
-                                });
-                            same_question.then_some(observed)
-                        });
-                        let responder = packet.map(|packet| packet.src_ip);
-                        let source = AnswerSource {
-                            server: responder,
-                            from_queried_server: responder.is_some()
-                                && responder == pending_query.server,
+                        // While names are measured, an answer is observed only
+                        // when it is its query's answer (`answered_by`), with
+                        // the server it came from and when the capture saw it.
+                        // Naming takes every answer, as before.
+                        let question = dns_packet
+                            .questions
+                            .get(0)
+                            .map(|question| question.qname.to_string());
+                        let observed = match (&self.observed, captured) {
+                            (Some(observed), Some((packet, seen_at)))
+                                if pending_query.answered_by(packet, question.as_deref()) =>
+                            {
+                                Some((
+                                    observed,
+                                    AnswerSource {
+                                        server: packet.src_ip,
+                                        seen_at,
+                                    },
+                                ))
+                            }
+                            _ => None,
                         };
 
                         // Collect IP addresses from the answer section
@@ -652,7 +725,7 @@ impl DnsPacketProcessor {
                             match answer.data {
                                 dns_parser::rdata::RData::A(ipv4_addr) => {
                                     let ip_addr = IpAddr::V4(ipv4_addr.0);
-                                    if let Some(observed) = observed {
+                                    if let Some((observed, source)) = observed {
                                         observed.record(ip_addr, &domain_name, source);
                                     }
                                     self.dns_resolutions.insert(
@@ -678,7 +751,7 @@ impl DnsPacketProcessor {
                                 }
                                 dns_parser::rdata::RData::AAAA(ipv6_addr) => {
                                     let ip_addr = IpAddr::V6(ipv6_addr.0);
-                                    if let Some(observed) = observed {
+                                    if let Some((observed, source)) = observed {
                                         observed.record(ip_addr, &domain_name, source);
                                     }
                                     self.dns_resolutions.insert(
@@ -819,10 +892,23 @@ mod tests {
     const HOST_RESOLVER: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 53));
     const OTHER_SERVER: IpAddr = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99));
 
-    const UNKNOWN_SOURCE: AnswerSource = AnswerSource {
-        server: None,
-        from_queried_server: false,
-    };
+    /// A time, `second` seconds into the tests' day.
+    fn at(second: i64) -> DateTime<Utc> {
+        DateTime::<Utc>::from_timestamp(1_800_000_000 + second, 0).unwrap()
+    }
+
+    /// After every answer the tests record.
+    fn later() -> DateTime<Utc> {
+        at(1_000_000)
+    }
+
+    /// An answer from the host's resolver, seen at `second`.
+    fn seen(second: i64) -> AnswerSource {
+        AnswerSource {
+            server: HOST_RESOLVER,
+            seen_at: at(second),
+        }
+    }
 
     /// A query for `name` (A) with transaction id `id`, and an answer to
     /// `answered_name` with the same id giving `addresses`.
@@ -912,28 +998,28 @@ mod tests {
     fn observed_answers_tell_this_address_other_addresses_or_none() {
         let observed = ObservedAnswers::new();
         assert!(observed.is_empty());
-        observed.record(FIRST, "One.Example.", UNKNOWN_SOURCE);
-        observed.record(FIRST, "xn--bcher-kva.example", UNKNOWN_SOURCE);
+        observed.record(FIRST, "One.Example.", seen(0));
+        observed.record(FIRST, "xn--bcher-kva.example", seen(0));
 
         assert_eq!(
-            observed.observation(&FIRST, "one.example"),
+            observed.observation(&FIRST, "one.example", later()),
             ObservedName::ForThisAddress
         );
         assert_eq!(
-            observed.observation(&FIRST, "ONE.example."),
+            observed.observation(&FIRST, "ONE.example.", later()),
             ObservedName::ForThisAddress
         );
         assert_eq!(
-            observed.observation(&FIRST, "bücher.example"),
+            observed.observation(&FIRST, "bücher.example", later()),
             ObservedName::ForThisAddress,
             "a name compares in its ASCII form"
         );
         assert_eq!(
-            observed.observation(&SECOND, "one.example"),
+            observed.observation(&SECOND, "one.example", later()),
             ObservedName::ForOtherAddressesOnly
         );
         assert_eq!(
-            observed.observation(&FIRST, "two.example"),
+            observed.observation(&FIRST, "two.example", later()),
             ObservedName::NotObserved
         );
         assert_eq!(observed.len(), 2);
@@ -941,9 +1027,9 @@ mod tests {
 
         // A clone shares the record.
         let shared = observed.clone();
-        shared.record(SECOND, "one.example", UNKNOWN_SOURCE);
+        shared.record(SECOND, "one.example", seen(0));
         assert_eq!(
-            observed.observation(&SECOND, "one.example"),
+            observed.observation(&SECOND, "one.example", later()),
             ObservedName::ForThisAddress
         );
     }
@@ -953,11 +1039,11 @@ mod tests {
     fn an_address_keeps_every_name_it_was_answered_for() {
         let observed = ObservedAnswers::new();
         for i in 0..40 {
-            observed.record(FIRST, &format!("tenant-{i}.example"), UNKNOWN_SOURCE);
+            observed.record(FIRST, &format!("tenant-{i}.example"), seen(0));
         }
         for i in 0..40 {
             assert_eq!(
-                observed.observation(&FIRST, &format!("tenant-{i}.example")),
+                observed.observation(&FIRST, &format!("tenant-{i}.example"), later()),
                 ObservedName::ForThisAddress,
                 "tenant-{i}"
             );
@@ -966,29 +1052,26 @@ mod tests {
     }
 
     /// The same pair answered again, in any spelling, is one entry: it
-    /// counts once and its source is the last answer's.
+    /// counts once and keeps its first answer.
     #[test]
     fn a_pair_answered_again_is_held_once() {
         let observed = ObservedAnswers::new();
-        let first = AnswerSource {
-            server: Some(HOST_RESOLVER),
-            from_queried_server: true,
-        };
-        let later = AnswerSource {
-            server: Some(OTHER_SERVER),
-            from_queried_server: false,
+        let first = seen(10);
+        let again = AnswerSource {
+            server: OTHER_SERVER,
+            seen_at: at(20),
         };
         observed.record(FIRST, "x.example", first);
         let once = observed.bytes();
         assert_eq!(once, 2 * ("x.example".len() + OBSERVED_ENTRY_OVERHEAD));
         for spelling in ["x.example", "X.Example", "x.example."] {
-            observed.record(FIRST, spelling, later);
+            observed.record(FIRST, spelling, again);
         }
         assert_eq!(observed.len(), 1);
         assert_eq!(observed.names_len(), 1);
         assert_eq!(observed.bytes(), once);
-        assert_eq!(observed.answer_source(&FIRST, "x.example"), Some(later));
-        assert_eq!(observed.answer_source(&SECOND, "x.example"), None);
+        assert_eq!(observed.answer(&FIRST, "x.example"), Some(first));
+        assert_eq!(observed.answer(&SECOND, "x.example"), None);
 
         // Another address for the name: one more pair, no new name.
         observed.record(SECOND, "x.example", first);
@@ -1002,17 +1085,17 @@ mod tests {
         // A name answered again for its only address goes with that pair.
         let small = ObservedAnswers::with_bounds(2, 1 << 20);
         small.record(FIRST, "x.example", first);
-        small.record(FIRST, "x.example", later);
+        small.record(FIRST, "x.example", again);
         small.record(SECOND, "y.example", first);
         small.record(FIRST_V6, "z.example", first);
         assert_eq!(small.len(), 1);
         assert_eq!(small.names_len(), 1);
         assert_eq!(
-            small.observation(&SECOND, "x.example"),
+            small.observation(&SECOND, "x.example", later()),
             ObservedName::NotObserved
         );
         assert_eq!(
-            small.observation(&FIRST_V6, "z.example"),
+            small.observation(&FIRST_V6, "z.example", later()),
             ObservedName::ForThisAddress
         );
     }
@@ -1038,7 +1121,7 @@ mod tests {
             observed.record(
                 flood_address(i),
                 &format!("n{}.flood.example", i % 40_000),
-                UNKNOWN_SOURCE,
+                seen(0),
             );
             if i % 997 == 0 {
                 assert_within(&observed, OBSERVED_PAIRS_MAX, OBSERVED_BYTES_MAX);
@@ -1050,12 +1133,13 @@ mod tests {
         assert_eq!(
             observed.observation(
                 &flood_address(last),
-                &format!("n{}.flood.example", last % 40_000)
+                &format!("n{}.flood.example", last % 40_000),
+                later()
             ),
             ObservedName::ForThisAddress
         );
         assert_ne!(
-            observed.observation(&flood_address(0), "n0.flood.example"),
+            observed.observation(&flood_address(0), "n0.flood.example", later()),
             ObservedName::ForThisAddress,
             "the least recently answered went first"
         );
@@ -1079,13 +1163,13 @@ mod tests {
     fn one_pass_brings_the_record_well_under_its_bound() {
         let observed = ObservedAnswers::with_bounds(100, 1 << 20);
         for i in 0..100u32 {
-            observed.record(flood_address(i), "pass.example", UNKNOWN_SOURCE);
+            observed.record(flood_address(i), "pass.example", seen(0));
         }
         assert_eq!(observed.len(), 100);
-        observed.record(flood_address(100), "pass.example", UNKNOWN_SOURCE);
+        observed.record(flood_address(100), "pass.example", seen(0));
         assert_eq!(observed.len(), 100 * OBSERVED_KEPT_PERCENT / 100);
         assert_eq!(
-            observed.observation(&flood_address(100), "pass.example"),
+            observed.observation(&flood_address(100), "pass.example", later()),
             ObservedName::ForThisAddress
         );
     }
@@ -1097,7 +1181,7 @@ mod tests {
         let label = "l".repeat(60);
         for i in 0..5_000u32 {
             let name = format!("{label}.{label}.{label}.n{i}.example");
-            observed.record(flood_address(i), &name, UNKNOWN_SOURCE);
+            observed.record(flood_address(i), &name, seen(0));
             assert!(observed.bytes() <= max_bytes, "{} bytes", observed.bytes());
         }
         assert!(observed.len() < 5_000);
@@ -1134,6 +1218,10 @@ mod tests {
         }
         drop(guard);
         assert!(queries.contains(&key), "still registered");
+        assert!(
+            queries.entries.get(&key).unwrap().until >= Instant::now() + Duration::from_secs(59),
+            "held a minute after the exchange ended"
+        );
 
         // Expired: released, and dropped by the next registration.
         queries.entries.get_mut(&key).unwrap().until = Instant::now() - Duration::from_millis(1);
@@ -1157,10 +1245,10 @@ mod tests {
         let (query, answer) = query_and_answer(0x1111, "dst.example.", &[FIRST]);
         let (to_server, from_server) = packets(Protocol::UDP, 50_100, HOST_RESOLVER);
         processor
-            .process_captured_dns_packet(query, &to_server)
+            .process_captured_dns_packet(query, &to_server, at(0))
             .await;
         processor
-            .process_captured_dns_packet(answer, &from_server)
+            .process_captured_dns_packet(answer, &from_server, at(0))
             .await;
         assert_eq!(named(&processor, FIRST).as_deref(), Some("dst.example"));
         assert!(processor.observed_answers().is_none());
@@ -1183,10 +1271,10 @@ mod tests {
             let (query, answer) = query_and_answer(id, "dst.example.", &[ip]);
             let (to_server, from_server) = packets(Protocol::UDP, port, HOST_RESOLVER);
             processor
-                .process_captured_dns_packet(query, &to_server)
+                .process_captured_dns_packet(query, &to_server, at(0))
                 .await;
             processor
-                .process_captured_dns_packet(answer, &from_server)
+                .process_captured_dns_packet(answer, &from_server, at(0))
                 .await;
         }
         drop(own);
@@ -1196,7 +1284,7 @@ mod tests {
     }
 
     /// An answer is observed for every address it gives for the query's
-    /// name, with the server it came from.
+    /// name, with the server it came from and the time it was seen.
     #[tokio::test]
     async fn an_answer_is_observed_for_its_query_name() {
         let (processor, measurement) = measuring();
@@ -1204,38 +1292,32 @@ mod tests {
         let (query, answer) = query_and_answer(0x1234, "dst.example.", &[FIRST, FIRST_V6]);
         let (to_server, from_server) = packets(Protocol::UDP, 50_101, HOST_RESOLVER);
         processor
-            .process_captured_dns_packet(query, &to_server)
+            .process_captured_dns_packet(query, &to_server, at(0))
             .await;
         processor
-            .process_captured_dns_packet(answer, &from_server)
+            .process_captured_dns_packet(answer, &from_server, at(0))
             .await;
 
         let observed = processor.observed_answers().unwrap();
         assert_eq!(observed.len(), measurement.observed.len(), "shared");
         assert_eq!(
-            observed.observation(&FIRST, "dst.example"),
+            observed.observation(&FIRST, "dst.example", later()),
             ObservedName::ForThisAddress
         );
         assert_eq!(
-            observed.observation(&FIRST_V6, "dst.example"),
+            observed.observation(&FIRST_V6, "dst.example", later()),
             ObservedName::ForThisAddress
         );
         assert_eq!(
-            observed.observation(&SECOND, "dst.example"),
+            observed.observation(&SECOND, "dst.example", later()),
             ObservedName::ForOtherAddressesOnly
         );
         assert_eq!(
-            observed.observation(&SECOND, "earlier.example"),
+            observed.observation(&SECOND, "earlier.example", later()),
             ObservedName::NotObserved,
             "a resolution inserted by hand is not an observed answer"
         );
-        assert_eq!(
-            observed.answer_source(&FIRST, "dst.example"),
-            Some(AnswerSource {
-                server: Some(HOST_RESOLVER),
-                from_queried_server: true,
-            })
-        );
+        assert_eq!(observed.answer(&FIRST, "dst.example"), Some(seen(0)));
         assert_eq!(named(&processor, FIRST).as_deref(), Some("dst.example"));
     }
 
@@ -1246,13 +1328,13 @@ mod tests {
         let (_, answer) = query_and_answer(0x4321, "dst.example.", &[FIRST]);
         let (_, from_server) = packets(Protocol::UDP, 50_102, HOST_RESOLVER);
         processor
-            .process_captured_dns_packet(answer, &from_server)
+            .process_captured_dns_packet(answer, &from_server, at(0))
             .await;
         assert_eq!(
             processor
                 .observed_answers()
                 .unwrap()
-                .observation(&FIRST, "dst.example"),
+                .observation(&FIRST, "dst.example", later()),
             ObservedName::NotObserved
         );
         assert_eq!(processor.dns_cache_size(), 0);
@@ -1266,13 +1348,12 @@ mod tests {
         let (processor, _) = measuring();
         let forged_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 66));
         let (query, forged) = exchange(0x7301, "allowed.example.", "other.example.", &[forged_ip]);
-        let (to_server, _) = packets(Protocol::UDP, 50_103, HOST_RESOLVER);
-        let (_, from_elsewhere) = packets(Protocol::UDP, 50_103, OTHER_SERVER);
+        let (to_server, from_server) = packets(Protocol::UDP, 50_103, HOST_RESOLVER);
         processor
-            .process_captured_dns_packet(query, &to_server)
+            .process_captured_dns_packet(query, &to_server, at(0))
             .await;
         processor
-            .process_captured_dns_packet(forged, &from_elsewhere)
+            .process_captured_dns_packet(forged, &from_server, at(0))
             .await;
         assert_eq!(
             named(&processor, forged_ip).as_deref(),
@@ -1280,40 +1361,134 @@ mod tests {
         );
         let observed = processor.observed_answers().unwrap();
         assert_eq!(
-            observed.observation(&forged_ip, "allowed.example"),
+            observed.observation(&forged_ip, "allowed.example", later()),
             ObservedName::NotObserved
         );
         assert_eq!(
-            observed.observation(&forged_ip, "other.example"),
+            observed.observation(&forged_ip, "other.example", later()),
             ObservedName::NotObserved
         );
     }
 
-    /// An answer to the query's name that comes from another address than
-    /// the query went to is observed, with that source.
+    /// Only the answer to the query is observed: on its transport, from the
+    /// address and port it went to, back to the address and port it came
+    /// from. An answer from another server, from another port, on another
+    /// transport, or to another client address or port names the address as
+    /// before and is not observed.
     #[tokio::test]
-    async fn an_answer_from_another_server_keeps_its_source() {
-        let (processor, _) = measuring();
-        let (query, answer) = query_and_answer(0x7302, "dst.example.", &[FIRST]);
-        let (to_server, _) = packets(Protocol::UDP, 50_104, HOST_RESOLVER);
-        let (_, from_elsewhere) = packets(Protocol::UDP, 50_104, OTHER_SERVER);
-        processor
-            .process_captured_dns_packet(query, &to_server)
-            .await;
-        processor
-            .process_captured_dns_packet(answer, &from_elsewhere)
-            .await;
-        let observed = processor.observed_answers().unwrap();
+    async fn only_the_answer_to_its_query_is_observed() {
+        let (to_server, from_server) = packets(Protocol::UDP, 50_104, HOST_RESOLVER);
+        let changed = |change: fn(&mut Session)| {
+            let mut packet = from_server.clone();
+            change(&mut packet);
+            packet
+        };
+        let cases: [(&str, Session); 6] = [
+            ("its answer", from_server.clone()),
+            ("another server", changed(|p| p.src_ip = OTHER_SERVER)),
+            ("another server port", changed(|p| p.src_port = 5353)),
+            ("another client port", changed(|p| p.dst_port = 50_199)),
+            (
+                "another client address",
+                changed(|p| p.dst_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11))),
+            ),
+            ("another transport", changed(|p| p.protocol = Protocol::TCP)),
+        ];
+        for (case, answer_packet) in cases {
+            let (processor, _) = measuring();
+            let (query, answer) = query_and_answer(0x7302, "dst.example.", &[FIRST]);
+            processor
+                .process_captured_dns_packet(query, &to_server, at(0))
+                .await;
+            processor
+                .process_captured_dns_packet(answer, &answer_packet, at(1))
+                .await;
+            let observed = processor.observed_answers().unwrap();
+            assert_eq!(
+                named(&processor, FIRST).as_deref(),
+                Some("dst.example"),
+                "{case}: naming as before"
+            );
+            if case == "its answer" {
+                assert_eq!(
+                    observed.answer(&FIRST, "dst.example"),
+                    Some(seen(1)),
+                    "{case}"
+                );
+            } else {
+                assert!(observed.is_empty(), "{case}");
+                assert_eq!(
+                    observed.observation(&FIRST, "dst.example", later()),
+                    ObservedName::NotObserved,
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    /// An answer counts from the time the capture saw it: before that
+    /// time it is no answer for the address (nor for its name, unless an
+    /// answer for another address was seen earlier). A pair answered again
+    /// keeps the time of its first answer; an earlier one replaces it.
+    #[test]
+    fn an_answer_counts_from_the_time_it_was_seen() {
+        let observed = ObservedAnswers::new();
+        observed.record(FIRST, "dst.example", seen(10));
         assert_eq!(
-            observed.observation(&FIRST, "dst.example"),
+            observed.observation(&FIRST, "dst.example", at(9)),
+            ObservedName::NotObserved
+        );
+        assert_eq!(
+            observed.observation(&FIRST, "dst.example", at(10)),
+            ObservedName::ForThisAddress
+        );
+        observed.record(FIRST, "dst.example", seen(30));
+        assert_eq!(observed.answer(&FIRST, "dst.example"), Some(seen(10)));
+        assert_eq!(
+            observed.observation(&FIRST, "dst.example", at(20)),
+            ObservedName::ForThisAddress,
+            "a re-answer keeps the first time"
+        );
+        observed.record(FIRST, "dst.example", seen(5));
+        assert_eq!(observed.answer(&FIRST, "dst.example"), Some(seen(5)));
+
+        // Another address seen later: before it, the name was answered for
+        // the first address only.
+        observed.record(SECOND, "dst.example", seen(40));
+        assert_eq!(
+            observed.observation(&SECOND, "dst.example", at(39)),
+            ObservedName::ForOtherAddressesOnly
+        );
+        assert_eq!(
+            observed.observation(&SECOND, "dst.example", at(40)),
             ObservedName::ForThisAddress
         );
         assert_eq!(
-            observed.answer_source(&FIRST, "dst.example"),
-            Some(AnswerSource {
-                server: Some(OTHER_SERVER),
-                from_queried_server: false,
-            })
+            observed.observation(&SECOND, "dst.example", at(4)),
+            ObservedName::NotObserved
+        );
+    }
+
+    /// The processor records each answer with its packet's capture time, and
+    /// an answer to a later query for the same pair keeps the first time.
+    #[tokio::test]
+    async fn the_processor_keeps_the_first_time_a_pair_was_answered() {
+        let (processor, _) = measuring();
+        for (id, port, second) in [(0x7401, 50_120, 100), (0x7402, 50_121, 200)] {
+            let (query, answer) = query_and_answer(id, "dst.example.", &[FIRST]);
+            let (to_server, from_server) = packets(Protocol::UDP, port, HOST_RESOLVER);
+            processor
+                .process_captured_dns_packet(query, &to_server, at(second - 1))
+                .await;
+            processor
+                .process_captured_dns_packet(answer, &from_server, at(second))
+                .await;
+        }
+        let observed = processor.observed_answers().unwrap();
+        assert_eq!(observed.answer(&FIRST, "dst.example"), Some(seen(100)));
+        assert_eq!(
+            observed.observation(&FIRST, "dst.example", at(150)),
+            ObservedName::ForThisAddress
         );
     }
 
@@ -1340,10 +1515,10 @@ mod tests {
                 let (query, answer) = query_and_answer(id, "svc.example.", &[ip]);
                 let (to_server, from_server) = packets(protocol, port, HOST_RESOLVER);
                 processor
-                    .process_captured_dns_packet(query, &to_server)
+                    .process_captured_dns_packet(query, &to_server, at(0))
                     .await;
                 processor
-                    .process_captured_dns_packet(answer, &from_server)
+                    .process_captured_dns_packet(answer, &from_server, at(0))
                     .await;
             }
         };
@@ -1356,7 +1531,7 @@ mod tests {
         let observed = processor.observed_answers().unwrap();
         assert_eq!(named(&processor, own_ip), None);
         assert_eq!(
-            observed.observation(&own_ip, "svc.example"),
+            observed.observation(&own_ip, "svc.example", later()),
             ObservedName::ForOtherAddressesOnly
         );
         for ip in [app_ip, other_id_ip, tcp_ip] {
@@ -1366,7 +1541,7 @@ mod tests {
                 "{ip}"
             );
             assert_eq!(
-                observed.observation(&ip, "svc.example"),
+                observed.observation(&ip, "svc.example", later()),
                 ObservedName::ForThisAddress,
                 "{ip}"
             );
@@ -1385,7 +1560,7 @@ mod tests {
         let (app_query, app_answer) = query_and_answer(0x6201, "app.example.", &[app_real_ip]);
         let (app_to, app_from) = packets(Protocol::UDP, 50_106, HOST_RESOLVER);
         processor
-            .process_captured_dns_packet(app_query, &app_to)
+            .process_captured_dns_packet(app_query, &app_to, at(0))
             .await;
 
         let own = measurement.own_queries.register(OwnQueryKey {
@@ -1396,20 +1571,20 @@ mod tests {
         let (own_query, own_answer) = query_and_answer(0x6201, "own.example.", &[own_answer_ip]);
         let (own_to, own_from) = packets(Protocol::UDP, 53_002, OTHER_SERVER);
         processor
-            .process_captured_dns_packet(own_query, &own_to)
+            .process_captured_dns_packet(own_query, &own_to, at(0))
             .await;
         processor
-            .process_captured_dns_packet(own_answer, &own_from)
+            .process_captured_dns_packet(own_answer, &own_from, at(0))
             .await;
         drop(own);
         processor
-            .process_captured_dns_packet(app_answer, &app_from)
+            .process_captured_dns_packet(app_answer, &app_from, at(0))
             .await;
 
         let observed = processor.observed_answers().unwrap();
         assert_eq!(named(&processor, own_answer_ip), None);
         assert_eq!(
-            observed.observation(&own_answer_ip, "app.example"),
+            observed.observation(&own_answer_ip, "app.example", later()),
             ObservedName::ForOtherAddressesOnly
         );
         assert_eq!(
@@ -1417,7 +1592,7 @@ mod tests {
             Some("app.example")
         );
         assert_eq!(
-            observed.observation(&app_real_ip, "app.example"),
+            observed.observation(&app_real_ip, "app.example", later()),
             ObservedName::ForThisAddress
         );
     }

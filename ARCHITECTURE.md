@@ -369,23 +369,30 @@ applies:
 | `no_name` | the destination has no name (or only the resolver's placeholder) |
 | `answered` | the capture observed a DNS answer giving the address for the name |
 | `reverse_confirmed` | the reverse lookup of the address gave the name, and a forward lookup of the name returned the address |
-| `refuted` | the reverse lookup of the address gave the name, and a forward lookup of the name answered without the address |
+| `refuted_no_such_name` | the reverse lookup of the address gave the name, and a forward lookup of the name answered that it does not exist |
+| `refuted_no_records` | the reverse lookup of the address gave the name, and a forward lookup of the name answered with no address of the address's family |
+| `refuted_other_addresses` | the reverse lookup of the address gave the name, and a forward lookup of the name answered with other addresses only |
 | `unmeasured` | the forward lookup of the address's reverse name has not answered; also every session while names are not measured, before the name pass looked at it, or decoded from another process |
 | `not_this_name` | the capture observed DNS answers for the name, giving other addresses only |
 | `unobserved` | the capture observed no DNS answer for the name |
 
 - The observed answers are kept per name and address, each with the server
-  it came from and whether that is the server its query went to
-  (`ObservedAnswers`, `AnswerSource`); an answer is kept only when its
-  question is the name its query asked. The record is bounded in pairs and
-  in bytes (`OBSERVED_PAIRS_MAX`, `OBSERVED_BYTES_MAX`): the answer that goes
-  past a bound drops the least recently answered pairs. The per-address name
-  map that names sessions keeps the last name only, as before.
+  of its first answer and the time the capture saw that answer
+  (`ObservedAnswers`, `AnswerSource`); a later answer for the pair never
+  moves that time. An answer is kept only when it answers its query: on the
+  query's transport, from the address and port the query went to, back to
+  the address and port it came from, for the name the query asked. An
+  answer counts for a session only when the capture saw it by the session's
+  first packet. The record is bounded in pairs and in bytes
+  (`OBSERVED_PAIRS_MAX`, `OBSERVED_BYTES_MAX`): the answer that goes past a
+  bound drops the least recently answered pairs to 90 % of both bounds in
+  one pass. The per-address name map that names sessions keeps the last
+  name only, as before.
 - A reverse name is cached as soon as its reverse lookup answers, as before,
   and its forward lookup runs apart: A records for an IPv4 address, AAAA for
-  an IPv6 one, through the same public resolvers, at most 16 at once. The
-  capture records neither these lookups nor their answers. The forward
-  answer is read for the looked-up address only.
+  an IPv6 one, through the same public resolvers, at most 16 at once. These
+  lookups show up among the sessions as the capturing process's own port-53
+  sessions. The forward answer is read for the looked-up address only.
 - Names compare in one form: ASCII (the `xn--` form of an internationalized
   label), lowercase, without a trailing dot (`canonical_dns_name`).
 - A name `answered` or `reverse_confirmed` stays so while the session keeps
@@ -479,7 +486,7 @@ To prevent unbounded memory growth on high-activity devices:
 | `history` string | `SessionStats` | 1000 chars | TCP flag sequence, capped to prevent growth on long-lived connections |
 | `dns_resolutions` | `dns.rs` | 50,000 entries | LRU eviction (oldest 10%) when exceeded |
 | `dns_resolutions_with_process` | `dns.rs` | 50,000 entries | LRU eviction (oldest 10%) when exceeded |
-| `observed_answers` | `dns.rs` | 50,000 addresses, 8 names each | LRU eviction (oldest 10%) when exceeded |
+| `observed_answers` | `dns.rs` | 50,000 name-and-address pairs, about 16 MiB | eviction to 90 % of both bounds in one pass when exceeded |
 | `reverse_dns` | `resolver.rs` | 50,000 entries | LRU eviction (oldest 10%) when exceeded |
 | `resolver_queue` | `resolver.rs` | 10,000 entries | New entries dropped when full |
 | `forward_check_queue` | `resolver.rs` | 10,000 entries | New entries dropped when full (the name reads `unmeasured`) |
