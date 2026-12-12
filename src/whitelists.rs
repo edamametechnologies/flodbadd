@@ -4817,10 +4817,6 @@ mod tests {
         }
     }
 
-    /// A destination without an identifying name (the resolver's
-    /// placeholder, a name in the reverse-DNS shape of an address) that
-    /// matches a domain entry matches it by the entry's address, whatever
-    /// the measurement, and is not counted as a name match.
     /// An entry restricted to destinations without a name reads a name
     /// from a reverse lookup alone as no name: when it matches such a
     /// session by its addresses, the session is matched by address, not by
@@ -4869,6 +4865,10 @@ mod tests {
         }
     }
 
+    /// A destination without an identifying name (the resolver's
+    /// placeholder, a name in the reverse-DNS shape of an address) that
+    /// matches a domain entry matches it by the entry's address, whatever
+    /// the measurement, and is not counted as a name match.
     #[test]
     fn test_a_destination_without_an_identifying_name_matches_by_address() {
         let model = basis_model();
