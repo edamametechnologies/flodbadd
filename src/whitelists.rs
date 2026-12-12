@@ -1,5 +1,7 @@
 use crate::dns_patterns::is_reverse_dns_pattern;
-use crate::sessions::{DomainResolutionType, Session, SessionInfo, WhitelistState};
+use crate::sessions::{
+    DomainResolutionType, NameConfirmation, Session, SessionInfo, WhitelistState,
+};
 use crate::shared_infrastructure_db::shared_infrastructure_json;
 use crate::whitelists_db::whitelists_json;
 use anyhow::{anyhow, Context, Result};
@@ -1258,6 +1260,30 @@ impl Whitelists {
             }
         };
         match_endpoints(whitelist_name, &endpoints, &SessionFields::of(session))
+    }
+
+    /// [`Whitelists::match_session`], with what identified the session in
+    /// the entry it matched ([`MatchBasis`], `None` when it does not
+    /// conform). The decision is `match_session`'s.
+    pub fn match_session_with_basis(
+        &self,
+        whitelist_name: &str,
+        session: &SessionInfo,
+    ) -> (bool, Option<String>, Option<MatchBasis>) {
+        let endpoints = match self.get_all_endpoints(whitelist_name, &mut HashSet::new()) {
+            Ok(endpoints) => endpoints,
+            Err(e) => {
+                return (
+                    false,
+                    Some(format!(
+                        "Whitelist '{}' cannot be evaluated: {}",
+                        whitelist_name, e
+                    )),
+                    None,
+                )
+            }
+        };
+        match_endpoints_with_basis(whitelist_name, &endpoints, &SessionFields::of(session))
     }
 
     /// Learn from a set of sessions on top of an existing custom whitelist.
@@ -2573,6 +2599,21 @@ fn name_from_reverse_lookup_only(source: DomainResolutionType) -> bool {
     source == DomainResolutionType::Reverse
 }
 
+/// The destination name `endpoint` reads for a session: none for an entry
+/// restricted to destinations without a name when the name came from a
+/// reverse lookup alone ([`name_from_reverse_lookup_only`]), else the
+/// session's.
+fn effective_domain<'a>(
+    fields: &SessionFields<'a>,
+    endpoint: &WhitelistEndpoint,
+) -> Option<&'a str> {
+    if fields.domain_from_reverse_lookup && endpoint.is_unresolved_only() {
+        None
+    } else {
+        fields.domain
+    }
+}
+
 /// The session attributes an endpoint is matched on.
 struct SessionFields<'a> {
     domain: Option<&'a str>,
@@ -2603,12 +2644,118 @@ impl<'a> SessionFields<'a> {
     }
 }
 
+/// What identified a conforming session in the entry it matched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MatchBasis {
+    /// The entry's domains, for a destination with an identifying name
+    /// ([`is_identifying_domain`]).
+    Name,
+    /// The entry's addresses.
+    Address,
+    /// Neither: the entry's AS fields, or only its protocol, ports and
+    /// process.
+    Network,
+}
+
+impl MatchBasis {
+    /// The identity of `endpoint` that matched a session whose destination
+    /// name, as the endpoint reads it ([`effective_domain`]), is
+    /// `session_domain`, the endpoint having matched it: its domains for a
+    /// named destination, else its addresses, else its other fields. It
+    /// follows the branches of [`endpoint_matches_with_reason`].
+    fn of_match(session_domain: Option<&str>, endpoint: &WhitelistEndpoint) -> Self {
+        let domain_specified =
+            endpoint.domain.is_some() || endpoint.domains.as_ref().map_or(false, |v| !v.is_empty());
+        let ip_specified =
+            endpoint.ip.is_some() || endpoint.ips.as_ref().map_or(false, |list| !list.is_empty());
+        if domain_specified {
+            if is_identifying_domain(session_domain) {
+                MatchBasis::Name
+            } else {
+                MatchBasis::Address
+            }
+        } else if ip_specified {
+            MatchBasis::Address
+        } else {
+            MatchBasis::Network
+        }
+    }
+}
+
+/// How the destination names of the sessions a whitelist matched by name
+/// ([`MatchBasis::Name`]) were measured ([`NameConfirmation`]), for an
+/// evaluation's report. Sessions matched otherwise, and sessions that do
+/// not conform, are not counted. Each matched session is in exactly one of
+/// the other counts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NameMatchCounts {
+    /// Sessions matched by their destination name.
+    pub matched: usize,
+    /// Of those, names the capture observed a DNS answer giving the address
+    /// for.
+    pub answered: usize,
+    /// Of those, reverse names of the address whose forward lookup returned
+    /// it.
+    pub reverse_confirmed: usize,
+    /// Of those, reverse names of the address whose forward lookup answered
+    /// that the name does not exist.
+    pub refuted_no_such_name: usize,
+    /// Of those, reverse names of the address whose forward lookup answered
+    /// with no address of its family.
+    pub refuted_no_records: usize,
+    /// Of those, reverse names of the address whose forward lookup answered
+    /// with other addresses only.
+    pub refuted_other_addresses: usize,
+    /// Of those, names the capture observed DNS answers for, with other
+    /// addresses only.
+    pub not_this_name: usize,
+    /// Of those, names the capture observed no DNS answer for.
+    pub unobserved: usize,
+    /// Of those, names not measured: the capture does not measure names,
+    /// sessions read from another process, a forward check without an
+    /// answer yet, a name newer than the measurement.
+    pub unmeasured: usize,
+}
+
+impl NameMatchCounts {
+    /// Count one evaluated session: its match basis (`None` when it does
+    /// not conform) and its destination name's measurement.
+    pub fn add(&mut self, basis: Option<MatchBasis>, confirmation: NameConfirmation) {
+        if basis != Some(MatchBasis::Name) {
+            return;
+        }
+        self.matched += 1;
+        match confirmation {
+            NameConfirmation::Answered => self.answered += 1,
+            NameConfirmation::ReverseConfirmed => self.reverse_confirmed += 1,
+            NameConfirmation::RefutedNoSuchName => self.refuted_no_such_name += 1,
+            NameConfirmation::RefutedNoRecords => self.refuted_no_records += 1,
+            NameConfirmation::RefutedOtherAddresses => self.refuted_other_addresses += 1,
+            NameConfirmation::NotThisName => self.not_this_name += 1,
+            NameConfirmation::Unobserved => self.unobserved += 1,
+            // A name the session did not have when it was measured.
+            NameConfirmation::Unmeasured | NameConfirmation::NoName => self.unmeasured += 1,
+        }
+    }
+}
+
 /// Match a session against a flattened endpoint list.
 fn match_endpoints(
     whitelist_name: &str,
     endpoints: &[WhitelistEndpoint],
     fields: &SessionFields,
 ) -> (bool, Option<String>) {
+    let (matches, reason, _basis) = match_endpoints_with_basis(whitelist_name, endpoints, fields);
+    (matches, reason)
+}
+
+/// [`match_endpoints`], with the [`MatchBasis`] of the first endpoint that
+/// matched.
+fn match_endpoints_with_basis(
+    whitelist_name: &str,
+    endpoints: &[WhitelistEndpoint],
+    fields: &SessionFields,
+) -> (bool, Option<String>, Option<MatchBasis>) {
     if endpoints.is_empty() {
         return (
             false,
@@ -2616,12 +2763,20 @@ fn match_endpoints(
                 "Whitelist '{}' contains no endpoints",
                 whitelist_name
             )),
+            None,
         );
     }
     for endpoint in endpoints {
         let (matches, _reason) = endpoint_matches_fields(fields, endpoint);
         if matches {
-            return (true, None);
+            return (
+                true,
+                None,
+                Some(MatchBasis::of_match(
+                    effective_domain(fields, endpoint),
+                    endpoint,
+                )),
+            );
         }
     }
     (
@@ -2638,6 +2793,7 @@ fn match_endpoints(
             fields.as_owner,
             fields.process
         )),
+        None,
     )
 }
 
@@ -2822,13 +2978,8 @@ fn endpoint_matches_fields(
     fields: &SessionFields,
     endpoint: &WhitelistEndpoint,
 ) -> (bool, Option<String>) {
-    let domain = if fields.domain_from_reverse_lookup && endpoint.is_unresolved_only() {
-        None
-    } else {
-        fields.domain
-    };
     endpoint_matches_with_reason(
-        domain,
+        effective_domain(fields, endpoint),
         Some(fields.ip.as_str()),
         fields.port,
         &fields.protocol,
@@ -4413,6 +4564,333 @@ mod tests {
         assert_eq!(parsed.unresolved_only, None);
     }
 
+    /// One entry per identity: a domain entry with an address, an
+    /// address-only entry, an AS entry.
+    fn basis_model() -> Whitelists {
+        model(vec![wl(
+            "basis",
+            None,
+            vec![
+                WhitelistEndpoint {
+                    domain: Some("api.example.com".into()),
+                    ip: Some("203.0.113.5".into()),
+                    port: Some(443),
+                    protocol: Some("TCP".into()),
+                    ..ep()
+                },
+                WhitelistEndpoint {
+                    ip: Some("198.51.100.10".into()),
+                    port: Some(443),
+                    protocol: Some("TCP".into()),
+                    ..ep()
+                },
+                WhitelistEndpoint {
+                    as_number: Some(64500),
+                    port: Some(8443),
+                    protocol: Some("TCP".into()),
+                    ..ep()
+                },
+            ],
+        )])
+    }
+
+    /// A TCP session to `dst_ip:port` named `dst_domain`, its name measured
+    /// `confirmation`.
+    fn basis_session(
+        dst_domain: Option<&str>,
+        dst_ip: Ipv4Addr,
+        port: u16,
+        confirmation: NameConfirmation,
+    ) -> SessionInfo {
+        let mut info = SessionInfo::default();
+        info.session = Session {
+            protocol: crate::sessions::Protocol::TCP,
+            src_ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)),
+            src_port: 50123,
+            dst_ip: IpAddr::V4(dst_ip),
+            dst_port: port,
+        };
+        info.dst_domain = dst_domain.map(str::to_string);
+        info.dst_asn = Some(crate::asn_db::Record {
+            as_number: 64500,
+            owner: "EXAMPLE-HOSTING".to_string(),
+            country: "US".to_string(),
+        });
+        info.dst_name_confirmation = confirmation;
+        info
+    }
+
+    /// The basis names the identity of the entry that matched, and the
+    /// decision is `match_session`'s.
+    #[test]
+    fn test_match_basis_follows_the_entry_that_matched() {
+        let model = basis_model();
+        let unmeasured = NameConfirmation::Unmeasured;
+        for (session, expected) in [
+            (
+                basis_session(
+                    Some("api.example.com"),
+                    Ipv4Addr::new(203, 0, 113, 99),
+                    443,
+                    unmeasured,
+                ),
+                Some(MatchBasis::Name),
+            ),
+            (
+                basis_session(None, Ipv4Addr::new(203, 0, 113, 5), 443, unmeasured),
+                Some(MatchBasis::Address),
+            ),
+            (
+                basis_session(
+                    Some("files.example.org"),
+                    Ipv4Addr::new(198, 51, 100, 10),
+                    443,
+                    unmeasured,
+                ),
+                Some(MatchBasis::Address),
+            ),
+            (
+                basis_session(None, Ipv4Addr::new(192, 0, 2, 1), 8443, unmeasured),
+                Some(MatchBasis::Network),
+            ),
+            (
+                basis_session(
+                    Some("other.example"),
+                    Ipv4Addr::new(192, 0, 2, 1),
+                    443,
+                    unmeasured,
+                ),
+                None,
+            ),
+        ] {
+            let (conforms, reason, basis) = model.match_session_with_basis("basis", &session);
+            assert_eq!(basis, expected, "{:?}", session.dst_domain);
+            assert_eq!(conforms, expected.is_some());
+            assert_eq!(
+                (conforms, reason),
+                model.match_session("basis", &session),
+                "{:?}",
+                session.dst_domain
+            );
+        }
+        let (conforms, reason, basis) = model.match_session_with_basis(
+            "missing",
+            &basis_session(None, Ipv4Addr::new(203, 0, 113, 5), 443, unmeasured),
+        );
+        assert!(!conforms);
+        assert!(reason.unwrap().contains("cannot be evaluated"));
+        assert_eq!(basis, None);
+    }
+
+    /// A destination named with a whitelisted name, on an address no DNS
+    /// answer observed gave for that name and whose reverse lookup does not
+    /// give it, reads unobserved (no answer for the name at all) or
+    /// not-this-name (answers for the name gave other addresses) and is
+    /// counted so; the measurement changes no match result.
+    #[test]
+    fn test_a_whitelisted_name_on_an_unanswered_address_is_counted_and_matches_unchanged() {
+        let model = basis_model();
+        let not_this_name = crate::sessions::destination_name_confirmation(
+            Some("api.example.com"),
+            crate::sessions::ObservedName::ForOtherAddressesOnly,
+            crate::sessions::ReverseNameCheck::NotThisName,
+        );
+        assert_eq!(not_this_name, NameConfirmation::NotThisName);
+        let measured = crate::sessions::destination_name_confirmation(
+            Some("api.example.com"),
+            crate::sessions::ObservedName::NotObserved,
+            crate::sessions::ReverseNameCheck::NotThisName,
+        );
+        assert_eq!(measured, NameConfirmation::Unobserved);
+        let session = basis_session(
+            Some("api.example.com"),
+            Ipv4Addr::new(192, 0, 2, 66),
+            443,
+            measured,
+        );
+
+        let (conforms, reason, basis) = model.match_session_with_basis("basis", &session);
+        assert!(conforms, "{reason:?}");
+        assert_eq!(basis, Some(MatchBasis::Name));
+        let mut counts = NameMatchCounts::default();
+        counts.add(basis, session.dst_name_confirmation);
+        counts.add(basis, not_this_name);
+        assert_eq!(
+            counts,
+            NameMatchCounts {
+                matched: 2,
+                unobserved: 1,
+                not_this_name: 1,
+                ..NameMatchCounts::default()
+            }
+        );
+
+        // Whatever the measurement, every session matches as it did.
+        for confirmation in ALL_NAME_CONFIRMATIONS {
+            for (domain, ip, port) in [
+                (Some("api.example.com"), Ipv4Addr::new(192, 0, 2, 66), 443),
+                (Some("other.example"), Ipv4Addr::new(203, 0, 113, 5), 443),
+                (None, Ipv4Addr::new(203, 0, 113, 5), 443),
+                (None, Ipv4Addr::new(192, 0, 2, 1), 8443),
+            ] {
+                let plain = basis_session(domain, ip, port, NameConfirmation::Unmeasured);
+                let measured = basis_session(domain, ip, port, confirmation);
+                assert_eq!(
+                    model.match_session_with_basis("basis", &measured),
+                    model.match_session_with_basis("basis", &plain),
+                    "{confirmation:?} {domain:?}"
+                );
+                assert_eq!(
+                    model.match_session("basis", &measured),
+                    model.match_session("basis", &plain)
+                );
+            }
+        }
+    }
+
+    const ALL_NAME_CONFIRMATIONS: [NameConfirmation; 9] = NameConfirmation::ALL;
+
+    /// Only sessions matched by name are counted, each in its measurement,
+    /// once.
+    #[test]
+    fn test_name_match_counts_count_name_matches_only() {
+        use MatchBasis::*;
+        use NameConfirmation::*;
+        let mut counts = NameMatchCounts::default();
+        for (basis, confirmation) in [
+            (Some(Name), Answered),
+            (Some(Name), Answered),
+            (Some(Name), ReverseConfirmed),
+            (Some(Name), RefutedNoSuchName),
+            (Some(Name), RefutedNoRecords),
+            (Some(Name), RefutedNoRecords),
+            (Some(Name), RefutedOtherAddresses),
+            (Some(Name), RefutedOtherAddresses),
+            (Some(Name), RefutedOtherAddresses),
+            (Some(Name), NotThisName),
+            (Some(Name), NotThisName),
+            (Some(Name), NotThisName),
+            (Some(Name), Unobserved),
+            (Some(Name), Unobserved),
+            (Some(Name), Unobserved),
+            (Some(Name), Unobserved),
+            (Some(Name), Unmeasured),
+            (Some(Name), NoName),
+            (Some(Address), Unobserved),
+            (Some(Address), Answered),
+            (Some(Network), NotThisName),
+            (None, RefutedNoSuchName),
+            (Some(Address), RefutedOtherAddresses),
+            (None, Answered),
+        ] {
+            counts.add(basis, confirmation);
+        }
+        assert_eq!(
+            counts,
+            NameMatchCounts {
+                matched: 18,
+                answered: 2,
+                reverse_confirmed: 1,
+                refuted_no_such_name: 1,
+                refuted_no_records: 2,
+                refuted_other_addresses: 3,
+                not_this_name: 3,
+                unobserved: 4,
+                unmeasured: 2,
+            }
+        );
+        for confirmation in ALL_NAME_CONFIRMATIONS {
+            let mut one = NameMatchCounts::default();
+            one.add(Some(Name), confirmation);
+            assert_eq!(
+                one.answered
+                    + one.reverse_confirmed
+                    + one.refuted_no_such_name
+                    + one.refuted_no_records
+                    + one.refuted_other_addresses
+                    + one.not_this_name
+                    + one.unobserved
+                    + one.unmeasured,
+                1,
+                "{confirmation:?}"
+            );
+        }
+    }
+
+    /// An entry restricted to destinations without a name reads a name
+    /// from a reverse lookup alone as no name: when it matches such a
+    /// session by its addresses, the session is matched by address, not by
+    /// name, and is not counted as a name match. The same name from a DNS
+    /// answer or a ClientHello is a name: the entry does not match it.
+    #[test]
+    fn test_a_reverse_lookup_name_matches_an_unresolved_only_entry_by_address() {
+        let model = model(vec![wl(
+            "owner",
+            None,
+            vec![WhitelistEndpoint {
+                domain: Some("host.example.com".into()),
+                ip: Some("203.0.113.0/24".into()),
+                port: Some(443),
+                protocol: Some("TCP".into()),
+                unresolved_only: Some(true),
+                ..ep()
+            }],
+        )]);
+        for source in [
+            DomainResolutionType::Reverse,
+            DomainResolutionType::Forward,
+            DomainResolutionType::SNI,
+            DomainResolutionType::None,
+        ] {
+            let mut session = basis_session(
+                Some("host.example.com"),
+                Ipv4Addr::new(203, 0, 113, 5),
+                443,
+                NameConfirmation::RefutedNoSuchName,
+            );
+            session.dst_domain_type = source;
+            let (conforms, reason, basis) = model.match_session_with_basis("owner", &session);
+            assert_eq!(
+                (conforms, basis),
+                if source == DomainResolutionType::Reverse {
+                    (true, Some(MatchBasis::Address))
+                } else {
+                    (false, None)
+                },
+                "{source:?}: {reason:?}"
+            );
+            let mut counts = NameMatchCounts::default();
+            counts.add(basis, session.dst_name_confirmation);
+            assert_eq!(counts, NameMatchCounts::default(), "{source:?}");
+        }
+    }
+
+    /// A destination without an identifying name (the resolver's
+    /// placeholder, a name in the reverse-DNS shape of an address) that
+    /// matches a domain entry matches it by the entry's address, whatever
+    /// the measurement, and is not counted as a name match.
+    #[test]
+    fn test_a_destination_without_an_identifying_name_matches_by_address() {
+        let model = basis_model();
+        for name in [
+            "Unknown",
+            "Resolving",
+            "cdn-203-0-113-5.example.net",
+            "5.113.0.203.example.net",
+        ] {
+            for confirmation in ALL_NAME_CONFIRMATIONS {
+                let session =
+                    basis_session(Some(name), Ipv4Addr::new(203, 0, 113, 5), 443, confirmation);
+                let (conforms, reason, basis) = model.match_session_with_basis("basis", &session);
+                assert!(conforms, "{name}: {reason:?}");
+                assert_eq!(basis, Some(MatchBasis::Address), "{name}");
+                let mut counts = NameMatchCounts::default();
+                counts.add(basis, session.dst_name_confirmation);
+                assert_eq!(counts, NameMatchCounts::default(), "{name}");
+            }
+        }
+    }
+
     #[test]
     fn test_endpoint_matches_ip_cidr() {
         let e = WhitelistEndpoint {
@@ -5380,6 +5858,7 @@ mod tests {
             whitelist_reason: None,
             src_domain_type: DomainResolutionType::None,
             dst_domain_type: DomainResolutionType::None,
+            dst_name_confirmation: Default::default(),
             uid: Uuid::new_v4().to_string(),
             last_modified: now,
         };
@@ -5483,6 +5962,7 @@ mod tests {
             whitelist_reason: None,
             src_domain_type: DomainResolutionType::None,
             dst_domain_type: DomainResolutionType::None,
+            dst_name_confirmation: Default::default(),
             uid: uuid::Uuid::new_v4().to_string(),
             last_modified: now,
         }
@@ -7509,6 +7989,7 @@ mod tests {
                 whitelist_reason: None,
                 src_domain_type: DomainResolutionType::None,
                 dst_domain_type: DomainResolutionType::None,
+                dst_name_confirmation: Default::default(),
                 uid: "i".into(),
                 last_modified: now,
             },
@@ -7535,6 +8016,7 @@ mod tests {
                 whitelist_reason: None,
                 src_domain_type: DomainResolutionType::None,
                 dst_domain_type: DomainResolutionType::None,
+                dst_name_confirmation: Default::default(),
                 uid: "e".into(),
                 last_modified: now,
             },
@@ -8718,6 +9200,7 @@ mod tests {
             whitelist_reason: None,
             src_domain_type: DomainResolutionType::None,
             dst_domain_type: DomainResolutionType::Reverse, // Reverse DNS
+            dst_name_confirmation: Default::default(),
             uid: Uuid::new_v4().to_string(),
             last_modified: now,
         };
@@ -8753,6 +9236,7 @@ mod tests {
             whitelist_reason: None,
             src_domain_type: DomainResolutionType::None,
             dst_domain_type: DomainResolutionType::None,
+            dst_name_confirmation: Default::default(),
             uid: Uuid::new_v4().to_string(),
             last_modified: now,
         };
@@ -8788,6 +9272,7 @@ mod tests {
             whitelist_reason: None,
             src_domain_type: DomainResolutionType::None,
             dst_domain_type: DomainResolutionType::None,
+            dst_name_confirmation: Default::default(),
             uid: Uuid::new_v4().to_string(),
             last_modified: now,
         };
@@ -8823,6 +9308,7 @@ mod tests {
             whitelist_reason: None,
             src_domain_type: DomainResolutionType::None,
             dst_domain_type: DomainResolutionType::None,
+            dst_name_confirmation: Default::default(),
             uid: Uuid::new_v4().to_string(),
             last_modified: now,
         };
@@ -8854,6 +9340,7 @@ mod tests {
             whitelist_reason: None,
             src_domain_type: DomainResolutionType::None,
             dst_domain_type: DomainResolutionType::None,
+            dst_name_confirmation: Default::default(),
             uid: Uuid::new_v4().to_string(),
             last_modified: now,
         };
@@ -8892,6 +9379,7 @@ mod tests {
             whitelist_reason: None,
             src_domain_type: DomainResolutionType::None,
             dst_domain_type: DomainResolutionType::None,
+            dst_name_confirmation: Default::default(),
             uid: Uuid::new_v4().to_string(),
             last_modified: now,
         };
@@ -9066,6 +9554,7 @@ mod tests {
                 whitelist_reason: None,
                 src_domain_type: DomainResolutionType::None,
                 dst_domain_type: DomainResolutionType::Reverse, // Reverse DNS
+                dst_name_confirmation: Default::default(),
                 uid: Uuid::new_v4().to_string(),
                 last_modified: now,
             });
@@ -9102,6 +9591,7 @@ mod tests {
             whitelist_reason: None,
             src_domain_type: DomainResolutionType::None,
             dst_domain_type: DomainResolutionType::None, // No resolution type
+            dst_name_confirmation: Default::default(),
             uid: Uuid::new_v4().to_string(),
             last_modified: now,
         });
@@ -9137,6 +9627,7 @@ mod tests {
             whitelist_reason: None,
             src_domain_type: DomainResolutionType::None,
             dst_domain_type: DomainResolutionType::Forward, // Forward DNS
+            dst_name_confirmation: Default::default(),
             uid: Uuid::new_v4().to_string(),
             last_modified: now,
         });
@@ -9225,6 +9716,7 @@ mod tests {
             whitelist_reason: None,
             src_domain_type: DomainResolutionType::None,
             dst_domain_type: DomainResolutionType::None,
+            dst_name_confirmation: Default::default(),
             uid: Uuid::new_v4().to_string(),
             last_modified: now,
         };
@@ -9302,3 +9794,7 @@ mod replay_tests;
 #[cfg(test)]
 #[path = "whitelists_builtin_tests.rs"]
 mod builtin_tests;
+
+#[cfg(test)]
+#[path = "whitelists_match_basis_tests.rs"]
+mod match_basis_tests;

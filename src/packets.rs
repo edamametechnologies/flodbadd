@@ -519,6 +519,8 @@ pub async fn process_parsed_packet(
                     );
                     entry.dst_domain = Some(hostname);
                     entry.dst_domain_type = DomainResolutionType::SNI;
+                    // Measured for the new name at the next name pass.
+                    entry.dst_name_confirmation = NameConfirmation::Unmeasured;
                 }
             } else if parsed_packet.packet_length > 0 {
                 // The peer sent data, so it already has the full ClientHello
@@ -706,6 +708,8 @@ pub async fn process_parsed_packet(
         whitelist_reason: None,
         src_domain_type: DomainResolutionType::None,
         dst_domain_type,
+        // Measured by the capture's name pass (`populate_domain_names`).
+        dst_name_confirmation: NameConfirmation::Unmeasured,
         uid,
         last_modified: Utc::now(),
     };
@@ -1373,6 +1377,58 @@ mod tests {
             Some("gist.githubusercontent.com")
         );
         assert_eq!(info.dst_domain_type, DomainResolutionType::SNI);
+    }
+
+    /// A ClientHello that renames a session drops the measurement of the
+    /// name it had: the new name is measured at the next name pass.
+    #[tokio::test]
+    #[serial]
+    async fn test_a_client_hello_rename_drops_the_name_measurement() {
+        let host = Ipv4Addr::new(10, 1, 0, 6);
+        let server = Ipv4Addr::new(198, 51, 100, 44);
+        let own: HashSet<IpAddr> = [IpAddr::V4(host)].into_iter().collect();
+        let sessions = Arc::new(CustomDashMap::new("sessions"));
+        let current = Arc::new(CustomRwLock::new(Vec::new()));
+        let filter = Arc::new(CustomRwLock::new(SessionFilter::All));
+        for packet in [
+            tcp_packet((host, 50125), (server, 443), TcpFlags::SYN, 0, None),
+            tcp_packet(
+                (server, 443),
+                (host, 50125),
+                TcpFlags::SYN | TcpFlags::ACK,
+                0,
+                None,
+            ),
+        ] {
+            process_parsed_packet(packet, &sessions, &current, &own, &filter, None).await;
+        }
+        let key = sessions.iter().next().unwrap().key().clone();
+        {
+            let mut entry = sessions.get_mut(&key).unwrap();
+            entry.dst_domain = Some("answered.example".to_string());
+            entry.dst_domain_type = DomainResolutionType::Forward;
+            entry.dst_name_confirmation = NameConfirmation::Answered;
+        }
+        let hello = client_hello("asked.example");
+        process_parsed_packet(
+            tcp_packet(
+                (host, 50125),
+                (server, 443),
+                TcpFlags::ACK | TcpFlags::PSH,
+                hello.len(),
+                Some(hello),
+            ),
+            &sessions,
+            &current,
+            &own,
+            &filter,
+            None,
+        )
+        .await;
+        let info = sessions.get(&key).unwrap();
+        assert_eq!(info.dst_domain.as_deref(), Some("asked.example"));
+        assert_eq!(info.dst_domain_type, DomainResolutionType::SNI);
+        assert_eq!(info.dst_name_confirmation, NameConfirmation::Unmeasured);
     }
 
     /// A session's names through the sources one after another: an observed

@@ -194,6 +194,18 @@ conforms nothing.
 
 Evaluation covers egress sessions only (`is_egress_session`).
 
+`Whitelists::match_session_with_basis` returns `match_session`'s decision
+with what identified the session in the endpoint it matched (`MatchBasis`):
+`Name` for a named destination matched by a domain endpoint, `Address` for a
+match by the endpoint's addresses, `Network` otherwise. `NameMatchCounts`
+counts the sessions matched by name by how their destination name was
+measured (`SessionInfo::dst_name_confirmation`, see
+[ARCHITECTURE.md](ARCHITECTURE.md#destination-names)): answered, reverse
+confirmed, refuted (no such name, no records, other addresses only), not
+this name, unobserved, unmeasured. An entry restricted to destinations
+without a name reads a name from a reverse lookup alone as no name, for the
+basis as for the decision. Neither changes a decision.
+
 ## Session-based Whitelist Generation
 
 ### Automatic Whitelist Creation from Traffic
@@ -718,6 +730,7 @@ println!("Match result: {}", result);
 ### Core Functions
 
 - `is_session_in_whitelist()` - Main matching function
+- `match_session()` / `match_session_with_basis()` - Evaluate one session against a named whitelist of a model (with the match basis, `MatchBasis`)
 - `new_from_sessions()` - Generate whitelist from traffic
 - `augment_with_sessions()` - Learn on top of a given whitelist
 - `fold_host_families()` - Fold learned rotating host names into families (`HostOwnership`)
