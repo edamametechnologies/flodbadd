@@ -1,5 +1,5 @@
 use crate::dns_patterns::is_reverse_dns_pattern;
-use crate::sessions::{Session, SessionInfo, WhitelistState};
+use crate::sessions::{DomainResolutionType, Session, SessionInfo, WhitelistState};
 use crate::shared_infrastructure_db::shared_infrastructure_json;
 use crate::whitelists_db::whitelists_json;
 use anyhow::{anyhow, Context, Result};
@@ -2565,9 +2565,19 @@ pub fn parse_custom_whitelists(whitelist_json: &str) -> Result<WhitelistsJSON> {
     Ok(parsed)
 }
 
+/// Whether a destination's name, with this source, came only from a reverse
+/// lookup of its address: no observed DNS answer and no TLS ClientHello
+/// named it. The one place the capture path and [`SessionFields::of`] decide
+/// it ([`endpoint_matches_fields`]).
+fn name_from_reverse_lookup_only(source: DomainResolutionType) -> bool {
+    source == DomainResolutionType::Reverse
+}
+
 /// The session attributes an endpoint is matched on.
 struct SessionFields<'a> {
     domain: Option<&'a str>,
+    /// See [`name_from_reverse_lookup_only`].
+    domain_from_reverse_lookup: bool,
     ip: String,
     port: u16,
     protocol: String,
@@ -2581,6 +2591,7 @@ impl<'a> SessionFields<'a> {
     fn of(session: &'a SessionInfo) -> Self {
         SessionFields {
             domain: session.dst_domain.as_deref(),
+            domain_from_reverse_lookup: name_from_reverse_lookup_only(session.dst_domain_type),
             ip: session.session.dst_ip.to_string(),
             port: session.session.dst_port,
             protocol: session.session.protocol.to_string(),
@@ -2608,17 +2619,7 @@ fn match_endpoints(
         );
     }
     for endpoint in endpoints {
-        let (matches, _reason) = endpoint_matches_with_reason(
-            fields.domain,
-            Some(fields.ip.as_str()),
-            fields.port,
-            &fields.protocol,
-            fields.as_number,
-            fields.as_country,
-            fields.as_owner,
-            fields.process,
-            endpoint,
-        );
+        let (matches, _reason) = endpoint_matches_fields(fields, endpoint);
         if matches {
             return (true, None);
         }
@@ -2697,6 +2698,8 @@ pub async fn whitelist_names() -> Vec<String> {
 }
 
 /// Checks if a given session is in the specified whitelist.
+/// `session_domain_source` is where the destination's name came from
+/// (`SessionInfo::dst_domain_type`); see [`endpoint_matches_fields`].
 /// Returns a tuple (bool, Option<String>) where:
 /// - The boolean indicates whether the session is in the whitelist
 /// - If false, the Option<String> contains a reason why the session didn't match
@@ -2710,6 +2713,7 @@ pub async fn is_session_in_whitelist(
     as_country: Option<&str>,
     as_owner: Option<&str>,
     process: Option<&str>,
+    session_domain_source: DomainResolutionType,
 ) -> (bool, Option<String>) {
     trace!(
         "Checking if domain: {:?}, ip: {:?}, port: {} ({}) is in whitelist {} with ASN {:?}, Country {:?}, Owner {:?}, L7 Process {:?}",
@@ -2789,6 +2793,7 @@ pub async fn is_session_in_whitelist(
 
     let fields = SessionFields {
         domain: session_domain,
+        domain_from_reverse_lookup: name_from_reverse_lookup_only(session_domain_source),
         ip: session_ip.unwrap_or_default().to_string(),
         port,
         protocol: protocol.to_string(),
@@ -2802,6 +2807,37 @@ pub async fn is_session_in_whitelist(
         trace!("Session matched whitelist '{}'", whitelist_name);
     }
     (matches, reason)
+}
+
+/// Match one session against one endpoint, with the reason when it does not.
+///
+/// An entry marked `unresolved_only` covers destinations without a name, and
+/// a name the destination got only from a reverse lookup of its address is no
+/// name for it. The lookup is answered after the connection opened, so the
+/// same session would otherwise conform before the answer and not after; a
+/// later DNS answer or ClientHello for the session makes the name count again
+/// (`SessionInfo::record_resolved_names`). Every other entry reads such a
+/// name as a name ([`endpoint_matches_with_reason`]).
+fn endpoint_matches_fields(
+    fields: &SessionFields,
+    endpoint: &WhitelistEndpoint,
+) -> (bool, Option<String>) {
+    let domain = if fields.domain_from_reverse_lookup && endpoint.is_unresolved_only() {
+        None
+    } else {
+        fields.domain
+    };
+    endpoint_matches_with_reason(
+        domain,
+        Some(fields.ip.as_str()),
+        fields.port,
+        &fields.protocol,
+        fields.as_number,
+        fields.as_country,
+        fields.as_owner,
+        fields.process,
+        endpoint,
+    )
 }
 
 /// Helper function to match the session against a whitelist endpoint with reason.
@@ -3409,6 +3445,7 @@ pub async fn recompute_whitelist_for_sessions(
                 snapshot.dst_asn.as_ref().map(|asn| asn.country.as_str()),
                 snapshot.dst_asn.as_ref().map(|asn| asn.owner.as_str()),
                 snapshot.l7.as_ref().map(|l7| l7.process_name.as_str()),
+                snapshot.dst_domain_type,
             )
             .await;
 
@@ -4486,6 +4523,7 @@ mod tests {
             None,
             None,
             None,
+            DomainResolutionType::None,
         )
         .await;
         assert!(
@@ -4517,6 +4555,7 @@ mod tests {
             None,
             None,
             None,
+            DomainResolutionType::None,
         )
         .await;
         assert!(!ok, "an unknown whitelist name must reject every session");
@@ -4548,6 +4587,7 @@ mod tests {
             None,
             None,
             None,
+            DomainResolutionType::None,
         )
         .await;
         assert_eq!((ok, why), (true, None));
@@ -4562,6 +4602,7 @@ mod tests {
             None,
             None,
             None,
+            DomainResolutionType::None,
         )
         .await;
         assert!(!ok);
@@ -4579,6 +4620,7 @@ mod tests {
             None,
             None,
             None,
+            DomainResolutionType::None,
         )
         .await;
         assert!(!ok, "port must still gate a domain match");
@@ -4612,6 +4654,7 @@ mod tests {
             None,
             None,
             None,
+            DomainResolutionType::None,
         )
         .await;
         assert!(ok, "inherited endpoints must be enforced");
@@ -4625,6 +4668,7 @@ mod tests {
             None,
             None,
             None,
+            DomainResolutionType::None,
         )
         .await;
         assert!(!ok);
@@ -7818,6 +7862,116 @@ mod tests {
         assert!(conformance.load(Ordering::Relaxed));
     }
 
+    /// The capture's pass reads where a destination's name came from. A
+    /// session an owner entry covers while it has no name still conforms once
+    /// the reverse lookup of its address names it, and no longer once an
+    /// observed DNS answer gives the same name.
+    /// The capture path's matcher: an owner entry restricted to
+    /// destinations without a name covers a session named only by a
+    /// reverse lookup, and not one named by an observed DNS answer, by the
+    /// session's own ClientHello, or by a source not recorded.
+    #[tokio::test]
+    #[serial]
+    async fn test_is_session_in_whitelist_reads_only_a_reverse_lookup_name_as_no_name() {
+        overwrite_with_test_data(model(vec![wl(
+            "owner_only",
+            None,
+            vec![WhitelistEndpoint {
+                as_number: Some(8075),
+                port: Some(443),
+                unresolved_only: Some(true),
+                ..ep()
+            }],
+        )]))
+        .await;
+        let name = "files.example.net";
+        for (domain, source, expected) in [
+            (None, DomainResolutionType::None, true),
+            (Some(name), DomainResolutionType::Reverse, true),
+            (Some(name), DomainResolutionType::Forward, false),
+            (Some(name), DomainResolutionType::SNI, false),
+            (Some(name), DomainResolutionType::None, false),
+        ] {
+            let (ok, why) = is_session_in_whitelist(
+                domain,
+                Some("20.60.10.10"),
+                443,
+                "TCP",
+                "owner_only",
+                Some(8075),
+                Some("US"),
+                Some("MICROSOFT-CORP-MSN-AS-BLOCK"),
+                None,
+                source,
+            )
+            .await;
+            assert_eq!(ok, expected, "{:?} from {:?}: {:?}", domain, source, why);
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_recompute_reads_a_reverse_lookup_name_as_no_name_for_owner_entries() {
+        overwrite_with_test_data(model(vec![wl(
+            "github_ubuntu",
+            None,
+            vec![
+                WhitelistEndpoint {
+                    as_number: Some(8075),
+                    port: Some(443),
+                    unresolved_only: Some(true),
+                    ..ep()
+                },
+                WhitelistEndpoint {
+                    domain: Some("api.github.com".into()),
+                    port: Some(443),
+                    ..ep()
+                },
+            ],
+        )]))
+        .await;
+        let sessions = Arc::new(CustomDashMap::new("sessions"));
+        let session = learner_session(
+            [20, 60, 10, 10],
+            443,
+            None,
+            Some((8075, "MICROSOFT-CORP-MSN-AS-BLOCK")),
+        );
+        sessions.insert(session.session.clone(), session.clone());
+        let name = Arc::new(CustomRwLock::new("github_ubuntu".to_string()));
+        let exceptions = Arc::new(CustomRwLock::new(Vec::new()));
+        let conformance = Arc::new(AtomicBool::new(true));
+        let last = Arc::new(CustomRwLock::new(Utc::now()));
+        recompute_whitelist_for_sessions(&name, &sessions, &exceptions, &conformance, &last).await;
+        assert_eq!(
+            sessions.get(&session.session).unwrap().is_whitelisted,
+            WhitelistState::Conforming
+        );
+
+        let ptr_name = "blob.ams07prdstr02a.store.core.windows.net";
+        for (source, expected) in [
+            (DomainResolutionType::Reverse, WhitelistState::Conforming),
+            (DomainResolutionType::Forward, WhitelistState::NonConforming),
+        ] {
+            assert!(sessions
+                .get_mut(&session.session)
+                .unwrap()
+                .record_resolved_names(None, Some((ptr_name.to_string(), source)), Utc::now()));
+            recompute_whitelist_for_sessions(&name, &sessions, &exceptions, &conformance, &last)
+                .await;
+            let info = sessions.get(&session.session).unwrap();
+            assert_eq!(info.dst_domain.as_deref(), Some(ptr_name));
+            assert_eq!(info.dst_domain_type, source);
+            assert_eq!(
+                info.is_whitelisted, expected,
+                "{:?}: {:?}",
+                source, info.whitelist_reason
+            );
+        }
+        assert_eq!(exceptions.read().await.len(), 1);
+        assert!(!conformance.load(Ordering::Relaxed));
+    }
+
     #[test]
     fn test_compare_whitelist_counts_what_entries_allow() {
         let parse = |json: &str| -> WhitelistsJSON { serde_json::from_str(json).unwrap() };
@@ -9140,3 +9294,11 @@ mod merge_tests {
 #[cfg(test)]
 #[path = "whitelists_review_hf_tests.rs"]
 mod review_hf_tests;
+
+#[cfg(test)]
+#[path = "whitelists_replay_tests.rs"]
+mod replay_tests;
+
+#[cfg(test)]
+#[path = "whitelists_builtin_tests.rs"]
+mod builtin_tests;

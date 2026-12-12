@@ -180,7 +180,17 @@ conforms nothing.
 5. **Networks**: an endpoint with neither domain nor address matches on its
    AS fields (`as_number`, `as_owner`, `as_country`).
 6. **`unresolved_only: true`** restricts an endpoint to sessions without a
-   name.
+   name. For such an endpoint, a name the destination got only from a
+   reverse lookup of its address (`DomainResolutionType::Reverse`) is no
+   name: the lookup is answered after the connection opened, and the session
+   would otherwise conform before the answer and not after. An observed DNS
+   answer or the session's own ClientHello makes the name count again
+   (`SessionInfo::record_resolved_names`). The resolver's copy of an observed
+   DNS answer keeps that source, and a reverse lookup that completes later
+   does not replace it (`FlodbaddResolver::get_resolved_name`); on the
+   session, a reverse-lookup name never replaces a name from a DNS answer or
+   a ClientHello, whatever the resolver answers later. Every other
+   endpoint reads a reverse-lookup name as a name.
 
 Evaluation covers egress sessions only (`is_egress_session`).
 

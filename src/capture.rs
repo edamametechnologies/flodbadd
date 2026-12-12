@@ -2516,21 +2516,17 @@ impl FlodbaddCapture {
                 resolver.add_ip_to_resolver(&session.src_ip).await;
             }
 
-            // The name the resolver has for each address, with its source:
-            // an observed DNS answer, else a reverse lookup.
+            // The name each address has, with its source: an observed DNS
+            // answer (the processor's map, else the copy the resolver keeps
+            // of it once the map has evicted the address), else a reverse
+            // lookup.
             let src_resolved = match src_domain_forward {
                 Some(domain) => Some((domain, DomainResolutionType::Forward)),
-                None => resolver
-                    .get_resolved_ip(&session.src_ip)
-                    .await
-                    .map(|domain| (domain, DomainResolutionType::Reverse)),
+                None => resolver.get_resolved_name(&session.src_ip).await,
             };
             let dst_resolved = match dst_domain_forward {
                 Some(domain) => Some((domain, DomainResolutionType::Forward)),
-                None => resolver
-                    .get_resolved_ip(&session.dst_ip)
-                    .await
-                    .map(|domain| (domain, DomainResolutionType::Reverse)),
+                None => resolver.get_resolved_name(&session.dst_ip).await,
             };
 
             // Each name is recorded with its source; a destination named
@@ -3771,6 +3767,155 @@ mod tests {
         if let Some(resolver) = resolver_guard.as_ref() {
             resolver.stop().await;
         }
+    }
+
+    /// A name the resolver keeps from an observed DNS answer reaches the
+    /// session as a DNS answer's (`Forward`), also once the DNS processor's
+    /// map no longer holds the address: whitelist entries restricted to
+    /// destinations without a name read a reverse-lookup name as no name.
+    #[tokio::test]
+    #[serial]
+    async fn test_populate_domain_names_keeps_a_dns_answer_source() {
+        let sessions = CustomDashMap::new("sessions");
+        let current_sessions = Arc::new(CustomRwLock::new(Vec::new()));
+        let resolver = Arc::new(FlodbaddResolver::new());
+        let dst_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 50));
+        let answers = CustomDashMap::new("dns_resolutions");
+        answers.insert(dst_ip, "files.example.com".to_string());
+        assert_eq!(resolver.add_dns_resolutions(&answers), 1);
+
+        let session = Session {
+            protocol: Protocol::TCP,
+            src_ip: IpAddr::V4(Ipv4Addr::new(10, 1, 0, 4)),
+            src_port: 50123,
+            dst_ip,
+            dst_port: 443,
+        };
+        sessions.insert(
+            session.clone(),
+            SessionInfo {
+                session: session.clone(),
+                ..SessionInfo::default()
+            },
+        );
+        current_sessions.write().await.push(session.clone());
+
+        // The processor's map no longer holds the address.
+        let processor_map = Arc::new(CustomDashMap::new("dns_resolutions"));
+        FlodbaddCapture::populate_domain_names(
+            &sessions,
+            &Some(resolver),
+            &processor_map,
+            &current_sessions,
+        )
+        .await;
+
+        let info = sessions.get(&session).expect("session kept");
+        assert_eq!(info.dst_domain.as_deref(), Some("files.example.com"));
+        assert_eq!(info.dst_domain_type, DomainResolutionType::Forward);
+    }
+
+    /// The capture path, from the name's source to the verdict of an entry
+    /// restricted to destinations without a name: a name from the DNS
+    /// processor's map is an observed DNS answer's (`Forward`), and so is the
+    /// resolver's copy of one; a name the resolver got from a reverse lookup
+    /// alone is `Reverse`, and the owner entry covers that session.
+    #[tokio::test]
+    #[serial]
+    async fn test_populate_domain_names_name_sources_and_owner_entries() {
+        let owner_only: WhitelistsJSON = serde_json::from_str(
+            r#"{"date":"test","signature":null,"whitelists":[{"name":"owner_only","extends":null,"endpoints":[
+            {"as_number":8075,"port":443,"unresolved_only":true}]}]}"#,
+        )
+        .unwrap();
+        whitelists::overwrite_with_test_data(Whitelists::new_from_json(owner_only)).await;
+        let dst_ip = IpAddr::V4(Ipv4Addr::new(20, 60, 10, 10));
+        let name = "files.example.net";
+        enum Source {
+            ProcessorMap,
+            ResolverCopyOfAnswer,
+            ResolverReverseLookup,
+        }
+        for (source, label, verdict) in [
+            (
+                Source::ProcessorMap,
+                DomainResolutionType::Forward,
+                WhitelistState::NonConforming,
+            ),
+            (
+                Source::ResolverCopyOfAnswer,
+                DomainResolutionType::Forward,
+                WhitelistState::NonConforming,
+            ),
+            (
+                Source::ResolverReverseLookup,
+                DomainResolutionType::Reverse,
+                WhitelistState::Conforming,
+            ),
+        ] {
+            let resolver = Arc::new(FlodbaddResolver::new());
+            let processor_map = Arc::new(CustomDashMap::new("dns_resolutions"));
+            match source {
+                Source::ProcessorMap => {
+                    processor_map.insert(dst_ip, name.to_string());
+                }
+                Source::ResolverCopyOfAnswer => {
+                    let answers = CustomDashMap::new("dns_resolutions");
+                    answers.insert(dst_ip, name.to_string());
+                    assert_eq!(resolver.add_dns_resolutions(&answers), 1);
+                }
+                Source::ResolverReverseLookup => {
+                    resolver.record_reverse_lookup_for_tests(dst_ip, name);
+                }
+            }
+            let session = Session {
+                protocol: Protocol::TCP,
+                src_ip: IpAddr::V4(Ipv4Addr::new(10, 1, 0, 4)),
+                src_port: 50124,
+                dst_ip,
+                dst_port: 443,
+            };
+            let sessions = Arc::new(CustomDashMap::new("sessions"));
+            sessions.insert(
+                session.clone(),
+                SessionInfo {
+                    session: session.clone(),
+                    // Egress: only egress sessions are evaluated.
+                    is_local_src: true,
+                    dst_asn: Some(crate::asn_db::Record {
+                        as_number: 8075,
+                        country: "US".to_string(),
+                        owner: "MICROSOFT-CORP-MSN-AS-BLOCK".to_string(),
+                    }),
+                    ..SessionInfo::default()
+                },
+            );
+            let current_sessions = Arc::new(CustomRwLock::new(vec![session.clone()]));
+            FlodbaddCapture::populate_domain_names(
+                &sessions,
+                &Some(resolver),
+                &processor_map,
+                &current_sessions,
+            )
+            .await;
+            let whitelist_name = Arc::new(CustomRwLock::new("owner_only".to_string()));
+            let exceptions = Arc::new(CustomRwLock::new(Vec::new()));
+            let conformance = Arc::new(AtomicBool::new(true));
+            let last_exception = Arc::new(CustomRwLock::new(Utc::now()));
+            whitelists::recompute_whitelist_for_sessions(
+                &whitelist_name,
+                &sessions,
+                &exceptions,
+                &conformance,
+                &last_exception,
+            )
+            .await;
+            let info = sessions.get(&session).expect("session kept");
+            assert_eq!(info.dst_domain.as_deref(), Some(name));
+            assert_eq!(info.dst_domain_type, label);
+            assert_eq!(info.is_whitelisted, verdict, "{:?}", info.whitelist_reason);
+        }
+        whitelists::reset_to_default().await;
     }
 
     #[tokio::test]
