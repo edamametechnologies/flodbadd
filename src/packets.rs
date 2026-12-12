@@ -1444,9 +1444,10 @@ mod tests {
                 Forward
             )
         );
-        // 2. A reverse lookup that names them otherwise: the names are
-        // replaced, as before, and carry their own source.
-        assert!(resolve(
+        // 2. A reverse lookup that names them otherwise: a reverse lookup
+        // ranks below an observed DNS answer, so both names and their
+        // source stay and nothing changes.
+        assert!(!resolve(
             &sessions,
             "host-5.lan.example",
             "edge-80.provider.example",
@@ -1455,13 +1456,14 @@ mod tests {
         assert_eq!(
             names(&sessions),
             (
-                some("host-5.lan.example"),
-                Reverse,
-                some("edge-80.provider.example"),
-                Reverse
+                some("laptop.lan.example"),
+                Forward,
+                some("api.vendor.example"),
+                Forward
             )
         );
-        // 3. The session's own ClientHello names the destination.
+        // 3. The session's own ClientHello names the destination: the same
+        // name, its source raised to the ClientHello.
         let hello = client_hello("api.vendor.example");
         process_parsed_packet(
             tcp_packet(
@@ -1481,24 +1483,25 @@ mod tests {
         assert_eq!(
             names(&sessions),
             (
-                some("host-5.lan.example"),
-                Reverse,
+                some("laptop.lan.example"),
+                Forward,
                 some("api.vendor.example"),
                 SNI
             )
         );
         // 4. The resolver again: the destination keeps its ClientHello name;
-        // the source takes the observed answer's name, with its source.
+        // the source takes the new observed answer's name (same rank), with
+        // its source.
         assert!(resolve(
             &sessions,
-            "laptop.lan.example",
+            "laptop-2.lan.example",
             "cdn.other.example",
             Forward
         ));
         assert_eq!(
             names(&sessions),
             (
-                some("laptop.lan.example"),
+                some("laptop-2.lan.example"),
                 Forward,
                 some("api.vendor.example"),
                 SNI
