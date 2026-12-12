@@ -1,5 +1,5 @@
 use crate::dns::{canonical_dns_name, OwnQueries, OwnQueryKey};
-use crate::sessions::{Protocol, ReverseNameCheck};
+use crate::sessions::{DomainResolutionType, Protocol, ReverseNameCheck};
 use crate::task::TaskHandle;
 use futures::StreamExt;
 use hickory_resolver::config::{
@@ -105,6 +105,9 @@ enum ForwardCheck {
 struct ReverseDnsEntry {
     domain: String,
     inserted_at: Instant,
+    /// The name came from a DNS answer the capture observed
+    /// (`add_dns_resolutions*`), not from a reverse lookup of the address.
+    forward: bool,
     /// For a reverse name, what its forward lookup said.
     forward_check: ForwardCheck,
     /// For a reverse name, the PTR name's ASCII form, lowercased, without
@@ -590,24 +593,26 @@ impl FlodbaddResolver {
                             ip_addr,
                             ptr.display
                         );
-                        // The name is cached at once, as before; its forward
+                        // The name is cached at once, as before, unless a DNS
+                        // answer observed while the lookup ran named the
+                        // address (that name and its source stay); its forward
                         // check, when the resolver makes them, runs apart and
-                        // only adds the measurement.
-                        reverse_dns.insert(
+                        // only adds the measurement, for a name recorded here.
+                        let recorded = Self::record_lookup_result(
+                            &reverse_dns,
                             ip_addr,
-                            ReverseDnsEntry {
-                                domain: ptr.display,
-                                inserted_at: Instant::now(),
-                                forward_check: if forward_checks.is_some() {
-                                    ForwardCheck::Pending
-                                } else {
-                                    ForwardCheck::NotChecked
-                                },
-                                wire_name: Some(ptr.wire.clone()),
+                            ptr.display,
+                            if forward_checks.is_some() {
+                                ForwardCheck::Pending
+                            } else {
+                                ForwardCheck::NotChecked
                             },
+                            Some(ptr.wire.clone()),
                         );
-                        if let Some(forward_checks) = &forward_checks {
-                            Self::queue_forward_check(forward_checks, ip_addr, ptr.wire).await;
+                        if recorded {
+                            if let Some(forward_checks) = &forward_checks {
+                                Self::queue_forward_check(forward_checks, ip_addr, ptr.wire).await;
+                            }
                         }
                         return;
                     }
@@ -633,15 +638,45 @@ impl FlodbaddResolver {
 
         // All resolvers failed
         debug!("All resolvers failed for {}. Marking as Unknown.", ip_addr);
-        reverse_dns.insert(
+        Self::record_lookup_result(
+            &reverse_dns,
             ip_addr,
-            ReverseDnsEntry {
-                domain: "Unknown".to_string(),
-                inserted_at: Instant::now(),
-                forward_check: ForwardCheck::NotReverse,
-                wire_name: None,
-            },
+            "Unknown".to_string(),
+            ForwardCheck::NotReverse,
+            None,
         );
+    }
+
+    /// Records what the reverse lookup of `ip` found ("Unknown" when no
+    /// resolver answered), unless a DNS answer the capture observed named
+    /// the address while the lookup ran: that name and its source stay.
+    /// Whether it recorded it.
+    fn record_lookup_result(
+        reverse_dns: &CustomDashMap<IpAddr, ReverseDnsEntry>,
+        ip: IpAddr,
+        domain: String,
+        forward_check: ForwardCheck,
+        wire_name: Option<String>,
+    ) -> bool {
+        let found = ReverseDnsEntry {
+            domain,
+            inserted_at: Instant::now(),
+            forward: false,
+            forward_check,
+            wire_name,
+        };
+        let mut recorded = true;
+        reverse_dns
+            .entry(ip)
+            .and_modify(|entry| {
+                if entry.forward {
+                    recorded = false;
+                } else {
+                    *entry = found.clone();
+                }
+            })
+            .or_insert(found);
+        recorded
     }
 
     /// Queue the forward check of the reverse name `name` (ASCII,
@@ -806,6 +841,7 @@ impl FlodbaddResolver {
                 if entry.domain == "Resolving" {
                     entry.domain = "Unknown".to_string();
                     entry.inserted_at = Instant::now();
+                    entry.forward = false;
                     marked += 1;
                 }
             }
@@ -994,10 +1030,44 @@ impl FlodbaddResolver {
             ReverseDnsEntry {
                 domain: "Resolving".to_string(),
                 inserted_at: Instant::now(),
+                forward: false,
                 forward_check: ForwardCheck::NotReverse,
                 wire_name: None,
             },
         );
+    }
+
+    /// Records `domain` as the answer of a completed reverse lookup of `ip`
+    /// (tests: no resolver is queried).
+    #[cfg(test)]
+    pub(crate) fn record_reverse_lookup_for_tests(&self, ip: IpAddr, domain: &str) {
+        Self::record_lookup_result(
+            &self.reverse_dns,
+            ip,
+            domain.to_string(),
+            ForwardCheck::NotChecked,
+            None,
+        );
+    }
+
+    /// The name the resolver has for `ip_addr`, with where it came from: an
+    /// observed DNS answer (`Forward`) or a reverse lookup of the address
+    /// (`Reverse`). `None` while the lookup is pending.
+    pub async fn get_resolved_name(
+        &self,
+        ip_addr: &IpAddr,
+    ) -> Option<(String, DomainResolutionType)> {
+        let entry = self.reverse_dns.get(ip_addr)?;
+        let entry = entry.value();
+        if entry.domain == "Resolving" {
+            return None;
+        }
+        let source = if entry.forward {
+            DomainResolutionType::Forward
+        } else {
+            DomainResolutionType::Reverse
+        };
+        Some((entry.domain.clone(), source))
     }
 
     pub async fn get_resolved_ip(&self, ip_addr: &IpAddr) -> Option<String> {
@@ -1034,7 +1104,7 @@ impl FlodbaddResolver {
                         if existing_domain == "Unknown" || existing_domain == "Resolving" {
                             true
                         } else {
-                            if domain != existing_domain.as_str() {
+                            if domain != existing_domain.as_str() || !existing.value().forward {
                                 // For other values (likely from reverse DNS), prefer forward DNS
                                 // but log that we're replacing the value
                                 debug!(
@@ -1060,6 +1130,7 @@ impl FlodbaddResolver {
                         ReverseDnsEntry {
                             domain,
                             inserted_at: now,
+                            forward: true,
                             forward_check: ForwardCheck::NotReverse,
                             wire_name: None,
                         },
@@ -1101,7 +1172,7 @@ impl FlodbaddResolver {
                         if existing_domain == "Unknown" || existing_domain == "Resolving" {
                             true
                         } else {
-                            if domain != existing_domain.as_str() {
+                            if domain != existing_domain.as_str() || !existing.value().forward {
                                 // For other values (likely from reverse DNS), prefer forward DNS
                                 // but log that we're replacing the value
                                 debug!(
@@ -1127,6 +1198,7 @@ impl FlodbaddResolver {
                         ReverseDnsEntry {
                             domain,
                             inserted_at: now,
+                            forward: true,
                             forward_check: ForwardCheck::NotReverse,
                             wire_name: None,
                         },
@@ -1226,6 +1298,7 @@ impl FlodbaddResolver {
             ReverseDnsEntry {
                 domain: name.to_string(),
                 inserted_at: Instant::now(),
+                forward: false,
                 forward_check,
                 wire_name: Some(canonical_dns_name(name)),
             },
@@ -2087,6 +2160,7 @@ mod tests {
         ReverseDnsEntry {
             domain: domain.to_string(),
             inserted_at: Instant::now(),
+            forward: false,
             forward_check,
             wire_name: wire_name.map(str::to_string),
         }
@@ -2516,5 +2590,96 @@ mod tests {
         // The forward resolution should override the reverse resolution
         let final_domain = resolver.get_resolved_ip(&ip_addr).await.unwrap();
         assert_eq!(final_domain, forward_domain);
+    }
+
+    /// A name keeps where it came from: a reverse lookup, or a DNS answer
+    /// the capture observed, also when the answer names what the reverse
+    /// lookup named.
+    #[tokio::test]
+    async fn test_resolved_name_carries_its_source() {
+        let resolver = FlodbaddResolver::new();
+        let ptr_named = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
+        let same_name = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11));
+        let pending = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 12));
+        for (ip, domain) in [
+            (ptr_named, "host-10.reverse.example.net"),
+            (same_name, "api.example.com"),
+            (pending, "Resolving"),
+        ] {
+            resolver.reverse_dns.insert(
+                ip,
+                ReverseDnsEntry {
+                    domain: domain.to_string(),
+                    inserted_at: Instant::now(),
+                    forward: false,
+                    forward_check: ForwardCheck::NotChecked,
+                    wire_name: None,
+                },
+            );
+        }
+        assert_eq!(
+            resolver.get_resolved_name(&ptr_named).await,
+            Some((
+                "host-10.reverse.example.net".to_string(),
+                DomainResolutionType::Reverse
+            ))
+        );
+        assert_eq!(resolver.get_resolved_name(&pending).await, None);
+
+        let answers = Arc::new(CustomDashMap::new("dns_resolutions"));
+        answers.insert(same_name, "api.example.com".to_string());
+        assert_eq!(resolver.add_dns_resolutions_custom(&answers), 1);
+        assert_eq!(
+            resolver.get_resolved_name(&same_name).await,
+            Some(("api.example.com".to_string(), DomainResolutionType::Forward))
+        );
+        // Unchanged afterwards: nothing more to record.
+        assert_eq!(resolver.add_dns_resolutions_custom(&answers), 0);
+
+        let answers = CustomDashMap::new("dns_resolutions");
+        answers.insert(ptr_named, "storage.example.com".to_string());
+        assert_eq!(resolver.add_dns_resolutions(&answers), 1);
+        assert_eq!(
+            resolver.get_resolved_name(&ptr_named).await,
+            Some((
+                "storage.example.com".to_string(),
+                DomainResolutionType::Forward
+            ))
+        );
+
+        // A reverse lookup that completes after the DNS answer, or fails,
+        // leaves the answer and its source.
+        for found in ["host-10.reverse.example.net", "Unknown"] {
+            FlodbaddResolver::record_lookup_result(
+                &resolver.reverse_dns,
+                ptr_named,
+                found.to_string(),
+                ForwardCheck::NotChecked,
+                None,
+            );
+            assert_eq!(
+                resolver.get_resolved_name(&ptr_named).await,
+                Some((
+                    "storage.example.com".to_string(),
+                    DomainResolutionType::Forward
+                ))
+            );
+        }
+        // Without a DNS answer, the lookup's result is recorded.
+        let fresh = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 13));
+        FlodbaddResolver::record_lookup_result(
+            &resolver.reverse_dns,
+            fresh,
+            "host-13.reverse.example.net".to_string(),
+            ForwardCheck::NotChecked,
+            None,
+        );
+        assert_eq!(
+            resolver.get_resolved_name(&fresh).await,
+            Some((
+                "host-13.reverse.example.net".to_string(),
+                DomainResolutionType::Reverse
+            ))
+        );
     }
 }

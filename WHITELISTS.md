@@ -173,13 +173,24 @@ conforms nothing.
    name.
 4. **Addresses**: an endpoint with addresses and no domain matches by
    address, except a named destination on shared infrastructure (an AS owner
-   that is a CDN or a cloud front end, `is_shared_infrastructure_owner`):
-   many sites answer on those addresses, so only a domain entry identifies
-   one of them.
+   that is a CDN or a cloud front end, `is_shared_infrastructure_owner`; the
+   owner keywords are published data, see
+   [Shared infrastructure owners](#shared-infrastructure-owners)): many sites
+   answer on those addresses, so only a domain entry identifies one of them.
 5. **Networks**: an endpoint with neither domain nor address matches on its
    AS fields (`as_number`, `as_owner`, `as_country`).
 6. **`unresolved_only: true`** restricts an endpoint to sessions without a
-   name.
+   name. For such an endpoint, a name the destination got only from a
+   reverse lookup of its address (`DomainResolutionType::Reverse`) is no
+   name: the lookup is answered after the connection opened, and the session
+   would otherwise conform before the answer and not after. An observed DNS
+   answer or the session's own ClientHello makes the name count again
+   (`SessionInfo::record_resolved_names`). The resolver's copy of an observed
+   DNS answer keeps that source, and a reverse lookup that completes later
+   does not replace it (`FlodbaddResolver::get_resolved_name`); on the
+   session, a reverse-lookup name never replaces a name from a DNS answer or
+   a ClientHello, whatever the resolver answers later. Every other
+   endpoint reads a reverse-lookup name as a name.
 
 Evaluation covers egress sessions only (`is_egress_session`).
 
@@ -293,20 +304,30 @@ one entry. The learning paths call it after factorizing:
 - **Families already learned** are read again under the policy in force: a
   learned family it would not form (no family at its label, or `<chars>`
   where only digits may vary) is dropped
-  (`Whitelists::drop_disallowed_families`). `Whitelists::augment_with_sessions`
-  drops it before matching the sessions, so the names of it the run meets do
-  not conform and are learned again under the policy, in the same run, and
-  reported as new. A dropped family whose names the run does not meet is
-  only removed: nothing is reported new for it, so a caller that counts runs
-  without change compares the endpoints it stored with the result. A family a
-  person wrote is kept, and without a policy no family is dropped. A list that
-  is only enforced is never augmented: a narrower policy reaches it when it is
-  learned again. `FlodbaddCapture::augment_custom_whitelists*` learns from the
-  live list's exceptions instead: there a dropped family's names still
-  conform to the live list in the dropping run, so they are not learned in
-  it; they come back as exceptions and are learned one run later. Its
-  percentage of changes is read against the live list and counts no
-  removal.
+  (`Whitelists::drop_disallowed_families`). Both augments,
+  `Whitelists::augment_with_sessions` and
+  `FlodbaddCapture::augment_custom_whitelists*`, drop it before matching the
+  sessions, in one shared step, so the names of it the run meets do not
+  conform and are learned again under the policy, in the same run, and
+  reported as new (in `added`, and in the capture's percentage of changes,
+  which is read against the loaded list as the policy reads it). A dropped
+  family whose names the run does not meet is only removed: nothing is
+  reported new for it, so a caller that counts runs without change compares
+  the endpoints it stored with the result. A family a person wrote is kept,
+  and without a policy no family is dropped. A list that is only enforced is
+  never augmented: a narrower policy reaches it when it is learned again. The
+  capture's augment matches every egress session the capture holds, those its
+  own evaluation has not reached yet included, not only the live list's
+  exceptions, against the whitelist it enforces; none while it enforces none
+  (an empty name with the built-in lists loaded). It copies the egress
+  sessions first and matches the copies, as the evaluation does, so no part
+  of the session map stays locked while they are matched. Its result keeps
+  every entry of the loaded `custom_whitelist` that differs in what it allows
+  (the deduplication of `Whitelists::merge_custom_whitelists`: entries a person
+  wrote with other names, addresses or ports are all kept) and, when the
+  loaded list is a custom one, its other whitelists as they are, so a parent
+  `custom_whitelist` extends is still defined; the percentage of changes
+  counts the entries of `custom_whitelist` only.
 - **The family entry** keeps the members' ports and protocol, the union of
   their stand-in addresses, the AS fields they all agree on, and a description
   naming the pattern and its member count (`Learned family <pattern> from <n>
@@ -525,6 +546,35 @@ pub async fn set_custom_whitelists(whitelist_json: &str) -> Result<(), anyhow::E
 While a custom whitelist is loaded, `update` is skipped unless forced
 (`UpdateStatus::SkippedCustom`).
 
+### Shared infrastructure owners
+
+The AS owner keywords that mark shared infrastructure (matching rule 4, and
+the learner's choice not to keep an address there) are a published model of
+their own, `shared-infrastructure-db.json`, with its embedded snapshot in
+`shared_infrastructure_db.rs` (`SharedInfrastructureJSON`,
+`shared_infrastructure_owners`):
+
+- The list in force is the one the model holds, from the model's start: the
+  first reader of the keywords starts the model, which starts from its
+  verified kept copy when the process keeps one that passes its checks, and
+  puts that list in force at once, before any update attempt.
+- `update_shared_infrastructure` fetches it. The capture's hourly model
+  refresh calls it whatever whitelist is loaded, a custom one included: the
+  keywords say which owners are shared, not what a list allows. A change of
+  the list re-evaluates every session (`NEED_FULL_RECOMPUTE_WHITELIST`) and
+  moves `WHITELIST_REVISION`. Two refreshes on two threads never leave an
+  older list in force: one replaces the list in force only if nothing
+  replaced it since it began, and otherwise reads the model again.
+- The list is read strictly (`shared_infrastructure_from_published_json`):
+  each entry is a non-empty lowercase printable ASCII keyword without leading
+  or trailing spaces, and the list is not empty. A file with one entry that
+  is not, or without one of its fields, is refused whole and the list in
+  force stays. Skipping an entry would treat that provider's addresses as
+  identifying a destination.
+- The keywords are not a field of `whitelists-db.json`: `WhitelistsJSON`
+  refuses unknown fields, and so does every released build, which would then
+  refuse the whole whitelist file.
+
 ## Usage Examples
 
 ### Capture Integration
@@ -690,6 +740,8 @@ println!("Match result: {}", result);
 - `set_custom_whitelists()` - Load custom whitelist
 - `reset_to_default()` - Revert to embedded defaults
 - `update()` - Fetch updates from cloud source
+- `update_shared_infrastructure()` - Fetch the shared-infrastructure owner keywords
+- `shared_infrastructure_owners()` - The owner keywords in force
 
 ---
 

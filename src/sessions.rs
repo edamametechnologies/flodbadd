@@ -368,9 +368,11 @@ impl DomainResolutionType {
 
 /// Record one resolved name for one side of a session: the name and the
 /// source it came from are written together. A different name replaces the
-/// current one, with its own source. The same name from a better-ranked
-/// source raises the source. `Unknown` and `Resolving` are not names.
-/// Returns whether anything changed.
+/// current one, with its own source, when its source ranks the same or
+/// higher ([`DomainResolutionType::source_rank`]): a reverse lookup never
+/// replaces a name from an observed DNS answer or a ClientHello. The same
+/// name from a better-ranked source raises the source. `Unknown` and
+/// `Resolving` are not names. Returns whether anything changed.
 fn record_resolved_name(
     name: &mut Option<String>,
     source: &mut DomainResolutionType,
@@ -383,6 +385,9 @@ fn record_resolved_name(
         return false;
     }
     if name.as_deref() != Some(resolved_name.as_str()) {
+        if name.is_some() && resolved_source.source_rank() < source.source_rank() {
+            return false;
+        }
         *name = Some(resolved_name);
         *source = resolved_source;
         return true;
@@ -1453,26 +1458,76 @@ mod tests {
         }
     }
 
-    /// A later name replaces an earlier one, and carries its own source,
-    /// never the earlier name's: an observed DNS answer, then a reverse
-    /// lookup that names the address otherwise.
+    /// A later name from a source ranked the same or higher replaces an
+    /// earlier one, and carries its own source, never the earlier name's: a
+    /// reverse lookup, then an observed DNS answer that names the address
+    /// otherwise, then another DNS answer.
     #[test]
     fn test_a_replacing_name_carries_its_own_source() {
         use DomainResolutionType::*;
         let mut info = SessionInfo::default();
         info.record_resolved_names(
-            resolved("api.vendor.example", Forward),
-            resolved("cdn.vendor.example", Forward),
+            resolved("host-1.provider.example", Reverse),
+            resolved("edge-2.provider.example", Reverse),
             Utc::now(),
         );
-        assert!(info.record_resolved_names(
+        for (src, dst) in [
+            ("api.vendor.example", "cdn.vendor.example"),
+            ("api2.vendor.example", "cdn2.vendor.example"),
+        ] {
+            assert!(info.record_resolved_names(
+                resolved(src, Forward),
+                resolved(dst, Forward),
+                Utc::now(),
+            ));
+            assert_eq!(info.src_domain.as_deref(), Some(src));
+            assert_eq!(info.src_domain_type, Forward);
+            assert_eq!(info.dst_domain.as_deref(), Some(dst));
+            assert_eq!(info.dst_domain_type, Forward);
+        }
+    }
+
+    /// A name from a lower-ranked source never replaces a name from a
+    /// higher-ranked one: a reverse lookup that names the address otherwise
+    /// (after the DNS answer was evicted from the resolver's caches) leaves
+    /// the DNS answer's name and source.
+    #[test]
+    fn test_a_lower_ranked_name_does_not_replace_a_higher_ranked_one() {
+        use DomainResolutionType::*;
+        let mut info = SessionInfo::default();
+        info.record_resolved_names(
+            resolved("api.vendor.example", Forward),
+            resolved("files.vendor.example", Forward),
+            Utc::now(),
+        );
+        assert!(!info.record_resolved_names(
             resolved("host-1.provider.example", Reverse),
             resolved("edge-2.provider.example", Reverse),
             Utc::now(),
         ));
-        assert_eq!(info.src_domain.as_deref(), Some("host-1.provider.example"));
-        assert_eq!(info.src_domain_type, Reverse);
-        assert_eq!(info.dst_domain.as_deref(), Some("edge-2.provider.example"));
+        assert_eq!(info.src_domain.as_deref(), Some("api.vendor.example"));
+        assert_eq!(info.src_domain_type, Forward);
+        assert_eq!(info.dst_domain.as_deref(), Some("files.vendor.example"));
+        assert_eq!(info.dst_domain_type, Forward);
+        // A name recorded without a source is replaced by any source.
+        let mut info = SessionInfo::default();
+        info.dst_domain = Some("old.example".to_string());
+        assert!(info.record_resolved_names(
+            Option::None,
+            resolved("host-3.provider.example", Reverse),
+            Utc::now()
+        ));
+        assert_eq!(info.dst_domain.as_deref(), Some("host-3.provider.example"));
+        assert_eq!(info.dst_domain_type, Reverse);
+        // A source left without its name holds no name back.
+        let mut info = SessionInfo::default();
+        info.dst_domain_type = Forward;
+        assert!(info.record_resolved_names(
+            Option::None,
+            resolved("host-3.provider.example", Reverse),
+            Utc::now()
+        ));
+        assert_eq!(info.dst_domain.as_deref(), Some("host-3.provider.example"));
         assert_eq!(info.dst_domain_type, Reverse);
     }
 
@@ -1540,8 +1595,8 @@ mod tests {
         info.dst_domain = Some("api.vendor.example".to_string());
         info.dst_domain_type = SNI;
         for (client, source) in [
-            ("client.example", Forward),
             ("host-4.provider.example", Reverse),
+            ("client.example", Forward),
         ] {
             info.record_resolved_names(
                 resolved(client, source),
@@ -1559,8 +1614,8 @@ mod tests {
                 resolved(placeholder, Forward),
                 Utc::now(),
             ));
-            assert_eq!(info.src_domain.as_deref(), Some("host-4.provider.example"));
-            assert_eq!(info.src_domain_type, Reverse);
+            assert_eq!(info.src_domain.as_deref(), Some("client.example"));
+            assert_eq!(info.src_domain_type, Forward);
         }
     }
 

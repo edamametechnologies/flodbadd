@@ -1,7 +1,11 @@
 use crate::dns_patterns::is_reverse_dns_pattern;
-use crate::sessions::{NameConfirmation, Session, SessionInfo, WhitelistState};
+use crate::sessions::{
+    DomainResolutionType, NameConfirmation, Session, SessionInfo, WhitelistState,
+};
+use crate::shared_infrastructure_db::shared_infrastructure_json;
 use crate::whitelists_db::whitelists_json;
 use anyhow::{anyhow, Context, Result};
+use arc_swap::ArcSwap;
 use chrono;
 use chrono::{DateTime, Utc};
 use dashmap::DashSet;
@@ -36,40 +40,227 @@ const WHITELISTS_FILE_NAME: &str = "whitelists-db.json";
 /// loaded under.
 pub const CUSTOM_WHITELIST_NAME: &str = "custom_whitelist";
 
-/// AS owners whose addresses are shared by many tenants: CDNs and the cloud
-/// front ends (object storage, load balancers, edge caches). An address there
-/// names the provider, not the destination: gist.githubusercontent.com and
+/// File name of the published shared-infrastructure owners.
+const SHARED_INFRASTRUCTURE_FILE_NAME: &str = "shared-infrastructure-db.json";
+
+/// The published shared-infrastructure owners
+/// (`shared-infrastructure-db.json`): keywords of the AS owners whose
+/// addresses are shared by many tenants, CDNs and the cloud front ends (object
+/// storage, load balancers, edge caches). An address there names the
+/// provider, not the destination: gist.githubusercontent.com and
 /// raw.githubusercontent.com answer on the same Fastly addresses, and any
 /// customer's S3 bucket, Azure storage account or Cloudflare site sits behind
-/// the provider's front-end addresses. Matched case-insensitively as a
-/// substring of the MaxMind AS owner.
-const SHARED_INFRASTRUCTURE_OWNERS: &[&str] = &[
-    "akamai",
-    "amazon",
-    "aws",
-    "azure",
-    "cdn",
-    "cloudflare",
-    "cloudfront",
-    "edgecast",
-    "fastly",
-    "google",
-    "highwinds",
-    "imperva",
-    "incapsula",
-    "limelight",
-    "microsoft",
-    "stackpath",
-];
+/// the provider's front-end addresses. Every whitelist reads them, a custom
+/// one included (see [`is_shared_infrastructure_owner`]).
+///
+/// A file of its own rather than a field of `whitelists-db.json`:
+/// [`WhitelistsJSON`] refuses unknown fields, in this build and in every
+/// earlier one, so a new field there would make the builds that do not know
+/// it refuse every later update of the lists. This struct reads past the
+/// fields it does not know, so the published file can gain one; no field has
+/// a default, the published file carries them all.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct SharedInfrastructureJSON {
+    pub date: String,
+    pub signature: String,
+    /// Owner keywords, each matched case-insensitively as a substring of the
+    /// AS owner (MaxMind's organization name); see
+    /// [`shared_infrastructure_from_published_json`].
+    pub shared_infrastructure_owners: Vec<String>,
+}
 
-/// Whether an AS owner runs shared infrastructure (see
-/// [`SHARED_INFRASTRUCTURE_OWNERS`]): an address in it does not identify a
+impl CloudSignature for SharedInfrastructureJSON {
+    fn get_signature(&self) -> String {
+        self.signature.clone()
+    }
+    fn set_signature(&mut self, signature: String) {
+        self.signature = signature;
+    }
+}
+
+/// Parses a published `shared-infrastructure-db.json` the way every client
+/// path reads it: the embedded snapshot, a kept copy, a download. The list is
+/// a guard (an entry keeps an address entry from covering a named destination
+/// on that owner's network), so it is read strictly: an empty list (a list
+/// that was not read, never a fact that nothing is shared) or one entry that
+/// is not an owner keyword refuses the file, and the model keeps the list it
+/// holds. An owner keyword is a non-empty string of printable ASCII
+/// characters, none of them an uppercase letter, with no space at either end:
+/// the matcher lowercases the owner, so an uppercase or padded keyword would
+/// match nothing.
+pub fn shared_infrastructure_from_published_json(data: &str) -> Result<SharedInfrastructureJSON> {
+    let parsed: SharedInfrastructureJSON = serde_json::from_str(data)
+        .with_context(|| "Failed to parse the shared-infrastructure owners")?;
+    if parsed.shared_infrastructure_owners.is_empty() {
+        return Err(anyhow!("the shared-infrastructure owner list is empty"));
+    }
+    if let Some(index) = parsed
+        .shared_infrastructure_owners
+        .iter()
+        .position(|entry| !is_owner_keyword(entry))
+    {
+        return Err(anyhow!(
+            "shared_infrastructure_owners[{}] is not an owner keyword (printable ASCII, no uppercase letter, no space at either end)",
+            index
+        ));
+    }
+    Ok(parsed)
+}
+
+/// See [`shared_infrastructure_from_published_json`].
+fn is_owner_keyword(entry: &str) -> bool {
+    !entry.is_empty()
+        && !entry.starts_with(' ')
+        && !entry.ends_with(' ')
+        && entry
+            .bytes()
+            .all(|b| (0x20..=0x7e).contains(&b) && !b.is_ascii_uppercase())
+}
+
+lazy_static! {
+    static ref SHARED_INFRASTRUCTURE: CloudModel<SharedInfrastructureJSON> = {
+        match CloudModel::initialize(
+            SHARED_INFRASTRUCTURE_FILE_NAME.to_string(),
+            &shared_infrastructure_json(),
+            shared_infrastructure_from_published_json,
+        ) {
+            Ok(model) => {
+                // The list this model starts from (its verified kept copy,
+                // when the process keeps one that passes its checks) is in
+                // force from its start, not only after its first update.
+                put_in_force_at_start(&model);
+                model
+            }
+            Err(e) => {
+                eprintln!(
+                    "FATAL: Failed to initialize CloudModel for the shared-infrastructure owners: {:?}",
+                    e
+                );
+                panic!(
+                    "Failed to initialize CloudModel for the shared-infrastructure owners: {:?}",
+                    e
+                );
+            }
+        }
+    };
+
+    /// The owners the matcher and the learner read, synchronously, through
+    /// [`owners_in_force`]: those of the list the model holds, put in force
+    /// at the model's start ([`put_in_force_at_start`]) and after each update
+    /// attempt ([`update_shared_infrastructure`]). It holds the embedded
+    /// snapshot's only until the model starts, which the first reader makes
+    /// happen. The embedded snapshot parses, as the model's own start
+    /// requires (a test holds it to that).
+    static ref SHARED_INFRASTRUCTURE_OWNERS: ArcSwap<Vec<String>> = ArcSwap::from_pointee(
+        shared_infrastructure_from_published_json(&shared_infrastructure_json())
+            .expect("the embedded shared-infrastructure owners parse")
+            .shared_infrastructure_owners
+    );
+}
+
+/// Puts the list `model` starts from in force for the matcher and the
+/// learner. At the model's start nothing else holds the model, so the read
+/// does not wait and cannot be refused; were it refused, the list in force
+/// would stay until the first update attempt. `try_read` answers an `Option`
+/// in undeadlock's instrumented builds and a `Result` in its pass-through
+/// builds: both yield the guard as an iterator.
+fn put_in_force_at_start(model: &CloudModel<SharedInfrastructureJSON>) {
+    if let Some(data) = model.data.try_read().into_iter().next() {
+        SHARED_INFRASTRUCTURE_OWNERS.store(Arc::new(data.shared_infrastructure_owners.clone()));
+    }
+}
+
+/// The owners in force, read after the model has started: the first reader
+/// starts it, and its start puts the list it starts from in force.
+fn owners_in_force() -> arc_swap::Guard<Arc<Vec<String>>> {
+    lazy_static::initialize(&SHARED_INFRASTRUCTURE);
+    SHARED_INFRASTRUCTURE_OWNERS.load()
+}
+
+/// The published shared-infrastructure owners in force (see
+/// [`SharedInfrastructureJSON`]).
+pub fn shared_infrastructure_owners() -> Vec<String> {
+    Vec::clone(&owners_in_force())
+}
+
+/// Whether an AS owner runs shared infrastructure: its lowercase form
+/// contains one of the published shared-infrastructure owners in force
+/// ([`shared_infrastructure_owners`]). An address in it does not identify a
 /// destination, only a domain does.
 pub fn is_shared_infrastructure_owner(owner: &str) -> bool {
     let owner_lower = owner.to_lowercase();
-    SHARED_INFRASTRUCTURE_OWNERS
+    owners_in_force()
         .iter()
-        .any(|provider| owner_lower.contains(provider))
+        .any(|keyword| owner_lower.contains(keyword.as_str()))
+}
+
+/// Updates the published shared-infrastructure owners from `branch`. Every
+/// whitelist reads them, a custom one included, so the capture runs this
+/// whatever list it has loaded. Whatever the outcome, the matcher and the
+/// learner then read the list the model holds (a failed download leaves the
+/// one in force); when that list changed, the capture evaluates every session
+/// against its whitelist again.
+pub async fn update_shared_infrastructure(branch: &str, force: bool) -> Result<UpdateStatus> {
+    info!("Starting shared-infrastructure owners update from backend");
+
+    let result = SHARED_INFRASTRUCTURE
+        .update(branch, force, shared_infrastructure_from_published_json)
+        .await;
+
+    put_in_force(|| async {
+        SHARED_INFRASTRUCTURE
+            .data
+            .read()
+            .await
+            .shared_infrastructure_owners
+            .clone()
+    })
+    .await;
+
+    let status = result?;
+    match status {
+        UpdateStatus::Updated => info!("Shared-infrastructure owners were successfully updated."),
+        UpdateStatus::NotUpdated => info!("Shared-infrastructure owners are already up to date."),
+        UpdateStatus::FormatError => {
+            warn!("There was a format error in the shared-infrastructure owners data.")
+        }
+        UpdateStatus::SkippedCustom => {
+            info!("Shared-infrastructure owners update skipped because custom data is in use.")
+        }
+    }
+    Ok(status)
+}
+
+/// Puts the list `read_held` reads from the model in force, and asks for
+/// every session to be evaluated again when it differs from the list in
+/// force; returns whether it did. The core's update task and the capture's
+/// refresh run on their own threads: the list in force is replaced only if
+/// no other refresh replaced it since this one began (`compare_and_swap`),
+/// and otherwise the model is read again. Each refresh reads the model after
+/// it saw the list in force, so a refresh that read the model before another
+/// one put a later list in force reads it again, and the list left in force
+/// is the model's as the last refresh read it, never an earlier read's.
+async fn put_in_force<F, Fut>(mut read_held: F) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Vec<String>>,
+{
+    loop {
+        let before = SHARED_INFRASTRUCTURE_OWNERS.load_full();
+        let held = read_held().await;
+        if *before == held {
+            return false;
+        }
+        let replaced = {
+            let previous = SHARED_INFRASTRUCTURE_OWNERS.compare_and_swap(&before, Arc::new(held));
+            Arc::ptr_eq(&before, &previous)
+        };
+        if replaced {
+            NEED_FULL_RECOMPUTE_WHITELIST.store(true, Ordering::SeqCst);
+            WHITELIST_REVISION.fetch_add(1, Ordering::SeqCst);
+            return true;
+        }
+    }
 }
 
 /// Whether a session's destination name identifies what was contacted: a
@@ -655,6 +846,12 @@ pub struct WhitelistInfo {
     pub endpoints: Vec<WhitelistEndpoint>,
 }
 
+/// A whitelist file: the published `whitelists-db.json` and every custom
+/// whitelist. Unknown fields are refused here, as in every earlier build, so
+/// a field added to the published file would make the builds that do not
+/// know it refuse every later update of the lists: data the matcher needs
+/// besides the lists is published in a file of its own
+/// ([`SharedInfrastructureJSON`]).
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(deny_unknown_fields)] // Enforce no unknown fields
 pub struct WhitelistsJSON {
@@ -1122,23 +1319,14 @@ impl Whitelists {
         // not form is dropped before the sessions are matched, so this run's
         // sessions under it do not conform, are learned under the policy and
         // are reported in `added`.
-        let mut kept = base.clone();
-        for info in kept
-            .whitelists
-            .iter_mut()
-            .filter(|info| info.name == CUSTOM_WHITELIST_NAME)
-        {
-            *info = Whitelists::drop_disallowed_families(info, ownership);
-        }
-        let base_model = Whitelists::new_from_json(kept.clone());
-        let mut evaluated = 0usize;
-        let mut non_conforming: Vec<SessionInfo> = Vec::new();
-        for session in sessions.iter().filter(|s| is_egress_session(s)) {
-            evaluated += 1;
-            if !base_model.match_session(CUSTOM_WHITELIST_NAME, session).0 {
-                non_conforming.push(session.clone());
-            }
-        }
+        let read = ReadUnderPolicy::new(base, CUSTOM_WHITELIST_NAME, ownership);
+        let evaluated = sessions.iter().filter(|s| is_egress_session(s)).count();
+        let non_conforming: Vec<SessionInfo> = sessions
+            .iter()
+            .filter(|s| !read.covers(s))
+            .cloned()
+            .collect();
+        let kept = read.kept;
 
         let learned = Whitelists::new_from_sessions(&non_conforming);
         let learned_endpoints = learned
@@ -1197,56 +1385,6 @@ impl Whitelists {
         let b: WhitelistsJSON =
             serde_json::from_str(json_b).context("Failed to parse second whitelist JSON")?;
 
-        // Helper to fingerprint an endpoint for deduplication
-        fn fingerprint(ep: &WhitelistEndpoint) -> String {
-            // Normalize ports and ips to stable JSON for hashing/dedup
-            let mut obj = serde_json::json!({
-                "domain": ep.domain,
-                "domains": ep.domains,
-                "ip": ep.ip,
-                "port": ep.port,
-                "protocol": ep.protocol,
-                "as_number": ep.as_number,
-                "as_country": ep.as_country,
-                "as_owner": ep.as_owner,
-                "process": ep.process,
-                "unresolved_only": ep.is_unresolved_only(),
-            });
-            if let Some(domains) = &ep.domains {
-                let mut d = domains.clone();
-                d.sort();
-                obj["domains"] = serde_json::Value::Array(
-                    d.into_iter()
-                        .map(|s| serde_json::Value::String(s))
-                        .collect(),
-                );
-            }
-            if let Some(ports) = &ep.ports {
-                let mut ports_norm: Vec<serde_json::Value> = ports
-                    .iter()
-                    .map(|p| match p {
-                        PortSpec::Single(v) => serde_json::json!({"single": v}),
-                        PortSpec::Range { start, end } => {
-                            serde_json::json!({"start": start, "end": end})
-                        }
-                    })
-                    .collect();
-                ports_norm.sort_by(|a, b| a.to_string().cmp(&b.to_string()));
-                obj["ports"] = serde_json::Value::Array(ports_norm);
-            }
-            if let Some(ips) = &ep.ips {
-                let mut ips_norm = ips.clone();
-                ips_norm.sort();
-                obj["ips"] = serde_json::Value::Array(
-                    ips_norm
-                        .into_iter()
-                        .map(|s| serde_json::Value::String(s))
-                        .collect(),
-                );
-            }
-            obj.to_string()
-        }
-
         // Build a map name -> WhitelistInfo (merged)
         let mut merged: std::collections::HashMap<String, WhitelistInfo> =
             std::collections::HashMap::new();
@@ -1279,7 +1417,8 @@ impl Whitelists {
         // Deduplicate endpoints per whitelist
         for info in merged.values_mut() {
             let mut seen = std::collections::HashSet::new();
-            info.endpoints.retain(|ep| seen.insert(fingerprint(ep)));
+            info.endpoints
+                .retain(|ep| seen.insert(endpoint_fingerprint(ep)));
         }
 
         // Assemble output JSON using metadata from first blob
@@ -2304,6 +2443,58 @@ fn family_endpoint(
     }
 }
 
+/// A whitelist read under the policy in force, the learning paths' first
+/// step ([`Whitelists::augment_with_sessions`] and the capture's augment):
+/// a learned family of `custom_whitelist` that the policy would not form is
+/// dropped ([`Whitelists::drop_disallowed_families`]), and sessions are then
+/// matched against the whitelist `whitelist_name` of what is left (with its
+/// `extends` chain). A session under a dropped family therefore does not
+/// conform, and the run that drops the family learns its names under the
+/// policy. A whitelist that is not defined conforms nothing.
+pub(crate) struct ReadUnderPolicy {
+    /// `base` without the learned families of `custom_whitelist` the policy
+    /// in force would not form.
+    pub(crate) kept: WhitelistsJSON,
+    whitelist_name: String,
+    /// The endpoints of `whitelist_name` in `kept`, flattened once for every
+    /// session (see [`Whitelists::match_session`]).
+    endpoints: Result<Vec<WhitelistEndpoint>>,
+}
+
+impl ReadUnderPolicy {
+    pub(crate) fn new(
+        base: &WhitelistsJSON,
+        whitelist_name: &str,
+        ownership: Option<&HostOwnership>,
+    ) -> Self {
+        let mut kept = base.clone();
+        for info in kept
+            .whitelists
+            .iter_mut()
+            .filter(|info| info.name == CUSTOM_WHITELIST_NAME)
+        {
+            *info = Whitelists::drop_disallowed_families(info, ownership);
+        }
+        let endpoints = Whitelists::new_from_json(kept.clone())
+            .get_all_endpoints(whitelist_name, &mut HashSet::new());
+        ReadUnderPolicy {
+            kept,
+            whitelist_name: whitelist_name.to_string(),
+            endpoints,
+        }
+    }
+
+    /// Whether the whitelist read under the policy covers `session`: a
+    /// session that is not egress is not judged ([`is_egress_session`]), an
+    /// egress session is covered when it conforms.
+    pub(crate) fn covers(&self, session: &SessionInfo) -> bool {
+        !is_egress_session(session)
+            || self.endpoints.as_ref().map_or(false, |endpoints| {
+                match_endpoints(&self.whitelist_name, endpoints, &SessionFields::of(session)).0
+            })
+    }
+}
+
 /// Result of [`Whitelists::augment_with_sessions`].
 #[derive(Debug, Clone)]
 pub struct AugmentOutcome {
@@ -2318,6 +2509,59 @@ pub struct AugmentOutcome {
     /// Egress sessions that did not conform to the base whitelist, read under
     /// the policy in force.
     pub non_conforming: usize,
+}
+
+/// A key of everything in `ep` that changes what it allows: its names,
+/// addresses and ports (lists in a stable order), protocol, AS fields,
+/// process and whether it covers unnamed sessions only. Two entries with the
+/// same key allow the same sessions; the description is not part of it.
+pub(crate) fn endpoint_fingerprint(ep: &WhitelistEndpoint) -> String {
+    // Normalize ports and ips to stable JSON for hashing/dedup
+    let mut obj = serde_json::json!({
+        "domain": ep.domain,
+        "domains": ep.domains,
+        "ip": ep.ip,
+        "port": ep.port,
+        "protocol": ep.protocol,
+        "as_number": ep.as_number,
+        "as_country": ep.as_country,
+        "as_owner": ep.as_owner,
+        "process": ep.process,
+        "unresolved_only": ep.is_unresolved_only(),
+    });
+    if let Some(domains) = &ep.domains {
+        let mut d = domains.clone();
+        d.sort();
+        obj["domains"] = serde_json::Value::Array(
+            d.into_iter()
+                .map(|s| serde_json::Value::String(s))
+                .collect(),
+        );
+    }
+    if let Some(ports) = &ep.ports {
+        let mut ports_norm: Vec<serde_json::Value> = ports
+            .iter()
+            .map(|p| match p {
+                PortSpec::Single(v) => serde_json::json!({"single": v}),
+                PortSpec::Range { start, end } => {
+                    serde_json::json!({"start": start, "end": end})
+                }
+            })
+            .collect();
+        ports_norm.sort_by(|a, b| a.to_string().cmp(&b.to_string()));
+        obj["ports"] = serde_json::Value::Array(ports_norm);
+    }
+    if let Some(ips) = &ep.ips {
+        let mut ips_norm = ips.clone();
+        ips_norm.sort();
+        obj["ips"] = serde_json::Value::Array(
+            ips_norm
+                .into_iter()
+                .map(|s| serde_json::Value::String(s))
+                .collect(),
+        );
+    }
+    obj.to_string()
 }
 
 /// Parse and check a custom whitelist JSON before anything is loaded: it
@@ -2347,9 +2591,19 @@ pub fn parse_custom_whitelists(whitelist_json: &str) -> Result<WhitelistsJSON> {
     Ok(parsed)
 }
 
+/// Whether a destination's name, with this source, came only from a reverse
+/// lookup of its address: no observed DNS answer and no TLS ClientHello
+/// named it. The one place the capture path and [`SessionFields::of`] decide
+/// it ([`endpoint_matches_fields`]).
+fn name_from_reverse_lookup_only(source: DomainResolutionType) -> bool {
+    source == DomainResolutionType::Reverse
+}
+
 /// The session attributes an endpoint is matched on.
 struct SessionFields<'a> {
     domain: Option<&'a str>,
+    /// See [`name_from_reverse_lookup_only`].
+    domain_from_reverse_lookup: bool,
     ip: String,
     port: u16,
     protocol: String,
@@ -2363,6 +2617,7 @@ impl<'a> SessionFields<'a> {
     fn of(session: &'a SessionInfo) -> Self {
         SessionFields {
             domain: session.dst_domain.as_deref(),
+            domain_from_reverse_lookup: name_from_reverse_lookup_only(session.dst_domain_type),
             ip: session.session.dst_ip.to_string(),
             port: session.session.dst_port,
             protocol: session.session.protocol.to_string(),
@@ -2488,17 +2743,7 @@ fn match_endpoints_with_basis(
         );
     }
     for endpoint in endpoints {
-        let (matches, _reason) = endpoint_matches_with_reason(
-            fields.domain,
-            Some(fields.ip.as_str()),
-            fields.port,
-            &fields.protocol,
-            fields.as_number,
-            fields.as_country,
-            fields.as_owner,
-            fields.process,
-            endpoint,
-        );
+        let (matches, _reason) = endpoint_matches_fields(fields, endpoint);
         if matches {
             return (
                 true,
@@ -2582,6 +2827,8 @@ pub async fn whitelist_names() -> Vec<String> {
 }
 
 /// Checks if a given session is in the specified whitelist.
+/// `session_domain_source` is where the destination's name came from
+/// (`SessionInfo::dst_domain_type`); see [`endpoint_matches_fields`].
 /// Returns a tuple (bool, Option<String>) where:
 /// - The boolean indicates whether the session is in the whitelist
 /// - If false, the Option<String> contains a reason why the session didn't match
@@ -2595,6 +2842,7 @@ pub async fn is_session_in_whitelist(
     as_country: Option<&str>,
     as_owner: Option<&str>,
     process: Option<&str>,
+    session_domain_source: DomainResolutionType,
 ) -> (bool, Option<String>) {
     trace!(
         "Checking if domain: {:?}, ip: {:?}, port: {} ({}) is in whitelist {} with ASN {:?}, Country {:?}, Owner {:?}, L7 Process {:?}",
@@ -2674,6 +2922,7 @@ pub async fn is_session_in_whitelist(
 
     let fields = SessionFields {
         domain: session_domain,
+        domain_from_reverse_lookup: name_from_reverse_lookup_only(session_domain_source),
         ip: session_ip.unwrap_or_default().to_string(),
         port,
         protocol: protocol.to_string(),
@@ -2687,6 +2936,37 @@ pub async fn is_session_in_whitelist(
         trace!("Session matched whitelist '{}'", whitelist_name);
     }
     (matches, reason)
+}
+
+/// Match one session against one endpoint, with the reason when it does not.
+///
+/// An entry marked `unresolved_only` covers destinations without a name, and
+/// a name the destination got only from a reverse lookup of its address is no
+/// name for it. The lookup is answered after the connection opened, so the
+/// same session would otherwise conform before the answer and not after; a
+/// later DNS answer or ClientHello for the session makes the name count again
+/// (`SessionInfo::record_resolved_names`). Every other entry reads such a
+/// name as a name ([`endpoint_matches_with_reason`]).
+fn endpoint_matches_fields(
+    fields: &SessionFields,
+    endpoint: &WhitelistEndpoint,
+) -> (bool, Option<String>) {
+    let domain = if fields.domain_from_reverse_lookup && endpoint.is_unresolved_only() {
+        None
+    } else {
+        fields.domain
+    };
+    endpoint_matches_with_reason(
+        domain,
+        Some(fields.ip.as_str()),
+        fields.port,
+        &fields.protocol,
+        fields.as_number,
+        fields.as_country,
+        fields.as_owner,
+        fields.process,
+        endpoint,
+    )
 }
 
 /// Helper function to match the session against a whitelist endpoint with reason.
@@ -3294,6 +3574,7 @@ pub async fn recompute_whitelist_for_sessions(
                 snapshot.dst_asn.as_ref().map(|asn| asn.country.as_str()),
                 snapshot.dst_asn.as_ref().map(|asn| asn.owner.as_str()),
                 snapshot.l7.as_ref().map(|l7| l7.process_name.as_str()),
+                snapshot.dst_domain_type,
             )
             .await;
 
@@ -3852,6 +4133,357 @@ mod tests {
         );
     }
 
+    /// The shared-infrastructure owners as shipped: the list of the published
+    /// file, which the embedded snapshot carries.
+    const SHIPPED_SHARED_INFRASTRUCTURE_OWNERS: [&str; 16] = [
+        "akamai",
+        "amazon",
+        "aws",
+        "azure",
+        "cdn",
+        "cloudflare",
+        "cloudfront",
+        "edgecast",
+        "fastly",
+        "google",
+        "highwinds",
+        "imperva",
+        "incapsula",
+        "limelight",
+        "microsoft",
+        "stackpath",
+    ];
+
+    /// The embedded snapshot carries the shipped list, and it is the list in
+    /// force where the model starts from it (no verified copy is kept in a
+    /// test). Serial: other tests put another list in force for a while.
+    #[test]
+    #[serial]
+    fn test_embedded_shared_infrastructure_owners_are_the_shipped_list() {
+        let embedded = shared_infrastructure_from_published_json(&shared_infrastructure_json())
+            .expect("the embedded snapshot parses");
+        assert_eq!(
+            embedded.shared_infrastructure_owners,
+            SHIPPED_SHARED_INFRASTRUCTURE_OWNERS
+        );
+        assert_eq!(
+            shared_infrastructure_owners(),
+            SHIPPED_SHARED_INFRASTRUCTURE_OWNERS
+        );
+    }
+
+    /// Puts the embedded owners back in force, the model back on its embedded
+    /// data and the recompute request as it was, when dropped: after a failed
+    /// assertion too, since other tests read the shipped list.
+    struct EmbeddedOwnersRestored {
+        recompute_requested: bool,
+    }
+
+    impl EmbeddedOwnersRestored {
+        fn new() -> Self {
+            // The model starts first, so its start cannot replace a list a
+            // test puts in force.
+            lazy_static::initialize(&SHARED_INFRASTRUCTURE);
+            EmbeddedOwnersRestored {
+                recompute_requested: NEED_FULL_RECOMPUTE_WHITELIST.load(Ordering::SeqCst),
+            }
+        }
+    }
+
+    impl Drop for EmbeddedOwnersRestored {
+        fn drop(&mut self) {
+            // A drop cannot await: the model is reset on a thread and a
+            // runtime of its own.
+            let _ = std::thread::spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("a runtime for the reset")
+                    .block_on(SHARED_INFRASTRUCTURE.reset_to_default());
+            })
+            .join();
+            SHARED_INFRASTRUCTURE_OWNERS.store(Arc::new(
+                SHIPPED_SHARED_INFRASTRUCTURE_OWNERS
+                    .map(String::from)
+                    .to_vec(),
+            ));
+            NEED_FULL_RECOMPUTE_WHITELIST.store(self.recompute_requested, Ordering::SeqCst);
+        }
+    }
+
+    /// The shipped list with `extra` added, as published data.
+    fn shipped_with(extra: &str) -> SharedInfrastructureJSON {
+        let mut data = shared_infrastructure_from_published_json(&shared_infrastructure_json())
+            .expect("the embedded snapshot parses");
+        data.shared_infrastructure_owners.push(extra.to_string());
+        data
+    }
+
+    /// A model that starts from other data than the embedded snapshot (as
+    /// from a verified kept copy) puts that list in force at its start,
+    /// before any update attempt.
+    #[test]
+    #[serial]
+    fn test_the_list_a_model_starts_from_is_in_force_from_its_start() {
+        let _restored = EmbeddedOwnersRestored::new();
+        assert!(!is_shared_infrastructure_owner("AS-STARTHOST-1"));
+        let kept = serde_json::to_string(&shipped_with("starthost")).unwrap();
+        let model = CloudModel::initialize(
+            "shared-infrastructure-start-test.json".to_string(),
+            &kept,
+            shared_infrastructure_from_published_json,
+        )
+        .expect("the data parses");
+        put_in_force_at_start(&model);
+        assert!(
+            is_shared_infrastructure_owner("AS-STARTHOST-1"),
+            "the list the model starts from is in force"
+        );
+        assert_eq!(
+            shared_infrastructure_owners(),
+            shipped_with("starthost").shared_infrastructure_owners
+        );
+    }
+
+    /// Run alone in a fresh process by
+    /// `test_the_first_reader_starts_the_model`: a list stands in force
+    /// before the model starts, and the first reader starts the model, whose
+    /// start puts the list it starts from (here the embedded one) in force.
+    #[test]
+    #[ignore]
+    fn shared_infrastructure_first_reader_child() {
+        if std::env::var_os("FLODBADD_OWNERS_FIRST_READER_CHILD").is_none() {
+            return;
+        }
+        SHARED_INFRASTRUCTURE_OWNERS.store(Arc::new(vec!["beforestart".to_string()]));
+        assert!(
+            !is_shared_infrastructure_owner("AS-BEFORESTART-1"),
+            "the list in force before the model started is still read"
+        );
+        assert_eq!(
+            shared_infrastructure_owners(),
+            SHIPPED_SHARED_INFRASTRUCTURE_OWNERS
+        );
+    }
+
+    /// The first reader of the owners starts the model, and the model's start
+    /// puts its list in force (a process of its own: the model starts once).
+    #[test]
+    fn test_the_first_reader_starts_the_model() {
+        let output = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+            .args([
+                "--ignored",
+                "--exact",
+                "whitelists::tests::shared_infrastructure_first_reader_child",
+                "--test-threads=1",
+            ])
+            .env("FLODBADD_OWNERS_FIRST_READER_CHILD", "1")
+            .stderr(std::process::Stdio::null())
+            .output()
+            .expect("run the test binary");
+        assert!(
+            output.status.success(),
+            "the child failed: {}",
+            output.status
+        );
+        // libtest exits 0 when no test matches: the child must have run.
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("1 passed"),
+            "the child test did not run: {stdout}"
+        );
+    }
+
+    /// An owner list that changes is put in force for the matcher and
+    /// requests a full recompute; an unchanged one requests none. The model
+    /// holds custom data, so the update returns before any download.
+    #[tokio::test]
+    #[serial]
+    async fn test_update_puts_the_held_list_in_force_and_requests_a_recompute() {
+        let _restored = EmbeddedOwnersRestored::new();
+        assert!(!is_shared_infrastructure_owner("AS-REVIEWHOST-1"));
+
+        SHARED_INFRASTRUCTURE
+            .set_custom_data(shipped_with("reviewhost"))
+            .await;
+        NEED_FULL_RECOMPUTE_WHITELIST.store(false, Ordering::SeqCst);
+        let status = update_shared_infrastructure("main", false).await.unwrap();
+        assert_eq!(status, UpdateStatus::SkippedCustom);
+        assert!(
+            is_shared_infrastructure_owner("AS-REVIEWHOST-1"),
+            "the changed list is in force"
+        );
+        assert!(
+            NEED_FULL_RECOMPUTE_WHITELIST.load(Ordering::SeqCst),
+            "a change requests a full recompute"
+        );
+
+        NEED_FULL_RECOMPUTE_WHITELIST.store(false, Ordering::SeqCst);
+        update_shared_infrastructure("main", false).await.unwrap();
+        assert!(
+            !NEED_FULL_RECOMPUTE_WHITELIST.load(Ordering::SeqCst),
+            "no change, no recompute"
+        );
+    }
+
+    /// Two refreshes on two threads: one read the model before the other put
+    /// a later list in force. The one that read first finds the list in force
+    /// changed and reads the model again instead of putting its older list
+    /// back.
+    #[tokio::test]
+    #[serial]
+    async fn test_a_refresh_never_puts_an_older_list_back_in_force() {
+        let _restored = EmbeddedOwnersRestored::new();
+        let older = shipped_with("olderhost").shared_infrastructure_owners;
+        let later = shipped_with("laterhost").shared_infrastructure_owners;
+        NEED_FULL_RECOMPUTE_WHITELIST.store(false, Ordering::SeqCst);
+        let revision = WHITELIST_REVISION.load(Ordering::SeqCst);
+        let mut reads = 0;
+        let replaced = put_in_force(|| {
+            reads += 1;
+            let first = reads == 1;
+            let (older, later) = (older.clone(), later.clone());
+            async move {
+                if first {
+                    // The other refresh puts the later list in force after
+                    // this one read the model.
+                    SHARED_INFRASTRUCTURE_OWNERS.store(Arc::new(later));
+                    older
+                } else {
+                    later
+                }
+            }
+        })
+        .await;
+        assert_eq!(reads, 2, "the model is read again");
+        assert!(!replaced, "the later list was already in force");
+        assert!(
+            !NEED_FULL_RECOMPUTE_WHITELIST.load(Ordering::SeqCst),
+            "a swap that did not happen requests no recompute"
+        );
+        assert_eq!(
+            WHITELIST_REVISION.load(Ordering::SeqCst),
+            revision,
+            "a swap that did not happen leaves the revision"
+        );
+        assert_eq!(shared_infrastructure_owners(), later);
+        assert!(!is_shared_infrastructure_owner("AS-OLDERHOST-1"));
+    }
+
+    /// Every shipped owner, in any case inside the AS owner, keeps an address
+    /// entry from covering a named destination on its network, and keeps the
+    /// learner from learning the address of a named destination there; on a
+    /// network none of them names, the address decides and is learned.
+    #[test]
+    fn test_every_shipped_owner_is_read_by_the_matcher_and_the_learner() {
+        let e = WhitelistEndpoint {
+            ip: Some("203.0.113.10".into()),
+            port: Some(443),
+            protocol: Some("TCP".into()),
+            ..ep()
+        };
+        let covered = |owner: &str| {
+            endpoint_matches_with_reason(
+                Some("tenant.example.com"),
+                Some("203.0.113.10"),
+                443,
+                "TCP",
+                Some(64500),
+                Some("US"),
+                Some(owner),
+                None,
+                &e,
+            )
+            .0
+        };
+        let learned_ip = |owner: &str| {
+            let learned = Whitelists::new_from_sessions(&vec![learner_session(
+                [203, 0, 113, 10],
+                443,
+                Some("tenant.example.com"),
+                Some((64500, owner)),
+            )]);
+            let info = learned.whitelists.get(CUSTOM_WHITELIST_NAME).unwrap();
+            assert_eq!(info.endpoints.len(), 1);
+            info.endpoints[0].ip.clone()
+        };
+        for keyword in SHIPPED_SHARED_INFRASTRUCTURE_OWNERS {
+            let owner = format!("AS-{}-Edge", keyword.to_uppercase());
+            assert!(is_shared_infrastructure_owner(&owner), "{owner}");
+            assert!(!covered(&owner), "{owner}: an address covered a name");
+            assert_eq!(learned_ip(&owner), None, "{owner}: an address learned");
+        }
+        assert!(!is_shared_infrastructure_owner("EXAMPLE-HOSTING"));
+        assert!(covered("EXAMPLE-HOSTING"));
+        assert_eq!(
+            learned_ip("EXAMPLE-HOSTING"),
+            Some("203.0.113.10".to_string())
+        );
+    }
+
+    /// The published list is a guard, read strictly: one entry a client
+    /// cannot read, an empty list or a missing field refuses the whole file;
+    /// nothing is skipped. A field this build does not know is read past.
+    #[test]
+    fn test_shared_infrastructure_owners_are_read_strictly() {
+        let file = |owners: serde_json::Value| {
+            serde_json::json!({
+                "date": "December 10th 2026",
+                "signature": "x",
+                "shared_infrastructure_owners": owners,
+            })
+            .to_string()
+        };
+        let parsed = shared_infrastructure_from_published_json(&file(serde_json::json!([
+            "cdn",
+            "fastly",
+            "amazon-02"
+        ])))
+        .expect("readable entries");
+        assert_eq!(
+            parsed.shared_infrastructure_owners,
+            vec!["cdn", "fastly", "amazon-02"]
+        );
+
+        for refused in [
+            serde_json::json!(["cdn", 7]),
+            serde_json::json!(["cdn", null]),
+            serde_json::json!(["cdn", {"owner": "fastly"}]),
+            serde_json::json!(["cdn", "Fastly"]),
+            serde_json::json!(["cdn", " fastly"]),
+            serde_json::json!(["cdn", "fastly "]),
+            serde_json::json!(["cdn", ""]),
+            serde_json::json!(["cdn", "caf\u{e9}"]),
+            serde_json::json!(["cdn", "fast\tly"]),
+            serde_json::json!([]),
+            serde_json::json!("cdn"),
+            serde_json::json!(null),
+        ] {
+            assert!(
+                shared_infrastructure_from_published_json(&file(refused.clone())).is_err(),
+                "{refused} was read"
+            );
+        }
+
+        for missing in ["date", "signature", "shared_infrastructure_owners"] {
+            let mut value: serde_json::Value =
+                serde_json::from_str(&file(serde_json::json!(["cdn"]))).unwrap();
+            value.as_object_mut().unwrap().remove(missing);
+            assert!(
+                shared_infrastructure_from_published_json(&value.to_string()).is_err(),
+                "read without {missing}"
+            );
+        }
+
+        let mut value: serde_json::Value =
+            serde_json::from_str(&file(serde_json::json!(["cdn"]))).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .insert("a_later_field".into(), serde_json::json!([1, 2]));
+        assert!(shared_infrastructure_from_published_json(&value.to_string()).is_ok());
+    }
+
     #[test]
     fn test_unresolved_only_entry_never_matches_a_named_destination() {
         let e = WhitelistEndpoint {
@@ -4298,6 +4930,7 @@ mod tests {
             None,
             None,
             None,
+            DomainResolutionType::None,
         )
         .await;
         assert!(
@@ -4329,6 +4962,7 @@ mod tests {
             None,
             None,
             None,
+            DomainResolutionType::None,
         )
         .await;
         assert!(!ok, "an unknown whitelist name must reject every session");
@@ -4360,6 +4994,7 @@ mod tests {
             None,
             None,
             None,
+            DomainResolutionType::None,
         )
         .await;
         assert_eq!((ok, why), (true, None));
@@ -4374,6 +5009,7 @@ mod tests {
             None,
             None,
             None,
+            DomainResolutionType::None,
         )
         .await;
         assert!(!ok);
@@ -4391,6 +5027,7 @@ mod tests {
             None,
             None,
             None,
+            DomainResolutionType::None,
         )
         .await;
         assert!(!ok, "port must still gate a domain match");
@@ -4424,6 +5061,7 @@ mod tests {
             None,
             None,
             None,
+            DomainResolutionType::None,
         )
         .await;
         assert!(ok, "inherited endpoints must be enforced");
@@ -4437,6 +5075,7 @@ mod tests {
             None,
             None,
             None,
+            DomainResolutionType::None,
         )
         .await;
         assert!(!ok);
@@ -7634,6 +8273,116 @@ mod tests {
         assert!(conformance.load(Ordering::Relaxed));
     }
 
+    /// The capture's pass reads where a destination's name came from. A
+    /// session an owner entry covers while it has no name still conforms once
+    /// the reverse lookup of its address names it, and no longer once an
+    /// observed DNS answer gives the same name.
+    /// The capture path's matcher: an owner entry restricted to
+    /// destinations without a name covers a session named only by a
+    /// reverse lookup, and not one named by an observed DNS answer, by the
+    /// session's own ClientHello, or by a source not recorded.
+    #[tokio::test]
+    #[serial]
+    async fn test_is_session_in_whitelist_reads_only_a_reverse_lookup_name_as_no_name() {
+        overwrite_with_test_data(model(vec![wl(
+            "owner_only",
+            None,
+            vec![WhitelistEndpoint {
+                as_number: Some(8075),
+                port: Some(443),
+                unresolved_only: Some(true),
+                ..ep()
+            }],
+        )]))
+        .await;
+        let name = "files.example.net";
+        for (domain, source, expected) in [
+            (None, DomainResolutionType::None, true),
+            (Some(name), DomainResolutionType::Reverse, true),
+            (Some(name), DomainResolutionType::Forward, false),
+            (Some(name), DomainResolutionType::SNI, false),
+            (Some(name), DomainResolutionType::None, false),
+        ] {
+            let (ok, why) = is_session_in_whitelist(
+                domain,
+                Some("20.60.10.10"),
+                443,
+                "TCP",
+                "owner_only",
+                Some(8075),
+                Some("US"),
+                Some("MICROSOFT-CORP-MSN-AS-BLOCK"),
+                None,
+                source,
+            )
+            .await;
+            assert_eq!(ok, expected, "{:?} from {:?}: {:?}", domain, source, why);
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_recompute_reads_a_reverse_lookup_name_as_no_name_for_owner_entries() {
+        overwrite_with_test_data(model(vec![wl(
+            "github_ubuntu",
+            None,
+            vec![
+                WhitelistEndpoint {
+                    as_number: Some(8075),
+                    port: Some(443),
+                    unresolved_only: Some(true),
+                    ..ep()
+                },
+                WhitelistEndpoint {
+                    domain: Some("api.github.com".into()),
+                    port: Some(443),
+                    ..ep()
+                },
+            ],
+        )]))
+        .await;
+        let sessions = Arc::new(CustomDashMap::new("sessions"));
+        let session = learner_session(
+            [20, 60, 10, 10],
+            443,
+            None,
+            Some((8075, "MICROSOFT-CORP-MSN-AS-BLOCK")),
+        );
+        sessions.insert(session.session.clone(), session.clone());
+        let name = Arc::new(CustomRwLock::new("github_ubuntu".to_string()));
+        let exceptions = Arc::new(CustomRwLock::new(Vec::new()));
+        let conformance = Arc::new(AtomicBool::new(true));
+        let last = Arc::new(CustomRwLock::new(Utc::now()));
+        recompute_whitelist_for_sessions(&name, &sessions, &exceptions, &conformance, &last).await;
+        assert_eq!(
+            sessions.get(&session.session).unwrap().is_whitelisted,
+            WhitelistState::Conforming
+        );
+
+        let ptr_name = "blob.ams07prdstr02a.store.core.windows.net";
+        for (source, expected) in [
+            (DomainResolutionType::Reverse, WhitelistState::Conforming),
+            (DomainResolutionType::Forward, WhitelistState::NonConforming),
+        ] {
+            assert!(sessions
+                .get_mut(&session.session)
+                .unwrap()
+                .record_resolved_names(None, Some((ptr_name.to_string(), source)), Utc::now()));
+            recompute_whitelist_for_sessions(&name, &sessions, &exceptions, &conformance, &last)
+                .await;
+            let info = sessions.get(&session.session).unwrap();
+            assert_eq!(info.dst_domain.as_deref(), Some(ptr_name));
+            assert_eq!(info.dst_domain_type, source);
+            assert_eq!(
+                info.is_whitelisted, expected,
+                "{:?}: {:?}",
+                source, info.whitelist_reason
+            );
+        }
+        assert_eq!(exceptions.read().await.len(), 1);
+        assert!(!conformance.load(Ordering::Relaxed));
+    }
+
     #[test]
     fn test_compare_whitelist_counts_what_entries_allow() {
         let parse = |json: &str| -> WhitelistsJSON { serde_json::from_str(json).unwrap() };
@@ -8966,6 +9715,14 @@ mod merge_tests {
 #[cfg(test)]
 #[path = "whitelists_review_hf_tests.rs"]
 mod review_hf_tests;
+
+#[cfg(test)]
+#[path = "whitelists_replay_tests.rs"]
+mod replay_tests;
+
+#[cfg(test)]
+#[path = "whitelists_builtin_tests.rs"]
+mod builtin_tests;
 
 #[cfg(test)]
 #[path = "whitelists_match_basis_tests.rs"]
