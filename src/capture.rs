@@ -4293,16 +4293,17 @@ mod tests {
     }
 
     /// An answer counts for a session only when the capture saw it by the
-    /// session's first packet: one seen later does not read answered, for
-    /// the session's address or for another; the pair answered again before
-    /// that packet does.
+    /// session's first packet: one seen later (already seen when the session
+    /// is measured) does not read answered, for the session's address or for
+    /// another; the pair answered again before that packet does.
     #[test]
     fn an_answer_seen_after_the_first_packet_is_not_answered() {
         let resolver = FlodbaddResolver::new();
         let observed = ObservedAnswers::new();
-        let (_, info) = client_hello_named_session("dst.example");
+        let (_, mut info) = client_hello_named_session("dst.example");
         let dst_ip = info.session.dst_ip;
-        let first_packet = info.stats.start_time;
+        let first_packet = Utc::now() - ChronoDuration::seconds(60);
+        info.stats.start_time = first_packet;
         let measure = || FlodbaddCapture::measure_destination_name(&info, &observed, &resolver);
 
         observed.record(
