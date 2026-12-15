@@ -358,7 +358,8 @@ fn utf16_cstring(bytes: &[u8]) -> String {
 /// credited to the old path: on a Windows 10 host (2026-11-21), a VPN
 /// service and the antivirus engine were named as the writers of a
 /// browser's `Local State` and `Preferences` for hours. Eviction by age only
-/// runs when the table is full.
+/// runs when the table is full. An open read after a later open or a later
+/// close of its address (another processor's buffer) replaces nothing.
 ///
 /// The objects opened on a path no lookup asks about are kept apart, by
 /// address only, until they are freed ([`Self::opened_elsewhere`]): the
@@ -367,16 +368,18 @@ fn utf16_cstring(bytes: &[u8]) -> String {
 /// ([`FileAccesses::observe_elsewhere`]).
 ///
 /// A rename moves a file, not the objects other processes, or other threads
-/// of the renamer, opened on it before: their entries still name the old
-/// path. The table keeps the renames of the files whose objects it names,
-/// by file key ([`Self::renamed`]), and an operation through an object
-/// opened on the old name before the rename moves the object to the new
-/// name ([`Self::follow`]): its later writes are the new name's, and its
-/// close is a close of the file under the name it has. Until 2.3.5 such an
-/// object kept the old name for life, so the close of a logger that a
-/// database's next instance had renamed away (`LOG` to `LOG.old`) was read
-/// as a close of the file now at the old name, and the access record moved
-/// the renamed file's objects back there.
+/// of the renamer, opened on it before. The session sees a rename when it is
+/// asked (`FileIo/RenamePath` is logged when the request starts), not
+/// whether it took: the table keeps each rename of the files it names, by
+/// file key ([`Self::renamed`]), and reads it as done only once an object
+/// opened on the new name after it carries the file's key, and as refused
+/// once an object opened on the old name after it does ([`Self::witness`]).
+/// An operation through another object of the file, opened before the
+/// rename and made after it, names the new name once the rename is shown
+/// done, and no file while it is not ([`Self::name_at`]); an operation made
+/// before a rename names the name the object had then, whenever it is read.
+/// The object the rename went through takes the new name at once
+/// ([`Self::moved`]).
 pub struct FileObjectPaths {
     objects: std::collections::HashMap<u64, RecordedObject>,
     /// The objects opened, during the session, on a file no lookup asks
@@ -386,8 +389,15 @@ pub struct FileObjectPaths {
     /// (`fim_attribution::roots_version`).
     roots: u64,
     /// The renames of the files whose objects the table names, by file
-    /// key, oldest first ([`RENAMES_PER_KEY`] at most for a key).
+    /// key, in kernel order ([`RENAMES_PER_KEY`] at most for a key).
     renames: std::collections::HashMap<u64, Vec<FileRename>>,
+    /// The addresses freed lately, with the kernel time of the close: an
+    /// open older than its address's close was read late, and its object
+    /// is gone.
+    freed: std::collections::HashMap<u64, (u64, std::time::Instant)>,
+    /// The order in which opens and renames were read: of an open and a
+    /// rename in the same microsecond, the one read later came after.
+    read_order: u64,
     max_entries: usize,
     ttl: std::time::Duration,
 }
@@ -395,21 +405,61 @@ pub struct FileObjectPaths {
 /// What the file-object table knows of one object it names.
 #[derive(Debug, Clone)]
 struct RecordedObject {
-    /// The path as the kernel spelled it.
+    /// The path as the kernel spelled it: the open's, or the new name of
+    /// the last rename made through this object.
     path: String,
-    /// The path in canonical form, once a rename of the file asked for it.
+    /// The same, canonical, once a rename of the file asked for it.
     canonical: Option<String>,
-    /// When the entry was made (the table's age bound).
+    /// The canonical path of the open, once a rename of the file asked
+    /// for it.
+    opened_key: Option<String>,
+    /// When the entry was made or last renamed (the table's age bound).
     seen: std::time::Instant,
-    /// The kernel time of the open, or of the rename that named the path
-    /// through this object (Unix microseconds).
+    /// The kernel time (Unix microseconds) and read order of the open.
     opened_us: u64,
+    opened_order: u64,
+    /// The kernel time and read order from which `path` is the object's
+    /// name: its open, or the rename made through it.
+    named_us: u64,
+    named_order: u64,
+    /// The names the object had before the renames made through it, each
+    /// with the kernel time it took the name and the time it lost it,
+    /// oldest first ([`RENAMES_PER_KEY`] at most).
+    earlier: Vec<(String, u64, u64)>,
+    /// An operation older than this kernel time names nothing: the names
+    /// the object had then are no longer kept.
+    earlier_kept_from_us: u64,
     /// The process that opened the object with `FILE_DELETE_ON_CLOSE`: the
     /// file goes when the last handle to the object closes.
-    deletes_on_close: Option<u32>,
+    deletes_on_close: Option<DeleteOnCloseOpener>,
 }
 
-/// One rename of a file, by an operation through any of its objects.
+/// The process that opened an object with `FILE_DELETE_ON_CLOSE`, as the
+/// session knew it at the open: its pid, the start time of the process that
+/// held the pid then (FILETIME, `None` when unknown), and its image. The
+/// file goes at the close of the object's last handle, which another
+/// process can make (an inherited or duplicated handle) long after the
+/// opener exited; the remover named then is this process, never whichever
+/// process holds the pid at the close.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteOnCloseOpener {
+    pub pid: u32,
+    pub started_at: Option<i64>,
+    pub process_name: String,
+    pub process_path: String,
+}
+
+impl DeleteOnCloseOpener {
+    /// Whether the process that holds the opener's pid now, started at
+    /// `started_at`, is the opener itself: both start times are known and
+    /// equal. A pid is reused once its process is gone; a process the
+    /// session cannot tell from the opener is not taken for it.
+    pub fn holds_pid(&self, started_at: Option<i64>) -> bool {
+        self.started_at.is_some() && self.started_at == started_at
+    }
+}
+
+/// One rename of a file, as asked through one of its objects.
 #[derive(Debug, Clone)]
 struct FileRename {
     /// The old name, canonical (`win_path_normalize::normalize_win_path`).
@@ -419,13 +469,68 @@ struct FileRename {
     to_key: String,
     /// Whether a lookup can ask about the new name.
     to_attributable: bool,
-    /// The kernel time of the rename (Unix microseconds).
+    /// The kernel time of the request (Unix microseconds), and its read
+    /// order.
     at_us: u64,
+    order: u64,
+    /// The object the rename went through (it takes the new name at once),
+    /// and the process that asked it.
+    renaming_object: u64,
+    requester: u32,
+    /// The kernel time (Unix milliseconds) of the write the rename carried
+    /// to the new name ([`carry_write_record`]), if it carried one.
+    carried_ms: Option<u64>,
+    /// Shown done: an object opened on the new name after the rename
+    /// carried the file's key.
+    done: bool,
     seen: std::time::Instant,
 }
 
-/// How many renames of one file the file-object table keeps.
+/// How many renames of one file the file-object table keeps, and how many
+/// earlier names of one object.
 pub const RENAMES_PER_KEY: usize = 4;
+
+/// The name an operation through a file object gives its file
+/// ([`FileObjectPaths::name_at`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ObjectName {
+    /// The table does not name the object: its open was not seen, or its
+    /// object is gone, or the operation is older than the names it keeps.
+    Unknown,
+    /// The path, as the kernel spelled it.
+    Known(String),
+    /// The object's file was renamed after the object's open, through
+    /// another object, before the operation, and the session has not seen
+    /// whether the rename took: the operation names no file.
+    Uncertain,
+    /// The object names a file no lookup asks about.
+    Elsewhere,
+}
+
+impl ObjectName {
+    /// The path, when the name is known.
+    pub fn known(&self) -> Option<&str> {
+        match self {
+            ObjectName::Known(path) => Some(path),
+            _ => None,
+        }
+    }
+}
+
+/// A rename of a file the session has now seen done or refused
+/// ([`FileObjectPaths::witness`]): the file's key, its old and new names
+/// (canonical), the kernel time of the request, the process that asked it,
+/// the write it carried to the new name, and whether it took.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenameOutcome {
+    pub key: u64,
+    pub from: String,
+    pub to: String,
+    pub at_us: u64,
+    pub requester: u32,
+    pub carried_ms: Option<u64>,
+    pub done: bool,
+}
 
 impl FileObjectPaths {
     pub fn new(max_entries: usize, ttl: std::time::Duration) -> Self {
@@ -434,6 +539,8 @@ impl FileObjectPaths {
             elsewhere: std::collections::HashMap::new(),
             roots: 0,
             renames: std::collections::HashMap::new(),
+            freed: std::collections::HashMap::new(),
+            read_order: 0,
             max_entries: max_entries.max(1),
             ttl,
         }
@@ -458,7 +565,9 @@ impl FileObjectPaths {
 
     /// `file_object` was opened on `path` at kernel time `at_us` (Unix
     /// microseconds), read at `now`; `attributable` says whether any lookup
-    /// can ask about the path.
+    /// can ask about the path. An open older than a later open or a close of
+    /// its address that the table already read changes nothing: its object
+    /// is not the one the address holds.
     pub fn opened(
         &mut self,
         file_object: u64,
@@ -467,12 +576,29 @@ impl FileObjectPaths {
         at_us: u64,
         now: std::time::Instant,
     ) {
-        self.name(file_object, path, attributable, at_us, None, now);
+        self.read_order += 1;
+        if self.read_late(file_object, at_us) {
+            return;
+        }
+        self.name(file_object, path, attributable, at_us, now);
+    }
+
+    /// Whether an open of `file_object` at `at_us` is older than what the
+    /// table read since of its address: a later open, or its close.
+    fn read_late(&self, file_object: u64, at_us: u64) -> bool {
+        self.objects
+            .get(&file_object)
+            .is_some_and(|entry| entry.opened_us > at_us)
+            || self
+                .freed
+                .get(&file_object)
+                .is_some_and(|(closed_us, _)| *closed_us >= at_us)
     }
 
     /// `file_object` renamed its file to `path` at kernel time `at_us`: the
-    /// object now names the new path. An open's delete on close holds
-    /// whatever name the file has.
+    /// object names the new path from then on, and its old name before. An
+    /// object the table does not name is recorded as opened on the new path
+    /// at the rename.
     pub fn moved(
         &mut self,
         file_object: u64,
@@ -481,18 +607,27 @@ impl FileObjectPaths {
         at_us: u64,
         now: std::time::Instant,
     ) {
-        let deletes_on_close = self
-            .objects
-            .get(&file_object)
-            .and_then(|entry| entry.deletes_on_close);
-        self.name(
-            file_object,
-            path,
-            attributable,
-            at_us,
-            deletes_on_close,
-            now,
-        );
+        self.read_order += 1;
+        let order = self.read_order;
+        match self.objects.get_mut(&file_object) {
+            Some(entry) if attributable => {
+                if entry.opened_key.is_none() && entry.earlier.is_empty() {
+                    entry.opened_key =
+                        Some(crate::win_path_normalize::normalize_win_path(&entry.path));
+                }
+                if entry.earlier.len() >= RENAMES_PER_KEY {
+                    let (_, _, until_us) = entry.earlier.remove(0);
+                    entry.earlier_kept_from_us = until_us;
+                }
+                let old = std::mem::replace(&mut entry.path, path);
+                entry.earlier.push((old, entry.named_us, at_us));
+                entry.canonical = None;
+                entry.named_us = at_us;
+                entry.named_order = order;
+                entry.seen = now;
+            }
+            _ => self.name(file_object, path, attributable, at_us, now),
+        }
     }
 
     fn name(
@@ -501,7 +636,6 @@ impl FileObjectPaths {
         path: String,
         attributable: bool,
         at_us: u64,
-        deletes_on_close: Option<u32>,
         now: std::time::Instant,
     ) {
         if !attributable {
@@ -526,39 +660,62 @@ impl FileObjectPaths {
         if self.objects.len() >= self.max_entries && !self.objects.contains_key(&file_object) {
             self.evict(now);
         }
+        let order = self.read_order;
         self.objects.insert(
             file_object,
             RecordedObject {
                 path,
                 canonical: None,
+                opened_key: None,
                 seen: now,
                 opened_us: at_us,
-                deletes_on_close,
+                opened_order: order,
+                named_us: at_us,
+                named_order: order,
+                earlier: Vec::new(),
+                earlier_kept_from_us: 0,
+                deletes_on_close: None,
             },
         );
     }
 
-    /// `pid` opened `file_object` with `FILE_DELETE_ON_CLOSE`: the file
-    /// goes when the object's last handle closes
-    /// ([`Self::delete_on_close_owner`]).
-    pub fn deletes_on_close(&mut self, file_object: u64, pid: u32) {
-        if let Some(entry) = self.objects.get_mut(&file_object) {
-            entry.deletes_on_close = Some(pid);
+    /// `opener` opened `file_object` with `FILE_DELETE_ON_CLOSE` at kernel
+    /// time `at_us`: the file goes when the object's last handle closes
+    /// ([`Self::delete_on_close_owner`]). Nothing is marked when the table
+    /// does not hold that open (read after a later open or the close of its
+    /// address).
+    pub fn deletes_on_close(&mut self, file_object: u64, opener: DeleteOnCloseOpener, at_us: u64) {
+        if let Some(entry) = self
+            .objects
+            .get_mut(&file_object)
+            .filter(|entry| entry.opened_us == at_us)
+        {
+            entry.deletes_on_close = Some(opener);
         }
     }
 
     /// The process whose open of `file_object` deletes its file when the
-    /// object's last handle closes, if the table names the object.
-    pub fn delete_on_close_owner(&self, file_object: u64) -> Option<u32> {
+    /// object's last handle closes, for a close at kernel time `at_us`: only
+    /// a close after that open is the object's.
+    pub fn delete_on_close_owner(
+        &self,
+        file_object: u64,
+        at_us: u64,
+    ) -> Option<DeleteOnCloseOpener> {
         self.objects
             .get(&file_object)
-            .and_then(|entry| entry.deletes_on_close)
+            .filter(|entry| at_us >= entry.opened_us)
+            .and_then(|entry| entry.deletes_on_close.clone())
     }
 
-    /// The file whose key is `file_key` was renamed from `from` to `to` at
-    /// kernel time `at_us` (Unix microseconds), through one of its objects;
-    /// `to_attributable` says whether any lookup can ask about the new name.
-    /// Kept for the file's other objects ([`Self::follow`]).
+    /// `requester` asked, at kernel time `at_us` (Unix microseconds),
+    /// through `renaming_object`, that the file whose key is `file_key` be
+    /// renamed from `from` to `to`; `to_attributable` says whether any
+    /// lookup can ask about the new name, `carried_ms` the time of the
+    /// write the request carried to it. Kept for the file's other objects
+    /// ([`Self::name_at`]) until the session sees whether it took
+    /// ([`Self::witness`]).
+    #[allow(clippy::too_many_arguments)]
     pub fn renamed(
         &mut self,
         file_key: u64,
@@ -566,14 +723,23 @@ impl FileObjectPaths {
         to: String,
         to_attributable: bool,
         at_us: u64,
+        renaming_object: u64,
+        requester: u32,
+        carried_ms: Option<u64>,
         now: std::time::Instant,
     ) {
+        self.read_order += 1;
         let rename = FileRename {
             from: crate::win_path_normalize::normalize_win_path(from),
             to_key: crate::win_path_normalize::normalize_win_path(&to),
             to,
             to_attributable,
             at_us,
+            order: self.read_order,
+            renaming_object,
+            requester,
+            carried_ms,
+            done: false,
             seen: now,
         };
         let max_keys = (self.max_entries / 16).max(1);
@@ -587,54 +753,164 @@ impl FileObjectPaths {
             renames.remove(0);
         }
         renames.push(rename);
-        renames.sort_by_key(|rename| rename.at_us);
+        renames.sort_by_key(|rename| (rename.at_us, rename.order));
     }
 
-    /// An operation through `file_object` carried `file_key`, the key of
-    /// the file the object is open on (a key names one file while any
-    /// object of it exists). Each rename of that file after the object's
-    /// open, from the name the object has, moves the object to the new
-    /// name: an object of the file that was open at the rename is an object
-    /// of the renamed file, whatever name it was opened under. An object on
-    /// another name of the file (a hard link) keeps it.
-    ///
-    /// The session sees a rename asked, not done: a rename refused (onto an
-    /// existing file without replacing it) is logged like one that
-    /// succeeded. An object opened after a rename on its old name, at the
-    /// same key, shows the file there after all (or the key given to a new
-    /// file there): that rename moves nothing from then on. An object whose
-    /// new name no lookup asks about is marked as opened elsewhere
-    /// ([`Self::opened_elsewhere`]).
-    pub fn follow(&mut self, file_object: u64, file_key: u64, now: std::time::Instant) {
+    /// An operation through `file_object` carried `file_key`: the object is
+    /// an object of that file. Opened after a rename of the file asked
+    /// through another object, on the rename's new name, it shows the
+    /// rename done; on its old name, refused (or the file renamed back).
+    /// The renames this shows, once each.
+    pub fn witness(&mut self, file_object: u64, file_key: u64) -> Vec<RenameOutcome> {
+        if self.renames.is_empty() {
+            return Vec::new();
+        }
         let (Some(entry), Some(renames)) = (
             self.objects.get_mut(&file_object),
             self.renames.get_mut(&file_key),
         ) else {
-            return;
+            return Vec::new();
         };
-        if entry.canonical.is_none() {
-            entry.canonical = Some(crate::win_path_normalize::normalize_win_path(&entry.path));
-        }
-        let opened_us = entry.opened_us;
-        let mut name = entry.canonical.clone().unwrap_or_default();
-        renames.retain(|rename| !(rename.at_us < opened_us && rename.from == name));
-        let mut elsewhere = false;
-        for rename in renames.iter() {
-            if rename.at_us <= opened_us || rename.from != name {
-                continue;
+        // The open's name: kept at the first rename made through the
+        // object, else the name it has.
+        let opened_key = entry
+            .opened_key
+            .get_or_insert_with(|| crate::win_path_normalize::normalize_win_path(&entry.path))
+            .clone();
+        let opened = (entry.opened_us, entry.opened_order);
+        let mut outcomes = Vec::new();
+        renames.retain_mut(|rename| {
+            if rename.done
+                || rename.renaming_object == file_object
+                || opened <= (rename.at_us, rename.order)
+            {
+                return true;
             }
-            entry.path = rename.to.clone();
-            name = rename.to_key.clone();
-            entry.canonical = Some(name.clone());
-            elsewhere = !rename.to_attributable;
-        }
+            let outcome = |done| RenameOutcome {
+                key: file_key,
+                from: rename.from.clone(),
+                to: rename.to_key.clone(),
+                at_us: rename.at_us,
+                requester: rename.requester,
+                carried_ms: rename.carried_ms,
+                done,
+            };
+            if opened_key == rename.to_key {
+                outcomes.push(outcome(true));
+                rename.done = true;
+                true
+            } else if opened_key == rename.from {
+                outcomes.push(outcome(false));
+                false
+            } else {
+                true
+            }
+        });
         if renames.is_empty() {
             self.renames.remove(&file_key);
         }
-        if elsewhere {
-            self.objects.remove(&file_object);
-            self.elsewhere.insert(file_object, now);
+        outcomes
+    }
+
+    /// The name an operation through `file_object` at kernel time `at_us`
+    /// gives its file, which carried `file_key` (none for an open):
+    /// - the name the object had at that moment: its open's, or the new
+    ///   name of a rename made through it before the operation;
+    /// - after a rename of the file asked through another object after the
+    ///   object's open and before the operation, from that name: the new
+    ///   name once the rename is shown done, no file while it is not
+    ///   ([`ObjectName::Uncertain`]);
+    /// - none for an operation older than the open the table holds for the
+    ///   address: it went through an earlier object.
+    ///
+    /// An object opened during the session on a path no lookup asks about,
+    /// and not freed since, is [`ObjectName::Elsewhere`]: the access record
+    /// takes its operations through [`FileAccesses::observe_elsewhere`].
+    pub fn name_at(&mut self, file_object: u64, file_key: Option<u64>, at_us: u64) -> ObjectName {
+        let Some(entry) = self
+            .objects
+            .get_mut(&file_object)
+            .filter(|entry| at_us >= entry.opened_us)
+        else {
+            return if self.elsewhere.contains_key(&file_object) {
+                ObjectName::Elsewhere
+            } else {
+                ObjectName::Unknown
+            };
+        };
+        // The object's own name at that moment.
+        let (mut name, since) = if at_us >= entry.named_us {
+            (&entry.path, (entry.named_us, entry.named_order))
+        } else if at_us < entry.earlier_kept_from_us {
+            return ObjectName::Unknown;
+        } else {
+            match entry
+                .earlier
+                .iter()
+                .find(|(_, _, until_us)| at_us < *until_us)
+            {
+                Some((path, since_us, _)) => (path, (*since_us, 0)),
+                None => (&entry.path, (entry.named_us, entry.named_order)),
+            }
+        };
+        let renames = match file_key.and_then(|key| self.renames.get(&key)) {
+            Some(renames) => renames,
+            None => return ObjectName::Known(name.clone()),
+        };
+        let current = name == &entry.path;
+        let mut name_key = if current {
+            entry
+                .canonical
+                .get_or_insert_with(|| crate::win_path_normalize::normalize_win_path(&entry.path))
+                .clone()
+        } else {
+            crate::win_path_normalize::normalize_win_path(name)
+        };
+        let mut attributable = true;
+        let mut since = since;
+        for rename in renames {
+            if rename.at_us >= at_us {
+                break;
+            }
+            if rename.renaming_object == file_object
+                || (rename.at_us, rename.order) <= since
+                || rename.from != name_key
+            {
+                continue;
+            }
+            if !rename.done {
+                return ObjectName::Uncertain;
+            }
+            name = &rename.to;
+            name_key = rename.to_key.clone();
+            attributable = rename.to_attributable;
+            since = (rename.at_us, rename.order);
         }
+        if !attributable {
+            return ObjectName::Elsewhere;
+        }
+        ObjectName::Known(name.clone())
+    }
+
+    /// `file_object`'s last handle was closed at kernel time `at_us`
+    /// (FileIo/Cleanup), through an operation that carried `file_key`: the
+    /// name the close gives its file ([`Self::name_at`]). The object's entry
+    /// ends, unless the address holds a later open.
+    pub fn released_at(
+        &mut self,
+        file_object: u64,
+        file_key: Option<u64>,
+        at_us: u64,
+    ) -> ObjectName {
+        let name = self.name_at(file_object, file_key, at_us);
+        if self
+            .objects
+            .get(&file_object)
+            .is_some_and(|entry| at_us >= entry.opened_us)
+        {
+            self.objects.remove(&file_object);
+        }
+        name
     }
 
     /// `file_object` was closed: its path, if it was recorded.
@@ -642,11 +918,32 @@ impl FileObjectPaths {
         self.objects.remove(&file_object).map(|entry| entry.path)
     }
 
-    /// `file_object` was freed (FileIo/Close): its address names nothing
-    /// until the next open reuses it.
-    pub fn freed(&mut self, file_object: u64) {
-        self.objects.remove(&file_object);
+    /// `file_object` was freed (FileIo/Close) at kernel time `at_us`: its
+    /// address names nothing until the next open reuses it, and an open of
+    /// it read later that is older than the close is not that open.
+    pub fn freed(&mut self, file_object: u64, at_us: u64, now: std::time::Instant) {
+        if self
+            .objects
+            .get(&file_object)
+            .is_some_and(|entry| at_us >= entry.opened_us)
+        {
+            self.objects.remove(&file_object);
+        }
         self.elsewhere.remove(&file_object);
+        if self.freed.len() >= self.max_entries && !self.freed.contains_key(&file_object) {
+            evict_oldest(
+                &mut self.freed,
+                self.max_entries,
+                self.ttl,
+                now,
+                |(_, seen)| *seen,
+            );
+        }
+        let closed_us = self
+            .freed
+            .get(&file_object)
+            .map_or(at_us, |(closed_us, _)| (*closed_us).max(at_us));
+        self.freed.insert(file_object, (closed_us, now));
     }
 
     /// Whether `file_object` was opened, during the session, on a path no
@@ -659,7 +956,8 @@ impl FileObjectPaths {
         self.elsewhere.contains_key(&file_object)
     }
 
-    /// The path `file_object` names, if its open was recorded.
+    /// The path `file_object` names now (its open's, or the new name of
+    /// the last rename made through it), if its open was recorded.
     pub fn path(&self, file_object: u64) -> Option<String> {
         self.objects
             .get(&file_object)
@@ -709,19 +1007,6 @@ fn evict_oldest<V>(
             table.remove(key);
         }
     }
-}
-
-/// Whether an operation through `object` that names no file the record
-/// keeps (`named`) went through an object opened during the session on a
-/// path no lookup asks about ([`FileObjectPaths::opened_elsewhere`]): the
-/// access record takes it through [`FileAccesses::observe_elsewhere`], which
-/// files it only under a file its key is shown to still belong to.
-pub fn access_is_elsewhere(
-    objects: &FileObjectPaths,
-    object: Option<(u64, ObjectUse)>,
-    named: bool,
-) -> bool {
-    !named && object.is_some_and(|(file_object, _)| objects.opened_elsewhere(file_object))
 }
 
 /// How far a record's kernel time may follow the time an event was handled
@@ -812,6 +1097,22 @@ impl<V: Clone> PathActorRecords<V> {
     pub fn retain(&mut self, keep: impl Fn(&V) -> bool) -> bool {
         self.records.retain(|record| keep(&record.actor));
         self.records.is_empty()
+    }
+
+    /// Drop one record of `at_ms` whose actor `is_it` accepts; `true` when
+    /// one was there.
+    pub fn withdraw(&mut self, at_ms: u64, is_it: impl Fn(&V) -> bool) -> bool {
+        match self
+            .records
+            .iter()
+            .position(|record| record.at_ms == at_ms && is_it(&record.actor))
+        {
+            Some(index) => {
+                self.records.remove(index);
+                true
+            }
+            None => false,
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -1077,13 +1378,7 @@ pub struct PathAccesses {
     /// The record dropped the file's objects, which held operations up to
     /// this kernel time (Unix microseconds), at this moment.
     forgotten: Option<(u64, std::time::Instant)>,
-    /// The files seen deleted at this path: the key each had, and the
-    /// kernel time of the delete (at most [`DELETES_PER_PATH`]).
-    deleted: Vec<(u64, u64)>,
 }
-
-/// How many deletes the access record keeps for one path.
-pub const DELETES_PER_PATH: usize = 4;
 
 /// How far past the last operation a dropped record held an event is still
 /// read as forgotten: the event's own operations may have been read before
@@ -1244,77 +1539,83 @@ impl PathAccesses {
         self.objects.push(record);
     }
 
-    /// The file whose key is `key` was deleted at kernel time `at_us`: a
-    /// delete disposition set through one of its objects
-    /// (`FileIo/Delete`, `FileIo/DeletePath`), or the close of an object
-    /// opened to delete it on close.
-    pub fn note_deleted(&mut self, key: u64, at_us: u64) {
-        if let Some(mark) = self.deleted.iter_mut().find(|(k, _)| *k == key) {
-            mark.1 = mark.1.max(at_us);
-            return;
-        }
-        if self.deleted.len() >= DELETES_PER_PATH {
-            self.deleted.remove(0);
-        }
-        self.deleted.push((key, at_us));
-    }
-
-    /// The objects of the file whose key is `key`, taken out of the record
-    /// because the key now names another path: the file was renamed, and
-    /// its objects go with it. `None`, and nothing taken, when no object of
-    /// that file is open (the file is gone and the kernel gave its key to
-    /// another one) or when the record saw the file deleted (the delete's
-    /// last close can be read after the next file's first operation: a
-    /// real-time session does not order events across processors). The
-    /// objects of any other file the record holds stay: a file created
-    /// where a deleted or renamed one was is not the file whose key moved.
-    /// An object seen only opened, which carried no key yet, goes with the
-    /// file only when the record holds no other file's object. Until 2.3.5
-    /// any open object at the path counted, and the whole record moved: the
-    /// reuse of a deleted file's key moved the objects of the file created
-    /// at its path since to wherever the key turned up next, and the close
-    /// that raised a notification on that path was no longer there.
-    pub fn take_file(&mut self, key: u64) -> Option<PathAccesses> {
-        let open = self
+    /// The objects of the file whose key is `key`, as it was when it was
+    /// renamed at kernel time `at_us` through `renaming_object`, taken out
+    /// of the record to go with the file to its new name. The file is the
+    /// one whose objects (those that carried the key, and the renaming
+    /// object) were open at the rename: they and the objects of the key
+    /// closed since the earliest of them was first seen. An object of the
+    /// key closed before that belongs to an earlier file that had the key
+    /// at this path (the kernel reuses a deleted file's key). An object seen
+    /// only opened, which carried no key yet, goes with the file only when
+    /// it was first seen before the rename and the record holds no other
+    /// file's object: an open after it is of the file created at the old
+    /// name since. `owner`, when given, keeps the objects of other
+    /// processes in the record (the renaming object goes whoever owns it).
+    /// `None`, and nothing taken, when no such object is in the record.
+    pub fn take_file(
+        &mut self,
+        key: u64,
+        at_us: u64,
+        renaming_object: Option<u64>,
+        owner: Option<u32>,
+    ) -> Option<PathAccesses> {
+        let of_key = |o: &ObjectRecord| o.key == Some(key) || Some(o.object) == renaming_object;
+        let start = self
             .objects
             .iter()
-            .any(|object| object.key == Some(key) && object.closed_at_us.is_none());
-        if !open || self.deleted_under(key) {
+            .filter(|o| {
+                of_key(o) && o.first_at_us <= at_us && o.closed_at_us.is_none_or(|c| c >= at_us)
+            })
+            .map(|o| o.first_at_us)
+            .min()
+            .unwrap_or(at_us);
+        let only_this_file = self.objects.iter().all(|o| o.key.is_none_or(|k| k == key));
+        let goes = |o: &ObjectRecord| {
+            let of_file = if of_key(o) {
+                o.closed_at_us.is_none_or(|c| c >= start)
+            } else {
+                o.key.is_none() && only_this_file && o.first_at_us <= at_us
+            };
+            of_file
+                && (Some(o.object) == renaming_object
+                    || owner.is_none_or(|owner| o.owner() == Some(owner)))
+        };
+        if !self.objects.iter().any(|o| goes(o)) {
             return None;
         }
-        let only_this_file = self
-            .objects
-            .iter()
-            .all(|object| object.key.is_none_or(|k| k == key));
         let (taken, kept): (Vec<ObjectRecord>, Vec<ObjectRecord>) =
             std::mem::take(&mut self.objects)
                 .into_iter()
-                .partition(|object| object.key.map_or(only_this_file, |k| k == key));
+                .partition(|o| goes(o));
         self.objects = kept;
-        Some(PathAccesses {
-            objects: taken,
+        Some(self.split_off(taken))
+    }
+
+    /// The objects at the addresses `objects` (each with the kernel time it
+    /// was first seen), taken out of the record.
+    pub fn take_objects(&mut self, objects: &[(u64, u64)]) -> Option<PathAccesses> {
+        let picked = |o: &ObjectRecord| objects.contains(&(o.object, o.first_at_us));
+        if !self.objects.iter().any(|o| picked(o)) {
+            return None;
+        }
+        let (taken, kept): (Vec<ObjectRecord>, Vec<ObjectRecord>) =
+            std::mem::take(&mut self.objects)
+                .into_iter()
+                .partition(|o| picked(o));
+        self.objects = kept;
+        Some(self.split_off(taken))
+    }
+
+    fn split_off(&self, objects: Vec<ObjectRecord>) -> PathAccesses {
+        PathAccesses {
+            objects,
             sensitive: self.sensitive,
             noted_at: self.noted_at,
             // What the record forgot about the path, it forgot about both
             // files.
             forgotten: self.forgotten,
-            deleted: Vec::new(),
-        })
-    }
-
-    /// Whether the record saw the file whose key is `key` deleted.
-    pub fn deleted_under(&self, key: u64) -> bool {
-        self.deleted.iter().any(|(deleted, _)| *deleted == key)
-    }
-
-    /// Whether `object` is, at `at_us`, an open object of the file whose
-    /// key is `key`, and the record saw that file deleted: an operation
-    /// through it is the deleted file's, whatever file has the key since.
-    fn holds_deleted_files_object(&self, key: u64, object: u64, at_us: u64) -> bool {
-        self.deleted_under(key)
-            && self
-                .object(object, at_us)
-                .is_some_and(|record| record.key == Some(key))
+        }
     }
 
     /// Whether the record holds nothing: no object and no mark of a drop.
@@ -1618,10 +1919,9 @@ pub fn access_class(path_key: &str) -> AccessClass {
 /// their file is named by another event (a few seconds of a busy host).
 pub const UNRESOLVED_ACCESSES_MAX: usize = 8_192;
 
-/// How many reused keys the access record remembers the deleted file of
-/// ([`FileAccesses::record`]): the window is the time a deleted file's last
-/// close can be read after the next file's first operation, about a second.
-pub const REUSED_KEYS_MAX: usize = 1_024;
+/// How many operations the access record holds while a rename of their
+/// file is undecided ([`FileAccesses::rename_asked`]).
+pub const PARKED_ACCESSES_MAX: usize = 4_096;
 
 /// Through whose file object each process operated on which file, on the
 /// session's thread.
@@ -1638,23 +1938,35 @@ pub const REUSED_KEYS_MAX: usize = 1_024;
 ///
 /// An open names its file by path. Every other event carries the file's
 /// key, which every object of the file shares and a rename keeps: a key is
-/// named by any event on an object whose path is known, by a rename (the new
-/// name), and by the monitor's own opens of the files it watches (its
-/// holder probe and its content hash), so the file behind a handle older
-/// than the session is known as soon as the monitor looks at it. Operations
-/// on a key not named yet wait in a bounded queue. Paths are canonical, and
-/// only the paths the caller names (the attributable ones) are recorded.
+/// named by any event on an object whose path is known, and by the
+/// monitor's own opens of the files it watches (its holder probe and its
+/// content hash), so the file behind a handle older than the session is
+/// known as soon as the monitor looks at it. Operations on a key not named
+/// yet wait in a bounded queue. Paths are canonical, and only the paths the
+/// caller names (the attributable ones) are recorded.
+///
+/// An operation whose object names its file is filed under that name. The
+/// name of a key follows the kernel times of the operations that name it: an
+/// operation read late (another processor's buffer) names its own file and
+/// does not rename the key. A key that turns up under another name moves
+/// nothing: the kernel gives a gone file's key to the next file, and a key
+/// alone cannot tell that from a rename. A file's objects move with it only
+/// on a rename the session read: those of the process that asked it at once,
+/// the others once the rename is shown done ([`Self::rename_asked`],
+/// [`Self::rename_resolved`]).
 pub struct FileAccesses {
-    /// Each named key's path, when it was last named, and the file's class.
-    key_paths: std::collections::HashMap<u64, (String, std::time::Instant, AccessClass)>,
+    /// Each named key's file.
+    key_paths: std::collections::HashMap<u64, NamedKey>,
     /// Operations waiting for their key to be named, and whether each went
     /// through an object opened on a path the record does not keep.
     unresolved: std::collections::VecDeque<(u64, FileOperation, bool)>,
-    /// The keys given to a new file while an object of the deleted file
-    /// that had the key was still open in the record, and that file's path:
-    /// the deleted file's last operations, read after the new file's first,
-    /// are its own ([`Self::record`]).
-    reused_from: std::collections::HashMap<u64, String>,
+    /// The renames asked of the files the record keeps and not yet shown
+    /// done or refused, by key ([`RENAMES_PER_KEY`] at most for a key).
+    undecided: std::collections::HashMap<u64, Vec<UndecidedRename>>,
+    /// Operations made after a rename of their file was asked, through an
+    /// object the rename did not take along: their file is the old name or
+    /// the new one, which the session has not seen yet.
+    parked: std::collections::VecDeque<(u64, FileOperation)>,
     max_keys: usize,
     ttl: std::time::Duration,
     /// When the record last dropped what is older than its TTL.
@@ -1666,6 +1978,52 @@ pub struct FileAccesses {
     /// down to seven eighths of the bound, so that one pass serves many new
     /// files.
     bound_at: usize,
+}
+
+/// The file a key names in the access record.
+#[derive(Debug, Clone)]
+struct NamedKey {
+    path: String,
+    /// When it was last named, and the kernel time (Unix microseconds) of
+    /// the latest operation that named it.
+    seen: std::time::Instant,
+    named_us: u64,
+    class: AccessClass,
+    /// The other files operations carrying the key named lately, newest
+    /// last ([`RENAMES_PER_KEY`] at most): where the record of an object
+    /// of the key can be when its operation names no file (a close read
+    /// after the key went to another file).
+    earlier: Vec<String>,
+}
+
+impl NamedKey {
+    /// `path` was named by an operation carrying the key, other than the
+    /// one it names now.
+    fn remember(&mut self, path: String) {
+        if path == self.path || self.earlier.contains(&path) {
+            return;
+        }
+        if self.earlier.len() >= RENAMES_PER_KEY {
+            self.earlier.remove(0);
+        }
+        self.earlier.push(path);
+    }
+}
+
+/// A rename the access record read and has not seen done or refused.
+#[derive(Debug, Clone)]
+struct UndecidedRename {
+    /// The old name and the new one (canonical); `None` for a new name the
+    /// record does not keep.
+    from: String,
+    to: Option<String>,
+    /// The kernel time of the request.
+    at_us: u64,
+    /// The objects the rename took along at the request (the requester's
+    /// objects of the file), by address and the kernel time each was first
+    /// seen.
+    moved: Vec<(u64, u64)>,
+    seen: std::time::Instant,
 }
 
 /// How often the access record drops what is older than its TTL. A read
@@ -1685,7 +2043,8 @@ impl FileAccesses {
         Self {
             key_paths: std::collections::HashMap::new(),
             unresolved: std::collections::VecDeque::new(),
-            reused_from: std::collections::HashMap::new(),
+            undecided: std::collections::HashMap::new(),
+            parked: std::collections::VecDeque::new(),
             max_keys: max_keys.max(1),
             ttl,
             pruned_at: None,
@@ -1708,7 +2067,8 @@ impl FileAccesses {
     /// monitor's own events, which name files and are not operations of a
     /// holder. `object` is the event's reading ([`read_operation`]),
     /// `file_key` the key it carries, `named` the canonical path of the file
-    /// when the event or its object names one the caller records.
+    /// when the event or its object names one the caller records
+    /// ([`FileObjectPaths::name_at`]), and `at_us` the event's kernel time.
     #[allow(clippy::too_many_arguments)]
     pub fn observe(
         &mut self,
@@ -1720,17 +2080,8 @@ impl FileAccesses {
         now: std::time::Instant,
         table: &FileAccessTable,
     ) {
-        // An operation of a deleted file, through one of its objects, read
-        // after another file got the file's key: it names the deleted
-        // file, and the key stays with the new one.
-        let late = match (file_key, named.as_deref(), object) {
-            (Some(key), Some(path_key), Some((object, _))) => {
-                self.read_after_reuse(key, path_key, object, at_us, table)
-            }
-            _ => false,
-        };
-        if let (Some(key), Some(path_key), false) = (file_key, named.as_ref(), late) {
-            self.learn(key, path_key.clone(), now, table);
+        if let (Some(key), Some(path_key)) = (file_key, named.as_ref()) {
+            self.learn(key, path_key.clone(), at_us, now, table);
         }
         let (Some(pid), Some((object, kind))) = (pid, object) else {
             return;
@@ -1743,72 +2094,47 @@ impl FileAccesses {
             recorded_at: now,
         };
         match (file_key, named) {
-            (Some(key), Some(path_key)) if late => self.note_at(path_key, &op, Some(key), table),
-            (Some(key), _) => self.record(key, op, table),
-            // An open carries no key: it is recorded under its path.
-            (None, Some(path_key)) => self.note_at(path_key, &op, None, table),
+            // The object names its file: the operation is that file's,
+            // whatever the key names now.
+            (key, Some(path_key)) => self.note_at(path_key, &op, key, table),
+            (Some(key), None) => self.record(key, op, table),
             (None, None) => {}
         }
     }
 
-    /// `key` names the file now at `path_key`. A key that named another path
-    /// was renamed: the objects recorded under the old name move with the
-    /// file. A key named for the first time takes the operations that waited
-    /// for it.
+    /// `key` names the file now at `path_key`, by an operation of kernel
+    /// time `at_us`. A key named for the first time takes the operations
+    /// that waited for it. A name older than the key's latest is not taken
+    /// (the operation was read late), and none is while a rename of the file
+    /// asked before the operation is undecided. Nothing moves: a key that
+    /// names another file now is either the same file renamed or a new file
+    /// that got a gone file's key, which the key alone cannot tell.
     pub fn learn(
         &mut self,
         key: u64,
         path_key: String,
+        at_us: u64,
         now: std::time::Instant,
         table: &FileAccessTable,
     ) {
-        let previous = self.key_paths.get(&key).map(|(path, _, _)| path.clone());
-        match previous {
-            Some(old) if old == path_key => {
-                if let Some(entry) = self.key_paths.get_mut(&key) {
-                    entry.1 = now;
-                }
+        if self
+            .undecided
+            .get(&key)
+            .is_some_and(|renames| renames.iter().any(|rename| rename.at_us <= at_us))
+        {
+            return;
+        }
+        match self.key_paths.get_mut(&key) {
+            Some(named) if named.path == path_key => {
+                named.seen = now;
+                named.named_us = named.named_us.max(at_us);
                 return;
             }
-            Some(old) => {
-                // A key that names another file now: the file was renamed,
-                // and its objects come along. Or the file is gone and the
-                // kernel reused its key's address for a new one: every object
-                // of the old file was closed, or the record saw it deleted,
-                // and nothing of it is this file's (an address is reused only
-                // once nothing references it). Only the objects of the file
-                // that had the key move (`PathAccesses::take_file`).
-                let (moved, spent, left_open) = match table.get_mut(&old) {
-                    Some(mut records) => {
-                        let moved = records.take_file(key);
-                        let left_open = moved.is_none()
-                            && records.deleted_under(key)
-                            && records
-                                .objects
-                                .iter()
-                                .any(|o| o.key == Some(key) && o.closed_at_us.is_none());
-                        (moved, records.is_spent(), left_open)
-                    }
-                    None => (None, false, false),
-                };
-                if moved.is_some() && spent {
-                    table.remove(&old);
-                }
-                if left_open {
-                    if self.reused_from.len() >= REUSED_KEYS_MAX {
-                        self.reused_from.clear();
-                    }
-                    self.reused_from.insert(key, old.clone());
-                } else {
-                    self.reused_from.remove(&key);
-                }
-                if let Some(records) = moved {
-                    let at_us = records.objects.iter().map(|o| o.first_at_us).max();
-                    self.with_entry(table, path_key.clone(), at_us.unwrap_or(0), now, |entry| {
-                        entry.merge(records)
-                    });
-                }
+            Some(named) if at_us < named.named_us => {
+                named.remember(path_key);
+                return;
             }
+            Some(_) => {}
             None => {
                 let waiting: Vec<(FileOperation, bool)> = self
                     .unresolved
@@ -1842,6 +2168,17 @@ impl FileAccesses {
                 }
             }
         }
+        self.name_key(key, path_key, at_us, now, table);
+    }
+
+    fn name_key(
+        &mut self,
+        key: u64,
+        path_key: String,
+        at_us: u64,
+        now: std::time::Instant,
+        table: &FileAccessTable,
+    ) {
         if self.key_paths.len() >= self.max_keys && !self.key_paths.contains_key(&key) {
             self.bound_keys(now);
         }
@@ -1851,7 +2188,23 @@ impl FileAccesses {
             Some(_) => AccessClass::Other,
             None => (self.classify)(&path_key),
         };
-        self.key_paths.insert(key, (path_key, now, class));
+        let mut earlier = Vec::new();
+        if let Some(mut before) = self.key_paths.remove(&key) {
+            let old = std::mem::take(&mut before.path);
+            before.remember(old);
+            before.earlier.retain(|path| *path != path_key);
+            earlier = before.earlier;
+        }
+        self.key_paths.insert(
+            key,
+            NamedKey {
+                path: path_key,
+                seen: now,
+                named_us: at_us,
+                class,
+                earlier,
+            },
+        );
     }
 
     /// The named keys are full: drop those older than the TTL, then, down to
@@ -1862,7 +2215,7 @@ impl FileAccesses {
     fn bound_keys(&mut self, now: std::time::Instant) {
         let ttl = self.ttl;
         self.key_paths
-            .retain(|_, (_, seen, _)| now.saturating_duration_since(*seen) < ttl);
+            .retain(|_, named| now.saturating_duration_since(named.seen) < ttl);
         let target = self.max_keys - self.max_keys / 8;
         let excess = self
             .key_paths
@@ -1874,7 +2227,7 @@ impl FileAccesses {
         let mut order: Vec<(AccessClass, std::time::Instant, u64)> = self
             .key_paths
             .iter()
-            .map(|(key, (_, seen, class))| (*class, *seen, *key))
+            .map(|(key, named)| (named.class, named.seen, *key))
             .collect();
         order.sort_unstable();
         for (_, _, key) in order.into_iter().take(excess) {
@@ -1882,54 +2235,232 @@ impl FileAccesses {
         }
     }
 
-    /// `op` went through an object of the file `key` names: recorded under
-    /// its path (dropped for an excluded file), or kept until the key is
-    /// named.
+    /// `op` went through an object of the file `key` names, an object whose
+    /// name the caller does not know: filed with the object's record, under
+    /// the file the key names or one of an undecided rename of it; held
+    /// while a rename of the file asked before it is undecided and did not
+    /// take the object along; dropped for an excluded file; or kept until
+    /// the key is named.
     pub fn record(&mut self, key: u64, op: FileOperation, table: &FileAccessTable) {
-        // The last operations of a deleted file whose key another file got
-        // in the meantime (its close, read after the new file's first
-        // operation) stay with the deleted file.
-        if let Some(previous) = self.reused_from.get(&key) {
-            let theirs = table.get(previous).is_some_and(|records| {
-                records.holds_deleted_files_object(key, op.object, op.at_us)
-            });
-            if theirs {
-                let previous = previous.clone();
-                self.note_at(previous, &op, Some(key), table);
-                return;
+        if self.undecided.get(&key).is_some_and(|renames| {
+            renames.iter().any(|rename| {
+                rename.at_us < op.at_us && !rename.moved.iter().any(|(o, _)| *o == op.object)
+            })
+        }) {
+            if self.parked.len() >= PARKED_ACCESSES_MAX {
+                self.parked.pop_front();
             }
+            self.parked.push_back((key, op));
+            return;
         }
-        if let Some((path, _, class)) = self.key_paths.get(&key) {
-            if *class == AccessClass::Excluded {
+        if let Some(path) = self.placed(key, op.object, op.at_us, table) {
+            self.note_at(path, &op, Some(key), table);
+            return;
+        }
+        if let Some(named) = self.key_paths.get(&key) {
+            if named.class == AccessClass::Excluded {
                 return;
             }
-            let path = path.clone();
+            let path = named.path.clone();
             self.note_at(path, &op, Some(key), table);
             return;
         }
         self.wait(key, op, false);
     }
 
-    /// Whether an operation that names `path_key` and carries `key`,
-    /// through `object` at `at_us`, is a deleted file's, read after another
-    /// file got its key: the key names another path now, and the record of
-    /// `path_key` saw the file with that key deleted and holds `object` as
-    /// one of its open objects. Learning the key from it would move the new
-    /// file's objects to the deleted file's path.
-    fn read_after_reuse(
-        &self,
+    /// The file whose record holds `object` at `at_us`, among the file
+    /// `key` names, the files it named lately and the names of its
+    /// undecided renames.
+    fn placed(&self, key: u64, object: u64, at_us: u64, table: &FileAccessTable) -> Option<String> {
+        let named = self.key_paths.get(&key);
+        let renames = self.undecided.get(&key).into_iter().flatten();
+        named
+            .map(|named| named.path.as_str())
+            .into_iter()
+            .chain(
+                named
+                    .into_iter()
+                    .flat_map(|named| named.earlier.iter().rev().map(String::as_str)),
+            )
+            .chain(renames.flat_map(|rename| {
+                std::iter::once(rename.from.as_str()).chain(rename.to.as_deref())
+            }))
+            .find(|path| {
+                table
+                    .get(*path)
+                    .is_some_and(|records| records.object(object, at_us).is_some())
+            })
+            .map(str::to_string)
+    }
+
+    /// `requester` asked, at kernel time `at_us`, through `renaming_object`,
+    /// to rename the file whose key is `key` from `from` to `to` (canonical;
+    /// `None` for a name the record does not keep). The file system can
+    /// refuse it, and the session reads the request, not its outcome: the
+    /// requester's objects of the file (the renaming object among them) go
+    /// to the new name at once, and the record keeps the rename undecided
+    /// until it is shown done or refused ([`Self::rename_resolved`]). Until
+    /// then the operations made after it through the file's other objects
+    /// are held, and the key keeps its name.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rename_asked(
+        &mut self,
         key: u64,
-        path_key: &str,
-        object: u64,
+        from: String,
+        to: Option<String>,
         at_us: u64,
+        requester: u32,
+        renaming_object: Option<u64>,
+        now: std::time::Instant,
         table: &FileAccessTable,
-    ) -> bool {
-        self.key_paths
-            .get(&key)
-            .is_some_and(|(path, _, _)| path != path_key)
-            && table
-                .get(path_key)
-                .is_some_and(|records| records.holds_deleted_files_object(key, object, at_us))
+    ) {
+        if to.as_deref() == Some(from.as_str()) {
+            return;
+        }
+        let mut moved = Vec::new();
+        if let Some(to) = &to {
+            if let Some(records) =
+                self.take_file(table, &from, key, at_us, renaming_object, Some(requester))
+            {
+                moved = records
+                    .objects
+                    .iter()
+                    .map(|o| (o.object, o.first_at_us))
+                    .collect();
+                self.with_entry(table, to.clone(), at_us, now, |entry| entry.merge(records));
+            }
+        }
+        let max_keys = (self.max_keys / 16).max(1);
+        if self.undecided.len() >= max_keys && !self.undecided.contains_key(&key) {
+            let ttl = self.ttl;
+            self.undecided.retain(|_, renames| {
+                renames.retain(|rename| now.saturating_duration_since(rename.seen) < ttl);
+                !renames.is_empty()
+            });
+            if self.undecided.len() >= max_keys {
+                if let Some(oldest) = self
+                    .undecided
+                    .iter()
+                    .filter_map(|(key, renames)| renames.last().map(|r| (*key, r.seen)))
+                    .min_by_key(|(_, seen)| *seen)
+                    .map(|(key, _)| key)
+                {
+                    self.undecided.remove(&oldest);
+                }
+            }
+        }
+        let renames = self.undecided.entry(key).or_default();
+        if renames.len() >= RENAMES_PER_KEY {
+            renames.remove(0);
+        }
+        renames.push(UndecidedRename {
+            from,
+            to,
+            at_us,
+            moved,
+            seen: now,
+        });
+    }
+
+    /// The session saw whether a rename the record holds undecided took
+    /// ([`FileObjectPaths::witness`]). Done: the file's other objects go to
+    /// the new name, and the key names it. Refused: the objects the rename
+    /// took along at the request come back. Either way the operations held
+    /// for it are filed.
+    pub fn rename_resolved(
+        &mut self,
+        outcome: &RenameOutcome,
+        now: std::time::Instant,
+        table: &FileAccessTable,
+    ) {
+        let key = outcome.key;
+        let Some(renames) = self.undecided.get_mut(&key) else {
+            return;
+        };
+        let Some(index) = renames
+            .iter()
+            .position(|rename| rename.at_us == outcome.at_us && rename.from == outcome.from)
+        else {
+            return;
+        };
+        let rename = renames.remove(index);
+        if renames.is_empty() {
+            self.undecided.remove(&key);
+        }
+        if outcome.done {
+            let rest = self.take_file(table, &rename.from, key, rename.at_us, None, None);
+            match &rename.to {
+                Some(to) => {
+                    if let Some(records) = rest {
+                        self.with_entry(table, to.clone(), rename.at_us, now, |entry| {
+                            entry.merge(records)
+                        });
+                    }
+                    if self
+                        .key_paths
+                        .get(&key)
+                        .is_none_or(|named| named.named_us <= rename.at_us)
+                    {
+                        self.name_key(key, to.clone(), rename.at_us, now, table);
+                    }
+                }
+                // The file left the names the record keeps.
+                None => {
+                    self.key_paths.remove(&key);
+                }
+            }
+        } else if let Some(to) = &rename.to {
+            let back = match table.get_mut(to) {
+                Some(mut records) => records
+                    .take_objects(&rename.moved)
+                    .map(|taken| (taken, records.is_spent())),
+                None => None,
+            };
+            if let Some((records, spent)) = back {
+                if spent {
+                    table.remove(to);
+                }
+                self.with_entry(table, rename.from.clone(), rename.at_us, now, |entry| {
+                    entry.merge(records)
+                });
+            }
+        }
+        let held: Vec<FileOperation> = self
+            .parked
+            .iter()
+            .filter(|(parked_key, _)| *parked_key == key)
+            .map(|(_, op)| op.clone())
+            .collect();
+        if !held.is_empty() {
+            self.parked.retain(|(parked_key, _)| *parked_key != key);
+            for op in held {
+                self.record(key, op, table);
+            }
+        }
+    }
+
+    /// [`PathAccesses::take_file`] on the record of `path_key`, which goes
+    /// when nothing is left of it.
+    fn take_file(
+        &mut self,
+        table: &FileAccessTable,
+        path_key: &str,
+        key: u64,
+        at_us: u64,
+        renaming_object: Option<u64>,
+        owner: Option<u32>,
+    ) -> Option<PathAccesses> {
+        let (taken, spent) = match table.get_mut(path_key) {
+            Some(mut records) => {
+                let taken = records.take_file(key, at_us, renaming_object, owner);
+                (taken, records.is_spent())
+            }
+            None => (None, false),
+        };
+        if taken.is_some() && spent {
+            table.remove(path_key);
+        }
+        taken
     }
 
     /// One FileIo operation of `pid` through `object`, an object the session
@@ -1962,14 +2493,14 @@ impl FileAccesses {
             at_us,
             recorded_at: now,
         };
-        let Some((path, _, class)) = self.key_paths.get(&key) else {
+        let Some(named) = self.key_paths.get(&key) else {
             self.wait(key, op, true);
             return;
         };
-        if *class == AccessClass::Excluded {
+        if named.class == AccessClass::Excluded {
             return;
         }
-        let path = path.clone();
+        let path = named.path.clone();
         if table
             .get(&path)
             .is_some_and(|records| records.key_alive_at(key, at_us))
@@ -2005,6 +2536,16 @@ impl FileAccesses {
         if now.saturating_duration_since(pruned_at) >= FILE_ACCESS_PRUNE_PERIOD {
             self.pruned_at = Some(now);
             table.retain(|_, records| !records.prune(now, ttl));
+            // A rename the session never saw decided, and the operations
+            // held for it, go with the TTL: those operations name no file.
+            self.undecided.retain(|_, renames| {
+                renames.retain(|rename| now.saturating_duration_since(rename.seen) < ttl);
+                !renames.is_empty()
+            });
+            let undecided = &self.undecided;
+            self.parked.retain(|(key, op)| {
+                undecided.contains_key(key) && now.saturating_duration_since(op.recorded_at) < ttl
+            });
         }
     }
 
@@ -2100,29 +2641,9 @@ impl FileAccesses {
         counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// The file whose key is `key` was deleted at kernel time `at_us`
-    /// ([`PathAccesses::note_deleted`]): `named` is its canonical path when
-    /// the event or its object names one, else the path the key names. A
-    /// later name of the key is another file's
-    /// ([`PathAccesses::take_file`]). Only a file the record holds is marked.
-    pub fn note_deleted(
-        &mut self,
-        key: u64,
-        named: Option<String>,
-        at_us: u64,
-        table: &FileAccessTable,
-    ) {
-        let Some(path_key) = named.or_else(|| self.path_of(key).map(str::to_string)) else {
-            return;
-        };
-        if let Some(mut records) = table.get_mut(&path_key) {
-            records.note_deleted(key, at_us);
-        }
-    }
-
     /// The path `key` names, if known.
     pub fn path_of(&self, key: u64) -> Option<&str> {
-        self.key_paths.get(&key).map(|(path, _, _)| path.as_str())
+        self.key_paths.get(&key).map(|named| named.path.as_str())
     }
 }
 
@@ -2195,31 +2716,56 @@ pub fn forgot_at(table: &FileAccessTable, path_key: &str, at_ms: u64) -> bool {
         .is_some_and(|records| records.forgot(at_ms.saturating_mul(1_000)))
 }
 
-/// A rename moves a file's latest write with its content: what is now under
-/// `new_key` was written under `old_key`. The write keeps its kernel time,
-/// so it explains events on the new name until a later write does, and
-/// never an event before it. `keep` is the table's TTL. `true` when a write
-/// moved.
+/// A rename moves a file's content: what is now under `new_key` was written
+/// under `old_key`. The write nearest before the rename (asked at `at_ms`)
+/// comes along when `renamer` accepts its actor, the process that asked the
+/// rename: the session reads the request, not its outcome, and a refused
+/// rename must not make another process the writer of the new name. The
+/// write keeps its kernel time, so it explains events on the new name until
+/// a later write does, and never an event before it. `keep` is the table's
+/// TTL. The kernel time of the write carried, if one was.
 pub fn carry_write_record<V: Clone>(
     writes: &dashmap::DashMap<String, PathActorRecords<V>>,
     old_key: &str,
     new_key: &str,
+    at_ms: u64,
     keep: impl Fn(&V) -> bool,
-) -> bool {
+    renamer: impl Fn(&V) -> bool,
+) -> Option<u64> {
     if old_key == new_key {
-        return false;
+        return None;
     }
-    let Some(record) = writes
+    let record = writes
         .get(old_key)
-        .and_then(|records| records.latest(&keep).cloned())
-    else {
-        return false;
-    };
+        .and_then(|records| records.explaining(at_ms, &keep).cloned())
+        .filter(|record| renamer(&record.actor))?;
     writes
         .entry(new_key.to_string())
         .or_default()
         .push(record.at_ms, record.actor);
-    true
+    Some(record.at_ms)
+}
+
+/// A rename that carried its renamer's write of `carried_ms` to `new_key`
+/// ([`carry_write_record`]) was refused: the write goes from the new name.
+/// `true` when it was still there.
+pub fn withdraw_carried_write<V: Clone>(
+    writes: &dashmap::DashMap<String, PathActorRecords<V>>,
+    new_key: &str,
+    carried_ms: u64,
+    renamer: impl Fn(&V) -> bool,
+) -> bool {
+    let (withdrawn, empty) = match writes.get_mut(new_key) {
+        Some(mut records) => {
+            let withdrawn = records.withdraw(carried_ms, renamer);
+            (withdrawn, records.is_empty())
+        }
+        None => (false, false),
+    };
+    if empty {
+        writes.remove(new_key);
+    }
+    withdrawn
 }
 
 /// Whether an operation the kernel saw at `record_ms` can be the one behind
@@ -2371,10 +2917,10 @@ mod tests {
     }
 
     /// The handler's table rules (`l7_etw::handle_fileio_event`), applied to
-    /// decoded events: the object table (renames followed by the file's
-    /// other objects), the write and namespace records (kernel time), the
-    /// rename carry, and the access record (deletes marked) through the same
-    /// `read_operation` and `FileAccesses::observe` the handler calls.
+    /// decoded events: the object table (renames, witnessed, followed by the
+    /// file's other objects once done), the write and namespace records
+    /// (kernel time), the rename carry, and the access record through the
+    /// same `read_operation` and `FileAccesses` calls the handler makes.
     struct Replay {
         objects: FileObjectPaths,
         writes: dashmap::DashMap<String, PathActorRecords<u32>>,
@@ -2389,6 +2935,9 @@ mod tests {
         published: bool,
         /// Which set of roots is in force (`fim_attribution::roots_version`).
         roots: u64,
+        /// The start time of the process holding each pid (the process
+        /// table's `started_at`); a pid absent here has an unknown start.
+        started: std::collections::HashMap<u32, i64>,
     }
 
     /// The monitor's own process in the replays.
@@ -2412,6 +2961,7 @@ mod tests {
                 unrecorded: None,
                 published: true,
                 roots: 1,
+                started: std::collections::HashMap::new(),
             }
         }
 
@@ -2430,36 +2980,52 @@ mod tests {
             self.published && self.unrecorded.is_none_or(|dir| !path.starts_with(dir))
         }
 
+        /// The handler's `note_access`: the operation goes to the access
+        /// record under the name its object gives it.
         fn note(
             &mut self,
             pid: Option<u32>,
             object: Option<(u64, ObjectUse)>,
             file_key: Option<u64>,
-            named: Option<&str>,
+            name: &ObjectName,
             at_us: u64,
         ) {
-            if access_is_elsewhere(&self.objects, object, named.is_some()) {
-                if let (Some(pid), Some(object)) = (pid, object) {
-                    self.accesses.observe_elsewhere(
-                        pid,
-                        object,
-                        file_key,
-                        at_us,
-                        std::time::Instant::now(),
-                        &self.access_table,
-                    );
+            let now = std::time::Instant::now();
+            match name {
+                ObjectName::Elsewhere => {
+                    if let (Some(pid), Some(object)) = (pid, object) {
+                        self.accesses.observe_elsewhere(
+                            pid,
+                            object,
+                            file_key,
+                            at_us,
+                            now,
+                            &self.access_table,
+                        );
+                    }
                 }
-                return;
+                name => self.accesses.observe(
+                    pid,
+                    object,
+                    file_key,
+                    name.known().map(Self::key),
+                    at_us,
+                    now,
+                    &self.access_table,
+                ),
             }
-            self.accesses.observe(
-                pid,
-                object,
-                file_key,
-                named.map(Self::key),
-                at_us,
-                std::time::Instant::now(),
-                &self.access_table,
-            );
+        }
+
+        /// The handler's `rename_resolved`: the access record files what it
+        /// held, and a refused rename's carried write goes.
+        fn resolved(&mut self, outcome: RenameOutcome) {
+            self.accesses
+                .rename_resolved(&outcome, std::time::Instant::now(), &self.access_table);
+            if let (false, Some(carried_ms)) = (outcome.done, outcome.carried_ms) {
+                withdraw_carried_write(&self.writes, &outcome.to, carried_ms, |actor| {
+                    *actor == outcome.requester
+                });
+            }
         }
 
         /// One event of `pid` at kernel time `at_us` (Unix microseconds),
@@ -2474,7 +3040,9 @@ mod tests {
             };
             let reading = read_operation(opcode, &action);
             if let (Some((fo, _)), Some(key)) = (reading.object, file_key) {
-                self.objects.follow(fo, key, now);
+                for outcome in self.objects.witness(fo, key) {
+                    self.resolved(outcome);
+                }
             }
             if pid == MONITOR {
                 // The monitor's own events only name files.
@@ -2488,17 +3056,17 @@ mod tests {
                         self.objects.opened(fo, path, attributable, at_us, now)
                     }
                     FileIoAction::Release { file_object } => {
-                        let path = self.objects.released(file_object);
-                        self.note(None, None, file_key, path.as_deref(), 0);
+                        let name = self.objects.released_at(file_object, file_key, at_us);
+                        self.note(None, None, file_key, &name, at_us);
                         if opcode == FILEIO_CLOSE {
-                            self.objects.freed(file_object);
+                            self.objects.freed(file_object, at_us, now);
                         }
                     }
                     FileIoAction::Access { file_object }
                     | FileIoAction::Write { file_object }
                     | FileIoAction::SetInfo { file_object, .. } => {
-                        let path = self.objects.path(file_object);
-                        self.note(None, None, file_key, path.as_deref(), 0);
+                        let name = self.objects.name_at(file_object, file_key, at_us);
+                        self.note(None, None, file_key, &name, at_us);
                     }
                     _ => {}
                 }
@@ -2516,10 +3084,16 @@ mod tests {
                         self.objects
                             .opened(fo, path.clone(), attributable, at_us, now);
                         if deletes_on_close {
-                            self.objects.deletes_on_close(fo, pid);
+                            let opener = DeleteOnCloseOpener {
+                                pid,
+                                started_at: self.started.get(&pid).copied(),
+                                process_name: format!("image-{pid}"),
+                                process_path: String::new(),
+                            };
+                            self.objects.deletes_on_close(fo, opener, at_us);
                         }
-                        let named = self.objects.path(fo);
-                        self.note(Some(pid), reading.object, file_key, named.as_deref(), at_us);
+                        let name = self.objects.name_at(fo, None, at_us);
+                        self.note(Some(pid), reading.object, file_key, &name, at_us);
                     }
                     if deletes_on_close && self.attributable(&path) {
                         self.record(Table::Removals, &path, at_ms, pid);
@@ -2529,49 +3103,43 @@ mod tests {
                     }
                 }
                 FileIoAction::Write { file_object } => {
-                    let path = self.objects.path(file_object);
-                    self.note(Some(pid), reading.object, file_key, path.as_deref(), at_us);
-                    if let Some(path) = path.filter(|_| reading.table_write) {
-                        self.record(Table::Writes, &path, at_ms, pid);
+                    let name = self.objects.name_at(file_object, file_key, at_us);
+                    self.note(Some(pid), reading.object, file_key, &name, at_us);
+                    if let (Some(path), true) = (name.known(), reading.table_write) {
+                        self.record(Table::Writes, path, at_ms, pid);
                     }
                 }
                 FileIoAction::Release { file_object } => {
                     let remover = (opcode == FILEIO_CLEANUP)
-                        .then(|| self.objects.delete_on_close_owner(file_object))
+                        .then(|| self.objects.delete_on_close_owner(file_object, at_us))
                         .flatten();
-                    let path = self.objects.released(file_object);
-                    self.note(Some(pid), reading.object, file_key, path.as_deref(), at_us);
-                    if let (Some(remover), Some(path)) = (remover, path) {
-                        self.deleted(file_key, Some(&path), at_us);
-                        self.record(Table::Removals, &path, at_ms, remover);
+                    let name = self.objects.released_at(file_object, file_key, at_us);
+                    self.note(Some(pid), reading.object, file_key, &name, at_us);
+                    // The opener is the remover only while the pid is still
+                    // its own.
+                    if let (Some(remover), Some(path)) = (remover, name.known()) {
+                        if remover.holds_pid(self.started.get(&remover.pid).copied()) {
+                            self.record(Table::Removals, path, at_ms, remover.pid);
+                        }
                     }
                     if opcode == FILEIO_CLOSE {
-                        self.objects.freed(file_object);
+                        self.objects.freed(file_object, at_us, now);
                     }
                 }
                 FileIoAction::Access { file_object }
                 | FileIoAction::SetInfo { file_object, .. } => {
-                    let path = self.objects.path(file_object);
-                    self.note(Some(pid), reading.object, file_key, path.as_deref(), at_us);
+                    let name = self.objects.name_at(file_object, file_key, at_us);
+                    self.note(Some(pid), reading.object, file_key, &name, at_us);
                 }
-                FileIoAction::Delete { file_object } => {
-                    let path = self.objects.path(file_object);
-                    self.note(Some(pid), reading.object, file_key, path.as_deref(), at_us);
-                    self.deleted(file_key, path.as_deref(), at_us);
-                    if let Some(path) = path {
-                        self.record(Table::Removals, &path, at_ms, pid);
-                    }
-                }
-                FileIoAction::Rename { file_object } => {
-                    let path = self.objects.path(file_object);
-                    self.note(Some(pid), reading.object, file_key, path.as_deref(), at_us);
-                    if let Some(path) = path {
-                        self.record(Table::Removals, &path, at_ms, pid);
+                FileIoAction::Delete { file_object } | FileIoAction::Rename { file_object } => {
+                    let name = self.objects.name_at(file_object, file_key, at_us);
+                    self.note(Some(pid), reading.object, file_key, &name, at_us);
+                    if let Some(path) = name.known() {
+                        self.record(Table::Removals, path, at_ms, pid);
                     }
                 }
                 FileIoAction::DeletePath { path, .. } => {
                     if self.attributable(&path) {
-                        self.deleted(file_key, Some(&path), at_us);
                         self.record(Table::Removals, &path, at_ms, pid);
                     }
                 }
@@ -2581,31 +3149,54 @@ mod tests {
                 } => {
                     let attributable = self.attributable(&new_path);
                     if let Some(fo) = file_object {
-                        let old = self.objects.path(fo);
-                        if let (Some(key), Some(old)) = (file_key, old.as_deref()) {
+                        let old = self.objects.name_at(fo, file_key, at_us);
+                        if let (Some(key), Some(old)) = (file_key, old.known()) {
+                            let carried = attributable
+                                .then(|| {
+                                    carry_write_record(
+                                        &self.writes,
+                                        &Self::key(old),
+                                        &Self::key(&new_path),
+                                        at_ms,
+                                        |_| true,
+                                        |actor| *actor == pid,
+                                    )
+                                })
+                                .flatten();
                             self.objects.renamed(
                                 key,
                                 old,
                                 new_path.clone(),
                                 attributable,
                                 at_us,
+                                fo,
+                                pid,
+                                carried,
                                 now,
                             );
+                            self.accesses.rename_asked(
+                                key,
+                                Self::key(old),
+                                attributable.then(|| Self::key(&new_path)),
+                                at_us,
+                                pid,
+                                Some(fo),
+                                now,
+                                &self.access_table,
+                            );
+                        }
+                        if let Some(old) = old.known() {
+                            self.record(Table::Removals, old, at_ms, pid);
                         }
                         self.objects
                             .moved(fo, new_path.clone(), attributable, at_us, now);
-                        if let Some(old) = old {
-                            carry_write_record(
-                                &self.writes,
-                                &Self::key(&old),
-                                &Self::key(&new_path),
-                                |_| true,
-                            );
-                            self.record(Table::Removals, &old, at_ms, pid);
-                        }
                     }
-                    let named = Some(new_path.as_str()).filter(|_| attributable);
-                    self.note(Some(pid), reading.object, file_key, named, at_us);
+                    let name = if attributable {
+                        ObjectName::Known(new_path.clone())
+                    } else {
+                        ObjectName::Unknown
+                    };
+                    self.note(Some(pid), reading.object, file_key, &name, at_us);
                     if attributable {
                         self.record(Table::Removals, &new_path, at_ms, pid);
                     }
@@ -2621,14 +3212,6 @@ mod tests {
                 Table::Removals => &self.removals,
             };
             table.entry(Self::key(path)).or_default().push(at_ms, pid);
-        }
-
-        /// The handler's `note_deleted`.
-        fn deleted(&mut self, file_key: Option<u64>, named: Option<&str>, at_us: u64) {
-            if let Some(key) = file_key {
-                self.accesses
-                    .note_deleted(key, named.map(Self::key), at_us, &self.access_table);
-            }
         }
 
         /// The process that wrote `path` by the operation nearest before
@@ -2943,24 +3526,51 @@ mod tests {
             .entry("c:/s/local state.tmp".to_string())
             .or_default()
             .push(save - 400, 3336);
-        assert!(carry_write_record(
-            &writes,
-            "c:/s/local state.tmp",
-            "c:/s/local state",
-            |_| true
-        ));
-        assert!(!carry_write_record(
-            &writes,
-            "c:/s/local state",
-            "c:/s/local state",
-            |_| true
-        ));
-        assert!(!carry_write_record(
-            &writes,
-            "c:/s/none",
-            "c:/s/local state",
-            |_| true
-        ));
+        // Only the renamer's own write is carried.
+        assert_eq!(
+            carry_write_record(
+                &writes,
+                "c:/s/local state.tmp",
+                "c:/s/local state",
+                save,
+                |_| true,
+                |&actor| actor == 4242
+            ),
+            None
+        );
+        assert_eq!(
+            carry_write_record(
+                &writes,
+                "c:/s/local state.tmp",
+                "c:/s/local state",
+                save,
+                |_| true,
+                |&actor| actor == 3336
+            ),
+            Some(save - 400)
+        );
+        assert_eq!(
+            carry_write_record(
+                &writes,
+                "c:/s/local state",
+                "c:/s/local state",
+                save,
+                |_| true,
+                |_| true
+            ),
+            None
+        );
+        assert_eq!(
+            carry_write_record(
+                &writes,
+                "c:/s/none",
+                "c:/s/local state",
+                save,
+                |_| true,
+                |_| true
+            ),
+            None
+        );
         let lookup = |event_ms: u64| {
             writes
                 .get("c:/s/local state")
@@ -3720,15 +4330,52 @@ mod tests {
             None,
             s + 700,
         );
-        // The rename moves the record to the store.
+        // A key that turns up under another name moves nothing: a gone
+        // file's key goes to the next file.
         observe(
             &mut accesses,
-            Some(1840),
-            Some((0x55, ObjectUse::Use)),
+            Some(2222),
+            Some((0x57, ObjectUse::Use)),
             Some(7),
-            Some("c:/s/store"),
-            s + 800,
+            Some("c:/s/other"),
+            s + 750,
         );
+        assert_eq!(
+            standing("c:/s/a.tmp", 3264, s + 1_000),
+            HolderStanding::AnothersObject
+        );
+        assert_eq!(accesses.path_of(7), Some("c:/s/other"));
+        // A rename through 0x55 moves the requester's objects of the file
+        // (the renaming object among them) at once; the others wait for
+        // the rename to be shown done.
+        accesses.rename_asked(
+            7,
+            "c:/s/a.tmp".to_string(),
+            Some("c:/s/store".to_string()),
+            s + 800,
+            1840,
+            Some(0x55),
+            now,
+            &table,
+        );
+        assert_eq!(
+            standing("c:/s/store", 3264, s + 1_000),
+            HolderStanding::AnothersObject
+        );
+        accesses.rename_resolved(
+            &RenameOutcome {
+                key: 7,
+                from: "c:/s/a.tmp".to_string(),
+                to: "c:/s/store".to_string(),
+                at_us: s + 800,
+                requester: 1840,
+                carried_ms: None,
+                done: true,
+            },
+            now,
+            &table,
+        );
+        assert_eq!(accesses.path_of(7), Some("c:/s/store"));
         assert_eq!(
             standing("c:/s/store", 3264, s + 1_000),
             HolderStanding::AnothersObject
@@ -4159,10 +4806,10 @@ mod tests {
         let mut accesses = FileAccesses::new(8, std::time::Duration::from_secs(40))
             .bounded(1_000, store_is_sensitive);
         let t0 = std::time::Instant::now();
-        accesses.learn(1, "c:/u/store".to_string(), t0, &table);
+        accesses.learn(1, "c:/u/store".to_string(), 1, t0, &table);
         for i in 2..=40u64 {
             let at = t0 + std::time::Duration::from_millis(i);
-            accesses.learn(i, format!("c:/u/temp/f{i}.o"), at, &table);
+            accesses.learn(i, format!("c:/u/temp/f{i}.o"), i, at, &table);
             assert!(accesses.key_paths.len() <= 8);
         }
         assert_eq!(accesses.path_of(1), Some("c:/u/store"));
@@ -4170,17 +4817,21 @@ mod tests {
         assert_eq!(accesses.path_of(2), None);
     }
 
-    /// A key naming another file is a rename only while an object of the
-    /// file it named is open: once every one was closed, the kernel can
-    /// reuse the key's address for a new file, which takes none of the old
-    /// file's objects.
+    /// The kernel can reuse a gone file's key for a new file, which takes
+    /// none of the old file's objects; a rename of the new file moves its
+    /// own objects only, never the gone file's.
     #[test]
     fn a_reused_key_does_not_carry_a_gone_files_objects() {
         let table = FileAccessTable::new("test_reuse");
         let mut accesses = FileAccesses::new(64, std::time::Duration::from_secs(40));
         let now = std::time::Instant::now();
         let s = 1_000_000u64;
-        let mut observe = |pid: u32, object: u64, kind: ObjectUse, named: &str, at_us: u64| {
+        let observe = |accesses: &mut FileAccesses,
+                       pid: u32,
+                       object: u64,
+                       kind: ObjectUse,
+                       named: &str,
+                       at_us: u64| {
             accesses.observe(
                 Some(pid),
                 Some((object, kind)),
@@ -4192,17 +4843,67 @@ mod tests {
             );
         };
         // A temp file written, closed and deleted: every object closed.
-        observe(5, 0x1, ObjectUse::Use, "c:/t/old.o", s);
-        observe(5, 0x1, ObjectUse::Cleanup, "c:/t/old.o", s + 10);
-        observe(5, 0x1, ObjectUse::Close, "c:/t/old.o", s + 20);
+        observe(&mut accesses, 5, 0x1, ObjectUse::Use, "c:/t/old.o", s);
+        observe(
+            &mut accesses,
+            5,
+            0x1,
+            ObjectUse::Cleanup,
+            "c:/t/old.o",
+            s + 10,
+        );
+        observe(
+            &mut accesses,
+            5,
+            0x1,
+            ObjectUse::Close,
+            "c:/t/old.o",
+            s + 20,
+        );
         // A new file at the reused address.
-        observe(6, 0x2, ObjectUse::Use, "c:/t/new.o", s + 1_000);
+        observe(
+            &mut accesses,
+            6,
+            0x2,
+            ObjectUse::Use,
+            "c:/t/new.o",
+            s + 1_000,
+        );
         assert_eq!(table.get("c:/t/new.o").map(|r| r.len()), Some(1));
         assert!(table.get("c:/t/old.o").is_some(), "left to its TTL");
-        // A rename: an object of the file still open.
-        observe(6, 0x2, ObjectUse::Use, "c:/t/new.rlib", s + 2_000);
+        // The key under another name moves nothing by itself.
+        observe(
+            &mut accesses,
+            6,
+            0x3,
+            ObjectUse::Use,
+            "c:/t/other",
+            s + 1_500,
+        );
+        assert_eq!(table.get("c:/t/new.o").map(|r| r.len()), Some(1));
+        // A rename of the new file through its object: that object takes the
+        // new name at the request; the gone file's stays where it was.
+        accesses.rename_asked(
+            9,
+            "c:/t/new.o".to_string(),
+            Some("c:/t/new.rlib".to_string()),
+            s + 2_000,
+            6,
+            Some(0x2),
+            now,
+            &table,
+        );
+        observe(
+            &mut accesses,
+            6,
+            0x2,
+            ObjectUse::Use,
+            "c:/t/new.rlib",
+            s + 2_001,
+        );
         assert!(table.get("c:/t/new.o").is_none(), "moved");
         assert_eq!(table.get("c:/t/new.rlib").map(|r| r.len()), Some(1));
+        assert_eq!(table.get("c:/t/old.o").map(|r| r.len()), Some(1));
     }
 
     /// A service churning small files of its own outside the watched trees
@@ -4522,34 +5223,32 @@ mod tests {
     fn an_object_opened_elsewhere_is_known_until_freed_or_reopened() {
         let now = std::time::Instant::now();
         let mut objects = FileObjectPaths::new(16, std::time::Duration::from_secs(120));
-        objects.opened(FO, "C:/w/a".to_string(), true, 0, now);
-        objects.opened(FO, "C:/elsewhere/b".to_string(), false, 0, now);
+        objects.opened(FO, "C:/w/a".to_string(), true, 1, now);
+        objects.opened(FO, "C:/elsewhere/b".to_string(), false, 2, now);
         assert!(objects.opened_elsewhere(FO));
         assert_eq!(objects.path(FO), None);
-        assert_eq!(objects.released(FO), None);
+        assert_eq!(objects.released_at(FO, Some(KEY), 3), ObjectName::Elsewhere);
         assert!(
             objects.opened_elsewhere(FO),
             "after the last handle's close"
         );
-        assert!(access_is_elsewhere(
-            &objects,
-            Some((FO, ObjectUse::Use)),
-            false
-        ));
-        assert!(
-            !access_is_elsewhere(&objects, Some((FO, ObjectUse::Use)), true),
-            "an operation that names a recorded file is that file's"
-        );
-        assert!(!access_is_elsewhere(&objects, None, false));
-        objects.freed(FO);
+        assert_eq!(objects.name_at(FO, Some(KEY), 4), ObjectName::Elsewhere);
+        objects.freed(FO, 5, now);
         assert!(!objects.opened_elsewhere(FO));
-        objects.opened(FO, "C:/elsewhere/c".to_string(), false, 0, now);
-        objects.opened(FO, "C:/w/d".to_string(), true, 0, now);
+        assert_eq!(objects.name_at(FO, Some(KEY), 6), ObjectName::Unknown);
+        objects.opened(FO, "C:/elsewhere/c".to_string(), false, 7, now);
+        objects.opened(FO, "C:/w/d".to_string(), true, 8, now);
         assert!(!objects.opened_elsewhere(FO));
         assert_eq!(objects.path(FO), Some("C:/w/d".to_string()));
+        // An open older than the close of its address, read after it, is
+        // not the object the address holds.
+        objects.freed(FO, 10, now);
+        objects.opened(FO, "C:/w/late".to_string(), true, 9, now);
+        assert_eq!(objects.path(FO), None);
+        assert_eq!(objects.name_at(FO, Some(KEY), 9), ObjectName::Unknown);
         // A mark holds for the roots it was made against.
         objects.follow_roots(1);
-        objects.opened(FO, "C:/elsewhere/e".to_string(), false, 0, now);
+        objects.opened(FO, "C:/elsewhere/e".to_string(), false, 11, now);
         objects.follow_roots(1);
         assert!(objects.opened_elsewhere(FO), "the same roots");
         objects.follow_roots(2);
@@ -4561,6 +5260,11 @@ mod tests {
         }
         assert!(objects.elsewhere.len() <= 10);
         assert!(objects.opened_elsewhere(24), "the newest object kept");
+        // So are the closes it keeps to tell a late open.
+        for i in 0..25u64 {
+            objects.freed(i, 1, now);
+        }
+        assert!(objects.freed.len() <= 10);
     }
 
     /// A file's records are allocated for what they hold: most hold one.
@@ -4954,11 +5658,14 @@ mod tests {
     /// Two instances of a database, one after the other: the first still
     /// holds its log (`LOG`, opened during the session) when the second
     /// renames it to `LOG.old`, over the previous `LOG.old`, and creates a
-    /// new `LOG`, which the kernel gives the replaced file's key. The first
-    /// then writes and closes its log, which is `LOG.old` by then.
+    /// new `LOG`, which the kernel gives the replaced file's key. The
+    /// monitor then looks at `LOG.old` (its probe of the notified file),
+    /// which shows the rename done. The first instance then writes and
+    /// closes its log, which is `LOG.old` by then.
     ///
-    /// - Its object follows the rename: the write and the close are
-    ///   `LOG.old`'s, and a modify of `LOG.old` names that close, measured.
+    /// - Its object follows the rename once it is shown done: the write and
+    ///   the close are `LOG.old`'s, and a modify of `LOG.old` names that
+    ///   close, measured.
     /// - The new `LOG` keeps its own writer: the old instance's write is not
     ///   recorded under the name the file no longer has, and its close is
     ///   not a close of the new file.
@@ -4971,18 +5678,131 @@ mod tests {
     /// close, and `LOG`'s writer was the other instance.
     #[test]
     fn a_renamed_files_objects_follow_it_and_a_reused_key_moves_nothing() {
-        const OLD_INSTANCE: u32 = 5120;
-        const NEW_INSTANCE: u32 = 5121;
+        let (log, log_old, t0, events) = two_instances_of_a_log();
+        let mut replay = Replay::new();
+        for (pid, at, opcode, payload) in &events {
+            if *at == 2_200 {
+                // The monitor's probe of `LOG.old`, after the rename.
+                for (at, opcode, payload) in [
+                    (1_500, FILEIO_CREATE, rec_open(PROBE, 0x0100_0060, &log_old)),
+                    (1_501, FILEIO_QUERY_INFO, rec_info(PROBE, K_LOG, 5)),
+                    (1_502, FILEIO_CLEANUP, rec_simple(PROBE, K_LOG)),
+                    (1_503, FILEIO_CLOSE, rec_simple(PROBE, K_LOG)),
+                ] {
+                    replay.apply(MONITOR, (t0 + at) * 1_000, opcode, &payload);
+                }
+            }
+            replay.apply(*pid, (t0 + at) * 1_000, *opcode, payload);
+        }
+        let event_ms = t0 + 2_480;
+        assert_eq!(replay.writer(&log_old, event_ms), Some(OLD_INSTANCE));
+        assert_eq!(
+            replay.writer(&log, event_ms),
+            Some(NEW_INSTANCE),
+            "the old instance wrote LOG.old, not the new LOG"
+        );
+        assert_eq!(
+            replay.arbitrated(&log_old, event_ms, None),
+            Some((OLD_INSTANCE, true)),
+            "the renamed file's close is under its new name"
+        );
+        assert_eq!(
+            replay.closer(&log, event_ms),
+            None,
+            "the new LOG was not closed"
+        );
+        assert_eq!(replay.remover(&log_old, event_ms), Some(NEW_INSTANCE));
+        let records = replay
+            .access_table
+            .get(&Replay::key(&log))
+            .expect("the new LOG's record");
+        assert!(records
+            .objects
+            .iter()
+            .all(|object| object.object == NEW_LOG));
+        drop(records);
+        assert_eq!(
+            replay.standing(&log, OLD_INSTANCE, event_ms),
+            HolderStanding::Unseen
+        );
+    }
+
+    /// The same, without anything that shows the rename done: the other
+    /// instance's request is all the session saw, and the file system can
+    /// refuse it. The old instance's write and close through the object it
+    /// opened before the request name no file: neither `LOG.old` nor the
+    /// new `LOG` gets them, and neither modify names a process.
+    #[test]
+    fn a_rename_not_shown_done_leaves_the_files_other_objects_unnamed() {
+        let (log, log_old, t0, events) = two_instances_of_a_log();
+        let mut replay = Replay::new();
+        for (pid, at, opcode, payload) in &events {
+            replay.apply(*pid, (t0 + at) * 1_000, *opcode, payload);
+        }
+        let event_ms = t0 + 2_480;
+        assert_eq!(
+            replay.writer(&log_old, event_ms),
+            None,
+            "the request carried no other process's write"
+        );
+        assert_eq!(replay.arbitrated(&log_old, event_ms, None), None);
+        assert_eq!(replay.writer(&log, event_ms), Some(NEW_INSTANCE));
+        let writes_after_the_request = |path: &str| {
+            replay.writes.get(&Replay::key(path)).map_or(0, |records| {
+                records
+                    .records
+                    .iter()
+                    .filter(|r| r.actor == OLD_INSTANCE && r.at_ms > t0 + 1_002)
+                    .count()
+            })
+        };
+        assert_eq!(
+            writes_after_the_request(&log),
+            0,
+            "the old instance's write after the request is not the new LOG's"
+        );
+        assert_eq!(writes_after_the_request(&log_old), 0);
+        assert_eq!(replay.arbitrated(&log, event_ms, None), None);
+        // The old instance's object keeps under `LOG` what it did there
+        // before the request, and nothing since: its close is no close of
+        // the new `LOG`.
+        let request_us = (t0 + 1_002) * 1_000;
+        let records = replay
+            .access_table
+            .get(&Replay::key(&log))
+            .expect("LOG's record");
+        assert!(records
+            .objects
+            .iter()
+            .filter(|object| object.users.iter().any(|user| user.pid == OLD_INSTANCE))
+            .all(|object| object.cleanup.is_none()
+                && object
+                    .users
+                    .iter()
+                    .all(|user| user.last_at_us.is_none_or(|last| last < request_us))));
+        drop(records);
+        assert_eq!(replay.closer(&log, event_ms), None);
+    }
+
+    const OLD_INSTANCE: u32 = 5120;
+    const NEW_INSTANCE: u32 = 5121;
+    const NEW_LOG: u64 = 0xffff_9a01_0000_4040;
+    const PROBE: u64 = 0xffff_9a01_0000_5151;
+    const K_LOG: u64 = 0xffff_cf07_a2e5_2820;
+
+    /// The events of [`a_renamed_files_objects_follow_it_and_a_reused_key_moves_nothing`]
+    /// without the monitor's probe: `LOG`, `LOG.old`, the base time and
+    /// (pid, ms from it, opcode, payload).
+    #[allow(clippy::type_complexity)]
+    fn two_instances_of_a_log() -> (String, String, u64, Vec<(u32, u64, u8, Vec<u8>)>) {
         // The previous `LOG.old` read once; the old instance's log; the
-        // rename's object; the new log.
+        // rename's object (the new log: `NEW_LOG`).
         const PEEK: u64 = 0xffff_9a01_0000_1010;
         const OLD_LOG: u64 = 0xffff_9a01_0000_2020;
         const RENAME: u64 = 0xffff_9a01_0000_3030;
-        const NEW_LOG: u64 = 0xffff_9a01_0000_4040;
-        // The previous `LOG.old`'s key, which the new `LOG` gets; the key of
-        // the log renamed to `LOG.old`.
+        // The previous `LOG.old`'s key, which the new `LOG` gets (the key of
+        // the log renamed to `LOG.old`: `K_LOG`).
         const K_PREVIOUS: u64 = 0xffff_cf07_a2e5_1710;
-        const K_LOG: u64 = 0xffff_cf07_a2e5_2820;
         const OPEN: u32 = 0x0100_0060;
         const OVERWRITE_IF: u32 = 0x0500_0060;
         let dir = r"\Device\HarddiskVolume3\Users\alice\AppData\Local\Google\Chrome\User Data\Profile 1\VideoDecodeStats";
@@ -5082,40 +5902,7 @@ mod tests {
                 rec_simple(OLD_LOG, K_LOG),
             ),
         ];
-        let mut replay = Replay::new();
-        for (pid, at, opcode, payload) in &events {
-            replay.apply(*pid, (t0 + at) * 1_000, *opcode, payload);
-        }
-        let event_ms = t0 + 2_480;
-        assert_eq!(replay.writer(&log_old, event_ms), Some(OLD_INSTANCE));
-        assert_eq!(
-            replay.writer(&log, event_ms),
-            Some(NEW_INSTANCE),
-            "the old instance wrote LOG.old, not the new LOG"
-        );
-        assert_eq!(
-            replay.arbitrated(&log_old, event_ms, None),
-            Some((OLD_INSTANCE, true)),
-            "the renamed file's close is under its new name"
-        );
-        assert_eq!(
-            replay.closer(&log, event_ms),
-            None,
-            "the new LOG was not closed"
-        );
-        assert_eq!(replay.remover(&log_old, event_ms), Some(NEW_INSTANCE));
-        let records = replay
-            .access_table
-            .get(&Replay::key(&log))
-            .expect("the new LOG's record");
-        assert!(records
-            .objects
-            .iter()
-            .all(|object| object.object == NEW_LOG));
-        assert_eq!(
-            replay.standing(&log, OLD_INSTANCE, event_ms),
-            HolderStanding::Unseen
-        );
+        (log, log_old, t0, events)
     }
 
     /// A file deleted (`DeleteFileW`: an open, the delete disposition, the
@@ -5341,6 +6128,7 @@ mod tests {
         let read = format!(r"{dir}\scoped_dir1234\read.tmp");
         let t0 = 1_797_337_355_000u64;
         let mut replay = Replay::new();
+        replay.started.insert(OPENER, 1_000);
         for (pid, at_ms, opcode, payload) in [
             (
                 OPENER,
@@ -5371,57 +6159,905 @@ mod tests {
         );
     }
 
-    /// The file-object table's rename rules alone: an object opened before
-    /// the rename on the old name follows it, through every rename of the
-    /// file after its open; an object on another name of the file (a hard
-    /// link), or opened after the rename, keeps its name; an object whose
-    /// new name no lookup asks about is marked as opened elsewhere.
+    /// The remover named at a delete-on-close close is the opener as the
+    /// session knew it at the open, and only while its pid is still its
+    /// own: once the opener exited and another process got its pid, or when
+    /// the opener's start was not known at the open, the close records no
+    /// remover (the open's own record, made with the opener's identity,
+    /// stays the latest). Before, the close was recorded under whichever
+    /// process held the pid then, and the remove notification named it.
     #[test]
-    fn the_file_object_table_follows_a_rename_only_from_the_old_name() {
+    fn a_delete_on_close_never_names_the_next_holder_of_the_openers_pid() {
+        const OPENER: u32 = 6120;
+        const CHILD: u32 = 6200;
+        const D: u64 = 0xffff_9a01_0000_d1d1;
+        const K: u64 = 0xffff_cf07_a2e5_6d61;
+        const DELETE_ON_CLOSE: u32 = 0x0500_1060;
+        let held = r"\Device\HarddiskVolume3\Users\alice\AppData\Local\Temp\scoped_dir99\held.tmp";
+        let t0 = 1_797_337_355_000u64;
+        for (opener_start, start_at_close) in [(Some(1_000), Some(2_000)), (None, None)] {
+            let mut replay = Replay::new();
+            if let Some(start) = opener_start {
+                replay.started.insert(OPENER, start);
+            }
+            replay.apply(
+                OPENER,
+                t0 * 1_000,
+                FILEIO_CREATE,
+                &rec_open(D, DELETE_ON_CLOSE, held),
+            );
+            // The opener exits; the pid is another process's by the close.
+            match start_at_close {
+                Some(start) => replay.started.insert(OPENER, start),
+                None => replay.started.remove(&OPENER),
+            };
+            replay.apply(
+                CHILD,
+                (t0 + 300_000) * 1_000,
+                FILEIO_CLEANUP,
+                &rec_simple(D, K),
+            );
+            let latest = replay
+                .removals
+                .get(&Replay::key(held))
+                .and_then(|records| records.latest(|_| true).cloned())
+                .expect("the open's record");
+            assert_eq!(
+                (latest.at_ms, latest.actor),
+                (t0, OPENER),
+                "the close recorded no remover ({opener_start:?})"
+            );
+        }
+        let opener = DeleteOnCloseOpener {
+            pid: OPENER,
+            started_at: Some(1_000),
+            process_name: "a.exe".to_string(),
+            process_path: String::new(),
+        };
+        assert!(opener.holds_pid(Some(1_000)));
+        assert!(!opener.holds_pid(Some(1_001)));
+        assert!(!opener.holds_pid(None));
+        let unknown = DeleteOnCloseOpener {
+            started_at: None,
+            ..opener
+        };
+        assert!(!unknown.holds_pid(None));
+    }
+
+    /// A delete-on-close open read after the close of its own object (or
+    /// after a later open of its address) marks nothing: the address holds
+    /// another object by then, whose close deletes nothing. A close older
+    /// than the open the table holds names no delete.
+    #[test]
+    fn a_delete_on_close_open_read_late_marks_nothing() {
+        let now = std::time::Instant::now();
+        let mut objects = FileObjectPaths::new(16, std::time::Duration::from_secs(120));
+        let opener = |pid| DeleteOnCloseOpener {
+            pid,
+            started_at: Some(1),
+            process_name: String::new(),
+            process_path: String::new(),
+        };
+        // The address's next object is read first.
+        objects.opened(FO, "C:/w/next".to_string(), true, 200, now);
+        objects.opened(FO, "C:/w/doc".to_string(), true, 100, now);
+        objects.deletes_on_close(FO, opener(7), 100);
+        assert_eq!(objects.path(FO), Some("C:/w/next".to_string()));
+        assert_eq!(objects.delete_on_close_owner(FO, 300), None);
+        // An open read after its own close.
+        let mut objects = FileObjectPaths::new(16, std::time::Duration::from_secs(120));
+        objects.freed(FO, 150, now);
+        objects.opened(FO, "C:/w/doc".to_string(), true, 100, now);
+        objects.deletes_on_close(FO, opener(7), 100);
+        assert_eq!(objects.delete_on_close_owner(FO, 300), None);
+        // In order: the open's own close names its opener; a close older
+        // than the open does not.
+        objects.opened(FO, "C:/w/doc2".to_string(), true, 400, now);
+        objects.deletes_on_close(FO, opener(8), 400);
+        assert_eq!(objects.delete_on_close_owner(FO, 390), None);
+        assert_eq!(
+            objects.delete_on_close_owner(FO, 500).map(|o| o.pid),
+            Some(8)
+        );
+    }
+
+    /// The file-object table's rename rules alone. An object opened before
+    /// a rename of its file, on the old name, through another object:
+    /// - an operation it made before the rename names the old name, read
+    ///   when it may;
+    /// - one made after it names no file while the rename is undecided, the
+    ///   new name once an object opened on it after the rename carries the
+    ///   file's key, and the old name again once one opened on the old name
+    ///   does (the rename was refused);
+    /// - an object on another name of the file (a hard link), or opened
+    ///   after the rename, keeps its name;
+    /// - the renaming object takes the new name at once.
+    #[test]
+    fn the_file_object_table_follows_a_rename_once_it_is_shown_done() {
         const K: u64 = 0x9001;
         let now = std::time::Instant::now();
+        let known = |path: &str| ObjectName::Known(path.to_string());
         let mut objects = FileObjectPaths::new(64, std::time::Duration::from_secs(120));
         objects.opened(1, r"C:\w\LOG".to_string(), true, 100, now);
         objects.opened(2, r"C:\w\link".to_string(), true, 100, now);
         objects.opened(3, r"C:\w\Log".to_string(), true, 100, now);
-        objects.renamed(K, r"C:\w\LOG", r"C:\w\LOG.old".to_string(), true, 200, now);
-        objects.opened(4, r"C:\w\LOG".to_string(), true, 300, now);
-        for object in 1..=4 {
-            objects.follow(object, K, now);
-        }
-        assert_eq!(objects.path(1).as_deref(), Some(r"C:\w\LOG.old"));
-        assert_eq!(objects.path(2).as_deref(), Some(r"C:\w\link"));
-        assert_eq!(
-            objects.path(3).as_deref(),
-            Some(r"C:\w\LOG.old"),
-            "the old name in another case"
+        objects.opened(9, r"C:\w\LOG".to_string(), true, 150, now);
+        objects.renamed(
+            K,
+            r"C:\w\LOG",
+            r"C:\w\LOG.old".to_string(),
+            true,
+            200,
+            9,
+            77,
+            None,
+            now,
         );
-        assert_eq!(objects.path(4).as_deref(), Some(r"C:\w\LOG"));
-        // A second rename of the file: the object follows both.
+        objects.moved(9, r"C:\w\LOG.old".to_string(), true, 200, now);
+        assert_eq!(objects.name_at(9, Some(K), 201), known(r"C:\w\LOG.old"));
+        assert_eq!(objects.name_at(9, Some(K), 199), known(r"C:\w\LOG"));
+        assert_eq!(objects.name_at(1, Some(K), 150), known(r"C:\w\LOG"));
+        assert_eq!(objects.name_at(1, Some(K), 250), ObjectName::Uncertain);
+        assert_eq!(
+            objects.name_at(3, Some(K), 250),
+            ObjectName::Uncertain,
+            "another case"
+        );
+        assert_eq!(objects.name_at(2, Some(K), 250), known(r"C:\w\link"));
+        // Another key's renames change nothing.
+        assert_eq!(objects.name_at(1, Some(0x9002), 250), known(r"C:\w\LOG"));
+        // An object opened on the old name after the rename names it, and
+        // carrying another key shows nothing.
+        objects.opened(4, r"C:\w\LOG".to_string(), true, 300, now);
+        assert!(objects.witness(4, 0x9002).is_empty());
+        assert_eq!(objects.name_at(4, Some(0x9002), 301), known(r"C:\w\LOG"));
+        // The renaming object's own operations show nothing.
+        assert!(objects.witness(9, K).is_empty());
+        // An object opened on the new name after the rename, carrying the
+        // key: the rename took.
+        objects.opened(5, r"C:\w\LOG.old".to_string(), true, 310, now);
+        let outcomes = objects.witness(5, K);
+        assert_eq!(outcomes.len(), 1);
+        assert!(outcomes[0].done);
+        assert_eq!(outcomes[0].requester, 77);
+        assert!(objects.witness(5, K).is_empty(), "once");
+        assert_eq!(objects.name_at(1, Some(K), 250), known(r"C:\w\LOG.old"));
+        assert_eq!(objects.name_at(1, Some(K), 150), known(r"C:\w\LOG"));
+        // A second rename, asked and refused: once an object opened on the
+        // old name after it carries the key, the first rename's name holds.
+        objects.opened(10, r"C:\w\LOG.old".to_string(), true, 390, now);
         objects.renamed(
             K,
             r"C:\w\LOG.old",
             r"C:\w\LOG.older".to_string(),
             true,
             400,
+            10,
+            78,
+            Some(5),
             now,
         );
-        objects.follow(1, K, now);
-        assert_eq!(objects.path(1).as_deref(), Some(r"C:\w\LOG.older"));
-        // A rename out of the watched trees.
+        objects.moved(10, r"C:\w\LOG.older".to_string(), true, 400, now);
+        assert_eq!(objects.name_at(1, Some(K), 450), ObjectName::Uncertain);
+        objects.opened(6, r"C:\w\LOG.old".to_string(), true, 500, now);
+        let outcomes = objects.witness(6, K);
+        assert_eq!(outcomes.len(), 1);
+        assert!(!outcomes[0].done);
+        assert_eq!(outcomes[0].carried_ms, Some(5));
+        assert_eq!(objects.name_at(1, Some(K), 450), known(r"C:\w\LOG.old"));
+        // A rename out of the watched trees, shown done: the object names a
+        // file no lookup asks about.
+        objects.opened(11, r"C:\w\LOG.old".to_string(), true, 590, now);
         objects.renamed(
             K,
-            r"C:\w\LOG.older",
+            r"C:\w\LOG.old",
             r"C:\elsewhere\x".to_string(),
             false,
-            500,
+            600,
+            11,
+            79,
+            None,
             now,
         );
-        objects.follow(1, K, now);
-        assert_eq!(objects.path(1), None);
-        assert!(objects.opened_elsewhere(1));
-        // Another key's renames move nothing.
-        objects.follow(4, 0x9002, now);
-        assert_eq!(objects.path(4).as_deref(), Some(r"C:\w\LOG"));
+        objects.moved(11, r"C:\elsewhere\x".to_string(), false, 600, now);
+        assert_eq!(objects.name_at(1, Some(K), 650), ObjectName::Uncertain);
+        objects.opened(7, r"C:\elsewhere\x".to_string(), true, 700, now);
+        assert!(objects.witness(7, K).iter().all(|outcome| outcome.done));
+        assert_eq!(objects.name_at(1, Some(K), 650), ObjectName::Elsewhere);
+        // The renames of one file are bounded.
+        for i in 0..10u64 {
+            objects.renamed(
+                K,
+                r"C:\w\a",
+                format!(r"C:\w\b{i}"),
+                true,
+                1_000 + i,
+                12,
+                80,
+                None,
+                now,
+            );
+        }
+        assert!(objects
+            .renames
+            .get(&K)
+            .is_some_and(|renames| renames.len() <= RENAMES_PER_KEY));
+    }
+
+    /// What a rename takes out of the old name's record: the renamed
+    /// file's objects open when it was asked (not those of an earlier file
+    /// at the key, closed before them), the renaming object, and an object
+    /// that carried no key only when its open came before the request and
+    /// every object of the name is of that file (a new file's open at the
+    /// old name, read before the rename, stays). With an owner, only that
+    /// process's objects and the renaming object.
+    #[test]
+    fn a_rename_takes_the_files_objects_of_its_time_only() {
+        const K: u64 = 0x77;
+        const REQUESTER: u32 = 4;
+        let now = std::time::Instant::now();
+        let op = |pid: u32, object: u64, kind: ObjectUse, at_us: u64| FileOperation {
+            pid,
+            object,
+            kind,
+            at_us,
+            recorded_at: now,
+        };
+        let mut records = PathAccesses::default();
+        // An earlier file at the key, gone before the renamed file's
+        // objects were opened.
+        records.note(&op(1, 0x10, ObjectUse::Open, 10));
+        records.note_keyed(&op(1, 0x10, ObjectUse::Use, 11), K);
+        records.note_keyed(&op(1, 0x10, ObjectUse::Cleanup, 12), K);
+        records.note_keyed(&op(1, 0x10, ObjectUse::Close, 13), K);
+        // The renamed file's objects: two processes', and the requester's.
+        for (pid, object, at_us) in [(2, 0x20, 100), (3, 0x30, 110), (REQUESTER, 0x60, 150)] {
+            records.note(&op(pid, object, ObjectUse::Open, at_us));
+            records.note_keyed(&op(pid, object, ObjectUse::Use, at_us + 1), K);
+        }
+        // Opens that carried no key: one before the request, one after it.
+        records.note(&op(2, 0x40, ObjectUse::Open, 120));
+        records.note(&op(2, 0x50, ObjectUse::Open, 300));
+        let objects = |records: &PathAccesses| {
+            let mut objects: Vec<u64> = records.objects.iter().map(|o| o.object).collect();
+            objects.sort_unstable();
+            objects
+        };
+        // At the request: the requester's own objects and the renaming
+        // object only.
+        let asked = records
+            .take_file(K, 200, Some(0x60), Some(REQUESTER))
+            .expect("the renaming object");
+        assert_eq!(objects(&asked), vec![0x60]);
+        // Shown done: the rest of the file's objects of that time.
+        let done = records
+            .take_file(K, 200, None, None)
+            .expect("the file's objects");
+        assert_eq!(objects(&done), vec![0x20, 0x30, 0x40]);
+        assert_eq!(objects(&records), vec![0x10, 0x50]);
+        // Another file's object at the name: an object without a key is no
+        // longer known to be the renamed file's.
+        let mut records = PathAccesses::default();
+        records.note(&op(2, 0x20, ObjectUse::Open, 100));
+        records.note_keyed(&op(2, 0x20, ObjectUse::Use, 101), K);
+        records.note(&op(5, 0x80, ObjectUse::Open, 105));
+        records.note_keyed(&op(5, 0x80, ObjectUse::Use, 106), K + 1);
+        records.note(&op(2, 0x40, ObjectUse::Open, 120));
+        let done = records
+            .take_file(K, 200, None, None)
+            .expect("the keyed object");
+        assert_eq!(objects(&done), vec![0x20]);
+        assert_eq!(objects(&records), vec![0x40, 0x80]);
+    }
+
+    const RV_OPEN: u32 = 0x0100_0060;
+    const RV_OVERWRITE_IF: u32 = 0x0500_0060;
+    const RV_T0: u64 = 1_797_337_355_000;
+
+    /// (pid, ms from [`RV_T0`], opcode, payload), applied in that order.
+    fn rv_run(replay: &mut Replay, events: &[(u32, u64, u8, Vec<u8>)]) {
+        for (pid, at_ms, opcode, payload) in events {
+            replay.apply(*pid, (RV_T0 + at_ms) * 1_000, *opcode, payload);
+        }
+    }
+
+    /// A rename asked by one process and refused (onto an existing file,
+    /// without replace) moves no other process's object: the owner's later
+    /// write and close of its own file are not the target's, and the write
+    /// and close of the process that wrote the target name it. While nothing
+    /// shows whether the rename took, the owner's operations after it name
+    /// no file. In an earlier 2.3.5 development build the owner's object took the target's
+    /// name at its next operation, and the owner was named the target's
+    /// writer.
+    #[test]
+    fn a_refused_rename_moves_no_other_processs_object() {
+        const OWNER: u32 = 6120;
+        const OTHER: u32 = 7777;
+        const C: u64 = 0xffff_9a01_0001_0010;
+        const RN: u64 = 0xffff_9a01_0001_0020;
+        const A: u64 = 0xffff_9a01_0001_0030;
+        const S0: u64 = 0xffff_9a01_0001_0040;
+        const KJ: u64 = 0xffff_cf07_a2e5_a010;
+        const KS: u64 = 0xffff_cf07_a2e5_a020;
+        let dir =
+            r"\Device\HarddiskVolume3\Users\alice\AppData\Local\Google\Chrome\User Data\Default";
+        let j = format!(r"{dir}\Local Storage\leveldb\LOG");
+        let s = format!(r"{dir}\Login Data");
+        let events = vec![
+            // The owner's log, held open and written.
+            (OWNER, 0, FILEIO_CREATE, rec_open(C, RV_OVERWRITE_IF, &j)),
+            (OWNER, 1, FILEIO_WRITE, rec_rw(C, KJ, 0x0006_0a00)),
+            // The target exists (written by its owner earlier).
+            (OWNER, 2, FILEIO_CREATE, rec_open(S0, RV_OPEN, &s)),
+            (OWNER, 3, FILEIO_WRITE, rec_rw(S0, KS, 0x0006_0a00)),
+            (OWNER, 4, FILEIO_CLEANUP, rec_simple(S0, KS)),
+            (OWNER, 5, FILEIO_CLOSE, rec_simple(S0, KS)),
+            // OTHER asks the log renamed onto the target without replacing
+            // it: refused by the file system, logged when asked.
+            (OTHER, 5_000, FILEIO_CREATE, rec_open(RN, RV_OPEN, &j)),
+            (OTHER, 5_001, FILEIO_RENAME, rec_info(RN, KJ, 10)),
+            (
+                OTHER,
+                5_001,
+                FILEIO_RENAME_PATH,
+                rec_path_op(RN, KJ, 10, &s),
+            ),
+            (OTHER, 5_002, FILEIO_CLEANUP, rec_simple(RN, KJ)),
+            (OTHER, 5_003, FILEIO_CLOSE, rec_simple(RN, KJ)),
+            // OTHER writes the target through its own object.
+            (OTHER, 6_000, FILEIO_CREATE, rec_open(A, RV_OPEN, &s)),
+            (OTHER, 6_001, FILEIO_WRITE, rec_rw(A, KS, 0x0006_0a00)),
+            // The owner writes its own log, still at its name.
+            (OWNER, 6_100, FILEIO_WRITE, rec_rw(C, KJ, 0x0006_0a00)),
+            // OTHER closes: the target's modify is notified.
+            (OTHER, 6_120, FILEIO_CLEANUP, rec_simple(A, KS)),
+            // The owner closes its log.
+            (OWNER, 6_130, FILEIO_CLEANUP, rec_simple(C, KJ)),
+        ];
+        let mut replay = Replay::new();
+        rv_run(&mut replay, &events);
+        let event_ms = RV_T0 + 6_140;
+        assert_eq!(replay.writer(&s, event_ms), Some(OTHER));
+        let owner_after_request = |replay: &Replay, path: &str| {
+            replay.writes.get(&Replay::key(path)).map_or(0, |records| {
+                records
+                    .records
+                    .iter()
+                    .filter(|r| r.actor == OWNER && r.at_ms > RV_T0 + 5_001)
+                    .count()
+            })
+        };
+        assert_eq!(
+            owner_after_request(&replay, &s),
+            0,
+            "the owner never wrote the target"
+        );
+        assert_eq!(
+            replay.arbitrated(&s, event_ms, Some(RV_T0 + 6_001)),
+            Some((OTHER, true))
+        );
+        assert_eq!(replay.standing(&s, OWNER, event_ms), HolderStanding::Unseen);
+        // The owner's write and close after the request name no file.
+        assert_eq!(owner_after_request(&replay, &j), 0);
+        assert_eq!(replay.arbitrated(&j, event_ms, None), None);
+
+        // The monitor's probe of the log, after the request, carries its
+        // key: the rename was refused, and what the owner did through its
+        // object since is the log's.
+        for (at_ms, opcode, payload) in [
+            (
+                6_200,
+                FILEIO_CREATE,
+                rec_open(0xffff_9a01_0001_0050, RV_OPEN, &j),
+            ),
+            (
+                6_201,
+                FILEIO_QUERY_INFO,
+                rec_info(0xffff_9a01_0001_0050, KJ, 5),
+            ),
+        ] {
+            replay.apply(MONITOR, (RV_T0 + at_ms) * 1_000, opcode, &payload);
+        }
+        assert_eq!(
+            replay.arbitrated(&j, event_ms, None),
+            Some((OWNER, true)),
+            "the owner's close, held until the rename was decided"
+        );
+        assert_eq!(replay.writer(&s, event_ms), Some(OTHER));
+        assert_eq!(
+            replay.arbitrated(&s, event_ms, Some(RV_T0 + 6_001)),
+            Some((OTHER, true))
+        );
+
+        // A rename asked out of the watched trees and refused: the owner's
+        // object keeps its file.
+        let mut replay = Replay::new();
+        replay.unrecorded = Some(r"\Device\HarddiskVolume3\elsewhere");
+        let away = r"\Device\HarddiskVolume3\elsewhere\LOG";
+        rv_run(
+            &mut replay,
+            &[
+                (OWNER, 0, FILEIO_CREATE, rec_open(C, RV_OVERWRITE_IF, &j)),
+                (OWNER, 1, FILEIO_WRITE, rec_rw(C, KJ, 0x0006_0a00)),
+                (OTHER, 5_000, FILEIO_CREATE, rec_open(RN, RV_OPEN, &j)),
+                (
+                    OTHER,
+                    5_001,
+                    FILEIO_RENAME_PATH,
+                    rec_path_op(RN, KJ, 10, away),
+                ),
+                (OTHER, 5_002, FILEIO_CLEANUP, rec_simple(RN, KJ)),
+                (OTHER, 5_003, FILEIO_CLOSE, rec_simple(RN, KJ)),
+                (
+                    MONITOR,
+                    5_100,
+                    FILEIO_CREATE,
+                    rec_open(0xffff_9a01_0001_0060, RV_OPEN, &j),
+                ),
+                (
+                    MONITOR,
+                    5_101,
+                    FILEIO_QUERY_INFO,
+                    rec_info(0xffff_9a01_0001_0060, KJ, 5),
+                ),
+                (OWNER, 6_100, FILEIO_WRITE, rec_rw(C, KJ, 0x0006_0a00)),
+                (OWNER, 6_130, FILEIO_CLEANUP, rec_simple(C, KJ)),
+            ],
+        );
+        assert_eq!(
+            replay
+                .writes
+                .get(&Replay::key(&j))
+                .and_then(|records| records.latest(|_| true).cloned())
+                .map(|r| (r.at_ms, r.actor)),
+            Some((RV_T0 + 6_100, OWNER))
+        );
+        assert_eq!(replay.arbitrated(&j, event_ms, None), Some((OWNER, true)));
+    }
+
+    /// An operation made before a rename and read after it (another
+    /// processor's buffer) names the name its file had when it was made:
+    /// the owner's write of `LOG` at 500 ms explains a modify of `LOG` at
+    /// 520 ms, though the rename of 1 s was read first. In an earlier 2.3.5 development
+    /// build it followed the rename, and the modify took a third process's
+    /// earlier write.
+    #[test]
+    fn an_operation_made_before_a_rename_and_read_after_it_keeps_its_name() {
+        const OWNER: u32 = 5120;
+        const THIRD: u32 = 3333;
+        const NEW: u32 = 5121;
+        const C: u64 = 0xffff_9a01_0002_0010;
+        const Z: u64 = 0xffff_9a01_0002_0020;
+        const RN: u64 = 0xffff_9a01_0002_0030;
+        const KL: u64 = 0xffff_cf07_a2e5_b010;
+        let dir = r"\Device\HarddiskVolume3\Users\alice\AppData\Local\Google\Chrome\User Data\Default\VideoDecodeStats";
+        let log = format!(r"{dir}\LOG");
+        let log_old = format!(r"{dir}\LOG.old");
+        let events = vec![
+            (OWNER, 0, FILEIO_CREATE, rec_open(C, RV_OVERWRITE_IF, &log)),
+            (OWNER, 1, FILEIO_WRITE, rec_rw(C, KL, 0x0006_0a00)),
+            (THIRD, 2, FILEIO_CREATE, rec_open(Z, RV_OPEN, &log)),
+            (THIRD, 3, FILEIO_WRITE, rec_rw(Z, KL, 0x0006_0a00)),
+            (THIRD, 4, FILEIO_CLEANUP, rec_simple(Z, KL)),
+            (THIRD, 5, FILEIO_CLOSE, rec_simple(Z, KL)),
+            // The rename, 1 s later, read first.
+            (NEW, 999, FILEIO_CREATE, rec_open(RN, RV_OPEN, &log)),
+            (
+                NEW,
+                1_000,
+                FILEIO_RENAME_PATH,
+                rec_path_op(RN, KL, 10, &log_old),
+            ),
+            (NEW, 1_001, FILEIO_CLEANUP, rec_simple(RN, KL)),
+            (NEW, 1_002, FILEIO_CLOSE, rec_simple(RN, KL)),
+            // The owner's write at 500 ms (before the rename), read after it.
+            (OWNER, 500, FILEIO_WRITE, rec_rw(C, KL, 0x0006_0a00)),
+        ];
+        let mut replay = Replay::new();
+        rv_run(&mut replay, &events);
+        assert_eq!(replay.writer(&log, RV_T0 + 520), Some(OWNER));
+        assert_eq!(
+            replay.writer(&log_old, RV_T0 + 1_100),
+            None,
+            "the rename carried no other process's write"
+        );
+        // Shown done, the rename still leaves the earlier write where it
+        // was made.
+        for (at_ms, opcode, payload) in [
+            (
+                1_200,
+                FILEIO_CREATE,
+                rec_open(0xffff_9a01_0002_0040, RV_OPEN, &log_old),
+            ),
+            (
+                1_201,
+                FILEIO_QUERY_INFO,
+                rec_info(0xffff_9a01_0002_0040, KL, 5),
+            ),
+        ] {
+            replay.apply(MONITOR, (RV_T0 + at_ms) * 1_000, opcode, &payload);
+        }
+        replay.apply(
+            OWNER,
+            (RV_T0 + 501) * 1_000,
+            FILEIO_WRITE,
+            &rec_rw(C, KL, 0x0006_0a00),
+        );
+        replay.apply(
+            OWNER,
+            (RV_T0 + 1_300) * 1_000,
+            FILEIO_WRITE,
+            &rec_rw(C, KL, 0x0006_0a00),
+        );
+        assert_eq!(replay.writer(&log, RV_T0 + 520), Some(OWNER));
+        assert_eq!(replay.writer(&log_old, RV_T0 + 1_320), Some(OWNER));
+        assert!(replay
+            .writes
+            .get(&Replay::key(&log))
+            .is_some_and(|records| records.records.iter().all(|r| r.at_ms < RV_T0 + 1_000)));
+    }
+
+    /// The deleting thread's whole sequence (open, delete, close) read after
+    /// the first operations of the next file at the deleted file's key: the
+    /// new file's object stays with the new file, and its own close names
+    /// it. In an earlier 2.3.5 development build the late delete named the key's file
+    /// again, the new file's object moved to the deleted path with it, and
+    /// its later operations stayed there.
+    #[test]
+    fn a_delete_read_after_the_next_files_first_operation_moves_nothing() {
+        const BROWSER: u32 = 6120;
+        const OTHER: u32 = 2092;
+        const DEL: u64 = 0xffff_9a01_0003_0010;
+        const NEXT: u64 = 0xffff_9a01_0003_0020;
+        const K: u64 = 0xffff_cf07_a2e5_c010;
+        let dir = r"\Device\HarddiskVolume3\Users\alice\AppData\Local\Google\Chrome\User Data\Default\Local Extension Settings\abcdefghijklmnopabcdefghijklmnop";
+        let table = format!(r"{dir}\011907.ldb");
+        let next = format!(r"{dir}\011923.ldb");
+        let events = vec![
+            // The new file's operations, read first.
+            (
+                OTHER,
+                200,
+                FILEIO_CREATE,
+                rec_open(NEXT, RV_OVERWRITE_IF, &next),
+            ),
+            (OTHER, 201, FILEIO_WRITE, rec_rw(NEXT, K, 0x0006_0a00)),
+            // The deleting thread's buffer, read after.
+            (BROWSER, 100, FILEIO_CREATE, rec_open(DEL, RV_OPEN, &table)),
+            (BROWSER, 101, FILEIO_DELETE, rec_info(DEL, K, 64)),
+            (
+                BROWSER,
+                101,
+                FILEIO_DELETE_PATH,
+                rec_path_op(DEL, K, 64, &table),
+            ),
+            (BROWSER, 102, FILEIO_CLEANUP, rec_simple(DEL, K)),
+            (BROWSER, 103, FILEIO_CLOSE, rec_simple(DEL, K)),
+            // The new file's close.
+            (OTHER, 300, FILEIO_CLEANUP, rec_simple(NEXT, K)),
+        ];
+        let mut replay = Replay::new();
+        rv_run(&mut replay, &events);
+        assert_eq!(
+            replay.standing(&table, OTHER, RV_T0 + 250),
+            HolderStanding::Unseen
+        );
+        assert_eq!(
+            replay.standing(&next, OTHER, RV_T0 + 250),
+            HolderStanding::OwnObject
+        );
+        assert_eq!(
+            replay.arbitrated(&next, RV_T0 + 320, None),
+            Some((OTHER, true))
+        );
+        assert_eq!(replay.writer(&next, RV_T0 + 320), Some(OTHER));
+        assert_eq!(
+            replay.arbitrated(&table, RV_T0 + 150, None),
+            Some((BROWSER, true))
+        );
+        assert_eq!(
+            replay.standing(&next, BROWSER, RV_T0 + 250),
+            HolderStanding::Unseen
+        );
+    }
+
+    /// A delete disposition asked and not taken marks nothing: the owner's
+    /// later rename of its log to `LOG.old`, then a new `LOG` held by
+    /// another process, then the owner's close of the renamed log. The
+    /// close is not the new `LOG`'s (no measured closer of `LOG`); it is
+    /// `LOG.old`'s, the owner having asked the rename. In an earlier 2.3.5 development
+    /// build the delete marked the file, its key stopped moving, and the
+    /// owner was the measured closer of the new `LOG`.
+    #[test]
+    fn a_delete_that_did_not_take_marks_nothing() {
+        const OWNER: u32 = 6120;
+        const PROBE_PID: u32 = 7777;
+        const NEWCOMER: u32 = 2092;
+        const C: u64 = 0xffff_9a01_0004_0010;
+        const D: u64 = 0xffff_9a01_0004_0020;
+        const RN: u64 = 0xffff_9a01_0004_0030;
+        const N: u64 = 0xffff_9a01_0004_0040;
+        const K: u64 = 0xffff_cf07_a2e5_d010;
+        const K2: u64 = 0xffff_cf07_a2e5_d020;
+        let dir = r"\Device\HarddiskVolume3\Users\alice\AppData\Local\Google\Chrome\User Data\Default\VideoDecodeStats";
+        let log = format!(r"{dir}\LOG");
+        let log_old = format!(r"{dir}\LOG.old");
+        let events = vec![
+            (OWNER, 0, FILEIO_CREATE, rec_open(C, RV_OVERWRITE_IF, &log)),
+            (OWNER, 1, FILEIO_WRITE, rec_rw(C, K, 0x0006_0a00)),
+            // A delete disposition asked on the log, not taken.
+            (PROBE_PID, 10, FILEIO_CREATE, rec_open(D, RV_OPEN, &log)),
+            (PROBE_PID, 11, FILEIO_DELETE, rec_info(D, K, 13)),
+            (
+                PROBE_PID,
+                11,
+                FILEIO_DELETE_PATH,
+                rec_path_op(D, K, 13, &log),
+            ),
+            (PROBE_PID, 12, FILEIO_CLEANUP, rec_simple(D, K)),
+            (PROBE_PID, 13, FILEIO_CLOSE, rec_simple(D, K)),
+            // The owner's next instance renames the log away.
+            (OWNER, 1_000, FILEIO_CREATE, rec_open(RN, RV_OPEN, &log)),
+            (
+                OWNER,
+                1_001,
+                FILEIO_RENAME_PATH,
+                rec_path_op(RN, K, 10, &log_old),
+            ),
+            (OWNER, 1_002, FILEIO_CLEANUP, rec_simple(RN, K)),
+            (OWNER, 1_003, FILEIO_CLOSE, rec_simple(RN, K)),
+            // A new file at the old name, opened and kept open by another
+            // process (a mapped write: no FileIo/Write through its object).
+            (
+                NEWCOMER,
+                2_000,
+                FILEIO_CREATE,
+                rec_open(N, RV_OVERWRITE_IF, &log),
+            ),
+            (NEWCOMER, 2_001, FILEIO_QUERY_INFO, rec_info(N, K2, 5)),
+            // The owner closes the renamed log.
+            (OWNER, 3_500, FILEIO_CLEANUP, rec_simple(C, K)),
+        ];
+        let mut replay = Replay::new();
+        rv_run(&mut replay, &events);
+        assert_eq!(replay.arbitrated(&log, RV_T0 + 3_520, None), None);
+        assert_eq!(
+            replay.arbitrated(&log_old, RV_T0 + 3_520, None),
+            Some((OWNER, true))
+        );
+        assert_eq!(
+            replay.standing(&log, NEWCOMER, RV_T0 + 3_520),
+            HolderStanding::OwnObject
+        );
+    }
+
+    /// A file deleted, and seconds later a new file at the same name that
+    /// gets the same key and is renamed over the store: nothing of the
+    /// delete outlives its file, and the store's close names the saver.
+    /// In an earlier 2.3.5 development build the delete's mark kept the new file's
+    /// objects, and its close, under the temp name.
+    #[test]
+    fn a_delete_leaves_nothing_on_the_next_file_at_its_name_and_key() {
+        const SAVER: u32 = 3544;
+        const O1: u64 = 0xffff_9a01_0005_0010;
+        const O2: u64 = 0xffff_9a01_0005_0020;
+        const K: u64 = 0xffff_cf07_a2e5_e010;
+        let dir = r"\Device\HarddiskVolume3\Users\alice\AppData\Local\Google\Chrome\User Data";
+        let temp = format!(r"{dir}\Local State.tmp");
+        let store = format!(r"{dir}\Local State");
+        let events = vec![
+            (
+                SAVER,
+                0,
+                FILEIO_CREATE,
+                rec_open(O1, RV_OVERWRITE_IF, &temp),
+            ),
+            (SAVER, 1, FILEIO_WRITE, rec_rw(O1, K, 0x0006_0a00)),
+            (SAVER, 2, FILEIO_DELETE, rec_info(O1, K, 13)),
+            (SAVER, 3, FILEIO_CLEANUP, rec_simple(O1, K)),
+            (SAVER, 4, FILEIO_CLOSE, rec_simple(O1, K)),
+            // Seconds later the same name again, at the same key.
+            (
+                SAVER,
+                5_000,
+                FILEIO_CREATE,
+                rec_open(O2, RV_OVERWRITE_IF, &temp),
+            ),
+            (SAVER, 5_001, FILEIO_WRITE, rec_rw(O2, K, 0x0006_0a00)),
+            (
+                SAVER,
+                5_002,
+                FILEIO_RENAME_PATH,
+                rec_path_op(O2, K, 10, &store),
+            ),
+            (SAVER, 5_003, FILEIO_WRITE, rec_rw(O2, K, 0x0006_0a00)),
+            (SAVER, 5_004, FILEIO_CLEANUP, rec_simple(O2, K)),
+        ];
+        let mut replay = Replay::new();
+        rv_run(&mut replay, &events);
+        assert_eq!(
+            replay.arbitrated(&store, RV_T0 + 5_010, Some(RV_T0 + 5_003)),
+            Some((SAVER, true))
+        );
+        assert_eq!(replay.arbitrated(&temp, RV_T0 + 5_010, None), None);
+        assert_eq!(replay.writer(&store, RV_T0 + 5_010), Some(SAVER));
+        // The first file's objects stay with its name.
+        let records = replay
+            .access_table
+            .get(&Replay::key(&store))
+            .expect("the store's record");
+        assert!(records.objects.iter().all(|object| object.object == O2));
+    }
+
+    /// A rename asked and refused carries the renamer's write to the new
+    /// name when asked, and takes it back once an object opened on the old
+    /// name after it carries the file's key: the target's modify then
+    /// names its own writer again. A rename never carries another
+    /// process's write.
+    #[test]
+    fn a_refused_rename_takes_back_the_write_it_carried() {
+        const SAVER: u32 = 3544;
+        const OTHER: u32 = 2092;
+        const S: u64 = 0xffff_9a01_0006_0010;
+        const W: u64 = 0xffff_9a01_0006_0020;
+        const MOVE: u64 = 0xffff_9a01_0006_0030;
+        const R: u64 = 0xffff_9a01_0006_0040;
+        const KS: u64 = 0xffff_cf07_a2e5_f010;
+        const K: u64 = 0xffff_cf07_a2e5_f020;
+        let dir = r"\Device\HarddiskVolume3\Users\alice\AppData\Local\Google\Chrome\User Data";
+        let temp = format!(r"{dir}\Local State~1.tmp");
+        let store = format!(r"{dir}\Local State");
+        let mut replay = Replay::new();
+        rv_run(
+            &mut replay,
+            &[
+                (
+                    OTHER,
+                    0,
+                    FILEIO_CREATE,
+                    rec_open(S, RV_OVERWRITE_IF, &store),
+                ),
+                (OTHER, 1, FILEIO_WRITE, rec_rw(S, KS, 0x0006_0a00)),
+                (OTHER, 2, FILEIO_CLEANUP, rec_simple(S, KS)),
+                (OTHER, 3, FILEIO_CLOSE, rec_simple(S, KS)),
+                (
+                    SAVER,
+                    10,
+                    FILEIO_CREATE,
+                    rec_open(W, RV_OVERWRITE_IF, &temp),
+                ),
+                (SAVER, 11, FILEIO_WRITE, rec_rw(W, K, 0x0006_0a00)),
+                (SAVER, 12, FILEIO_CLEANUP, rec_simple(W, K)),
+                (SAVER, 13, FILEIO_CLOSE, rec_simple(W, K)),
+                // MoveFileW over the existing store: refused.
+                (SAVER, 20, FILEIO_CREATE, rec_open(MOVE, RV_OPEN, &temp)),
+                (
+                    SAVER,
+                    21,
+                    FILEIO_RENAME_PATH,
+                    rec_path_op(MOVE, K, 10, &store),
+                ),
+                (SAVER, 22, FILEIO_CLEANUP, rec_simple(MOVE, K)),
+                (SAVER, 23, FILEIO_CLOSE, rec_simple(MOVE, K)),
+            ],
+        );
+        assert_eq!(
+            replay.writer(&store, RV_T0 + 25),
+            Some(SAVER),
+            "carried when asked"
+        );
+        // The temp file is opened again under its name: the rename did not
+        // take.
+        rv_run(
+            &mut replay,
+            &[
+                (SAVER, 30, FILEIO_CREATE, rec_open(R, RV_OPEN, &temp)),
+                (SAVER, 31, FILEIO_QUERY_INFO, rec_info(R, K, 5)),
+            ],
+        );
+        assert_eq!(replay.writer(&store, RV_T0 + 40), Some(OTHER));
+        assert_eq!(
+            replay.arbitrated(&store, RV_T0 + 40, None),
+            Some((OTHER, true)),
+            "the renaming object came back with the refusal"
+        );
+        assert_eq!(replay.closer(&temp, RV_T0 + 40), Some(SAVER));
+
+        // Another process's write is never carried.
+        let mut replay = Replay::new();
+        rv_run(
+            &mut replay,
+            &[
+                (
+                    OTHER,
+                    10,
+                    FILEIO_CREATE,
+                    rec_open(W, RV_OVERWRITE_IF, &temp),
+                ),
+                (OTHER, 11, FILEIO_WRITE, rec_rw(W, K, 0x0006_0a00)),
+                (SAVER, 20, FILEIO_CREATE, rec_open(MOVE, RV_OPEN, &temp)),
+                (
+                    SAVER,
+                    21,
+                    FILEIO_RENAME_PATH,
+                    rec_path_op(MOVE, K, 10, &store),
+                ),
+            ],
+        );
+        assert_eq!(replay.writer(&store, RV_T0 + 25), None);
+    }
+
+    /// The operations held while a rename is undecided are bounded, and
+    /// filed under the old name once the rename is shown refused.
+    #[test]
+    fn the_operations_held_for_an_undecided_rename_are_bounded() {
+        let table = FileAccessTable::new("test_parked");
+        let mut accesses = FileAccesses::new(64, std::time::Duration::from_secs(120));
+        let now = std::time::Instant::now();
+        accesses.observe(
+            Some(5),
+            Some((0x10, ObjectUse::Open)),
+            None,
+            Some("c:/w/a".to_string()),
+            10,
+            now,
+            &table,
+        );
+        accesses.observe(
+            Some(5),
+            Some((0x10, ObjectUse::Use)),
+            Some(9),
+            Some("c:/w/a".to_string()),
+            11,
+            now,
+            &table,
+        );
+        accesses.rename_asked(
+            9,
+            "c:/w/a".to_string(),
+            Some("c:/w/b".to_string()),
+            20,
+            6,
+            Some(0x20),
+            now,
+            &table,
+        );
+        for i in 0..(PARKED_ACCESSES_MAX as u64 + 10) {
+            accesses.observe(
+                Some(5),
+                Some((0x10, ObjectUse::Use)),
+                Some(9),
+                None,
+                30 + i,
+                now,
+                &table,
+            );
+        }
+        assert_eq!(accesses.parked.len(), PARKED_ACCESSES_MAX);
+        assert_eq!(
+            holder_standing(&table, "c:/w/b", 5, 0, |_| true),
+            HolderStanding::Unseen,
+            "the owner's object did not go with the rename"
+        );
+        accesses.rename_resolved(
+            &RenameOutcome {
+                key: 9,
+                from: "c:/w/a".to_string(),
+                to: "c:/w/b".to_string(),
+                at_us: 20,
+                requester: 6,
+                carried_ms: None,
+                done: false,
+            },
+            now,
+            &table,
+        );
+        assert!(accesses.parked.is_empty());
+        let records = table.get("c:/w/a").expect("the old name's record");
+        let object = records.object(0x10, 40).expect("the owner's object");
+        assert_eq!(
+            object.users[0].last_at_us,
+            Some(30 + PARKED_ACCESSES_MAX as u64 + 9)
+        );
     }
 }

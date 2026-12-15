@@ -237,7 +237,10 @@ mod win {
     };
     use windows::Win32::System::Threading::GetCurrentProcessId;
 
-    use crate::etw_fileio_payload::{ActorRecord, FileAccessTable, FileAccesses, PathActorRecords};
+    use crate::etw_fileio_payload::{
+        ActorRecord, DeleteOnCloseOpener, FileAccessTable, FileAccesses, ObjectName,
+        PathActorRecords,
+    };
     use crate::process_events as proc_events;
 
     const KERNEL_LOGGER_NAME: &str = "NT Kernel Logger";
@@ -1328,7 +1331,28 @@ mod win {
                 }
                 _ => (format!("pid-{}", pid), String::new()),
             };
+            Self::push_file_attribution(
+                file_table,
+                file_counter,
+                path,
+                pid,
+                process_name,
+                process_path,
+                at,
+            );
+        }
 
+        /// One operation of `pid`, known as `process_name` at
+        /// `process_path`, at `at`, in an attribution table.
+        fn push_file_attribution(
+            file_table: &ActorTable,
+            file_counter: &AtomicU64,
+            path: String,
+            pid: u32,
+            process_name: String,
+            process_path: String,
+            at: Option<i64>,
+        ) {
             // Store the canonical form so lookups from any path shape
             // (NT object manager, Win32, long-path-prefixed) collide on
             // the same key. The operation keeps the kernel's time, so a
@@ -2920,68 +2944,113 @@ mod win {
         });
     }
 
-    /// `file_object` renamed its file from `old_path` to `new_path` at
-    /// kernel time `at_us`: the object names the new path from here on
-    /// (`FileObjectPaths::moved`), and the file's other objects follow it
-    /// at their next operation (`FileObjectPaths::renamed`, `follow`).
-    fn move_file_object(
-        file_object: u64,
-        file_key: Option<u64>,
-        old_path: Option<&str>,
-        new_path: &str,
-        at_us: u64,
-    ) {
-        let attributable = crate::fim_attribution::is_attributable(new_path);
-        let now = Instant::now();
-        THREAD_FILE_OBJECTS.with(|objects| {
-            let mut objects = objects.borrow_mut();
-            if let (Some(key), Some(old_path)) = (file_key, old_path) {
-                objects.renamed(
-                    key,
-                    old_path,
-                    new_path.to_string(),
-                    attributable,
-                    at_us,
-                    now,
-                );
+    /// An operation through `file_object` carried `file_key`: whether it
+    /// shows a rename of the file, asked through another object, done or
+    /// refused (`FileObjectPaths::witness`). The access record files what
+    /// it held for each (`FileAccesses::rename_resolved`), and a refused
+    /// rename's carried write goes.
+    fn witness_file_object(file_object: u64, file_key: Option<u64>) {
+        let Some(key) = file_key else {
+            return;
+        };
+        let outcomes =
+            THREAD_FILE_OBJECTS.with(|objects| objects.borrow_mut().witness(file_object, key));
+        for outcome in outcomes {
+            THREAD_FILE_ACCESS_TABLE.with(|t| {
+                if let Some(table) = t.borrow().as_ref() {
+                    THREAD_FILE_ACCESSES.with(|accesses| {
+                        accesses
+                            .borrow_mut()
+                            .rename_resolved(&outcome, Instant::now(), table)
+                    });
+                }
+            });
+            if let (false, Some(carried_ms)) = (outcome.done, outcome.carried_ms) {
+                THREAD_FILE_TABLE.with(|ft| {
+                    if let Some(table) = ft.borrow().as_ref() {
+                        crate::etw_fileio_payload::withdraw_carried_write(
+                            table,
+                            &outcome.to,
+                            carried_ms,
+                            |attr| attr.pid == outcome.requester,
+                        );
+                    }
+                });
             }
-            objects.moved(file_object, new_path.to_string(), attributable, at_us, now);
-        });
+        }
     }
 
-    /// The operation through `file_object` carried `file_key`: an object
-    /// opened on a name its file was renamed from since now names the new
-    /// one (`FileObjectPaths::follow`).
-    fn follow_file_object(file_object: u64, file_key: Option<u64>) {
-        if let Some(key) = file_key {
-            THREAD_FILE_OBJECTS.with(|objects| {
-                objects
-                    .borrow_mut()
-                    .follow(file_object, key, Instant::now())
-            });
-        }
+    /// The name an operation through `file_object` at `at_us`, carrying
+    /// `file_key`, gives its file (`FileObjectPaths::name_at`).
+    fn file_object_name(file_object: u64, file_key: Option<u64>, at_us: u64) -> ObjectName {
+        THREAD_FILE_OBJECTS
+            .with(|objects| objects.borrow_mut().name_at(file_object, file_key, at_us))
+    }
+
+    /// The same for the close of the object's last handle, which ends its
+    /// entry (`FileObjectPaths::released_at`).
+    fn release_file_object(file_object: u64, file_key: Option<u64>, at_us: u64) -> ObjectName {
+        THREAD_FILE_OBJECTS.with(|objects| {
+            objects
+                .borrow_mut()
+                .released_at(file_object, file_key, at_us)
+        })
     }
 
     /// The process that opened `file_object` to delete its file when the
-    /// object's last handle closes, if it did.
-    fn delete_on_close_owner(file_object: u64) -> Option<u32> {
-        THREAD_FILE_OBJECTS.with(|objects| objects.borrow().delete_on_close_owner(file_object))
+    /// object's last handle closes, for a close at `at_us`, if one did.
+    fn delete_on_close_owner(file_object: u64, at_us: u64) -> Option<DeleteOnCloseOpener> {
+        THREAD_FILE_OBJECTS
+            .with(|objects| objects.borrow().delete_on_close_owner(file_object, at_us))
     }
 
-    fn take_file_object(file_object: u64) -> Option<String> {
-        THREAD_FILE_OBJECTS.with(|objects| objects.borrow_mut().released(file_object))
+    /// The process at `pid` as the process table knows it for an event at
+    /// `at`: its start time and image, or none of them when the table does
+    /// not know the pid or the process holding it started after the event
+    /// (`record_file_attribution`).
+    fn process_identity(pid: u32, at: Option<i64>) -> DeleteOnCloseOpener {
+        THREAD_PROCESS_TABLE
+            .with(|pt| {
+                pt.borrow().as_ref().and_then(|table| {
+                    table
+                        .get(&pid)
+                        .filter(|info| !super::file_event_predates_process(at, info.started_at))
+                        .map(|info| DeleteOnCloseOpener {
+                            pid,
+                            started_at: info.started_at,
+                            process_name: info.process_name.clone(),
+                            process_path: info.process_path.clone(),
+                        })
+                })
+            })
+            .unwrap_or(DeleteOnCloseOpener {
+                pid,
+                started_at: None,
+                process_name: format!("pid-{}", pid),
+                process_path: String::new(),
+            })
     }
 
-    /// The object was freed (FileIo/Close): its address names nothing until
-    /// the next open reuses it.
-    fn free_file_object(opcode: u8, file_object: u64) {
+    /// The start time of the process holding `pid` now, if the process
+    /// table knows it.
+    fn process_started_at(pid: u32) -> Option<i64> {
+        THREAD_PROCESS_TABLE.with(|pt| {
+            pt.borrow()
+                .as_ref()
+                .and_then(|table| table.get(&pid).and_then(|info| info.started_at))
+        })
+    }
+
+    /// The object was freed (FileIo/Close) at `at_us`: its address names
+    /// nothing until the next open reuses it.
+    fn free_file_object(opcode: u8, file_object: u64, at_us: u64) {
         if opcode == crate::etw_fileio_payload::FILEIO_CLOSE {
-            THREAD_FILE_OBJECTS.with(|objects| objects.borrow_mut().freed(file_object));
+            THREAD_FILE_OBJECTS.with(|objects| {
+                objects
+                    .borrow_mut()
+                    .freed(file_object, at_us, Instant::now())
+            });
         }
-    }
-
-    fn file_object_path(file_object: u64) -> Option<String> {
-        THREAD_FILE_OBJECTS.with(|objects| objects.borrow().path(file_object))
     }
 
     /// The attribution table a FileIo event feeds.
@@ -3052,18 +3121,19 @@ mod win {
         let at_us = at
             .and_then(super::filetime_to_unix_us)
             .unwrap_or_else(|| crate::store_writers::now_ms().saturating_mul(1_000));
-        // An object opened on a name its file has been renamed from since
-        // names the file's new name (`FileObjectPaths::follow`), before the
-        // event reads its path.
+        // A keyed operation through an object opened after a rename of its
+        // file shows whether the rename took (`witness_file_object`),
+        // before any event reads a name.
         if let Some((file_object, _)) = reading.object {
-            follow_file_object(file_object, file_key);
+            witness_file_object(file_object, file_key);
         }
 
         // Our own file I/O is no one's write and no holder's operation. It
         // still names files: the monitor's open of a file it watches (its
         // holder probe, its content hash) ties the file's key to its path,
         // which is how the file behind a handle older than the session is
-        // known by the time its holders are settled.
+        // known by the time its holders are settled, and shows a rename of
+        // it done or refused.
         if pid == GetCurrentProcessId() {
             match action {
                 FileIoAction::Open {
@@ -3072,23 +3142,23 @@ mod win {
                     ..
                 } => remember_file_object(file_object, path, at_us),
                 FileIoAction::Release { file_object } => {
-                    let path = take_file_object(file_object);
-                    note_access(None, None, file_key, path.as_deref(), 0);
-                    free_file_object(opcode, file_object);
+                    let name = release_file_object(file_object, file_key, at_us);
+                    note_access(None, None, file_key, &name, at_us);
+                    free_file_object(opcode, file_object, at_us);
                 }
                 FileIoAction::Access { file_object }
                 | FileIoAction::Write { file_object }
                 | FileIoAction::SetInfo { file_object, .. } => {
-                    let path = file_object_path(file_object);
-                    note_access(None, None, file_key, path.as_deref(), 0);
+                    let name = file_object_name(file_object, file_key, at_us);
+                    note_access(None, None, file_key, &name, at_us);
                 }
                 _ => {}
             }
             return;
         }
 
-        let note = |named: Option<&str>| {
-            note_access(Some(pid), reading.object, file_key, named, at_us);
+        let note = |name: &ObjectName| {
+            note_access(Some(pid), reading.object, file_key, name, at_us);
         };
 
         match action {
@@ -3102,14 +3172,18 @@ mod win {
                     remember_file_object(file_object, path.clone(), at_us);
                     if deletes_on_close {
                         // Its file goes when the object's last handle
-                        // closes: the remover is named again then.
+                        // closes: the remover is named again then, as the
+                        // process known here.
+                        let opener = process_identity(pid, at);
                         THREAD_FILE_OBJECTS.with(|objects| {
-                            objects.borrow_mut().deletes_on_close(file_object, pid)
+                            objects
+                                .borrow_mut()
+                                .deletes_on_close(file_object, opener, at_us)
                         });
                     }
                     // The opener's own object (kept only for a path a
                     // lookup can ask about).
-                    note(file_object_path(file_object).as_deref());
+                    note(&file_object_name(file_object, None, at_us));
                 }
                 // The store-writer record: what the open is
                 // (`store_ops_for_open`), and a delete on close.
@@ -3158,9 +3232,11 @@ mod win {
                 }
             }
             FileIoAction::Write { file_object } => {
-                let path = file_object_path(file_object);
-                note(path.as_deref());
-                if let Some(path) = path {
+                // A write through an object whose file the table cannot
+                // name (an undecided rename of it) is no one's write.
+                let name = file_object_name(file_object, file_key, at_us);
+                note(&name);
+                if let ObjectName::Known(path) = name {
                     store_record(store_ops::WRITE, &path, pid, at);
                     if reading.table_write {
                         record_file_actor(FileActorTable::Write, path, pid, at);
@@ -3172,45 +3248,45 @@ mod win {
                 // (FileIo/Cleanup); the access record keeps the object until
                 // FileIo/Close, by the file's key.
                 let remover = (opcode == crate::etw_fileio_payload::FILEIO_CLEANUP)
-                    .then(|| delete_on_close_owner(file_object))
+                    .then(|| delete_on_close_owner(file_object, at_us))
                     .flatten();
-                let path = take_file_object(file_object);
-                note(path.as_deref());
+                let name = release_file_object(file_object, file_key, at_us);
+                note(&name);
                 // An open with `FILE_DELETE_ON_CLOSE` deletes its file at
                 // the close of its last handle, which can come long after
                 // the open recorded its opener (past the table's TTL): the
-                // opener is recorded again at the close.
-                if let (Some(remover), Some(path)) = (remover, path) {
-                    note_deleted(file_key, Some(&path), at_us);
-                    record_file_actor(FileActorTable::Namespace, path, remover, at);
+                // opener is recorded again at the close, as the session knew
+                // it at the open, and only while the pid is still its own
+                // (once it exited, another process can hold the pid).
+                if let (Some(remover), ObjectName::Known(path)) = (remover, name) {
+                    if remover.holds_pid(process_started_at(remover.pid)) {
+                        record_file_actor_as(FileActorTable::Namespace, path, &remover, at);
+                    }
                 }
-                free_file_object(opcode, file_object);
+                free_file_object(opcode, file_object, at_us);
             }
             FileIoAction::Access { file_object } => {
-                let path = file_object_path(file_object);
-                note(path.as_deref());
+                note(&file_object_name(file_object, file_key, at_us));
             }
             FileIoAction::Delete { file_object } => {
-                note(file_object_path(file_object).as_deref());
-                note_deleted(file_key, file_object_path(file_object).as_deref(), at_us);
-                if let Some(path) = file_object_path(file_object) {
+                let name = file_object_name(file_object, file_key, at_us);
+                note(&name);
+                if let ObjectName::Known(path) = name {
                     store_record(store_ops::REMOVE, &path, pid, at);
                     store_tree_changed(&path, at);
                     record_file_actor(FileActorTable::Namespace, path, pid, at);
                 }
             }
             FileIoAction::Rename { file_object } => {
-                note(file_object_path(file_object).as_deref());
-                if let Some(path) = file_object_path(file_object) {
+                let name = file_object_name(file_object, file_key, at_us);
+                note(&name);
+                if let ObjectName::Known(path) = name {
                     store_record(store_ops::RENAME_FROM, &path, pid, at);
                     store_tree_changed(&path, at);
                     record_file_actor(FileActorTable::Namespace, path, pid, at);
                 }
             }
             FileIoAction::DeletePath { path, .. } => {
-                if crate::fim_attribution::is_attributable(&path) {
-                    note_deleted(file_key, Some(&path), at_us);
-                }
                 store_record(store_ops::REMOVE, &path, pid, at);
                 store_tree_changed(&path, at);
                 record_file_actor(FileActorTable::Namespace, path, pid, at);
@@ -3219,28 +3295,73 @@ mod win {
                 file_object,
                 new_path,
             } => {
-                // The object still names the old path (FileIo/Rename records
-                // it as well); from here on it names the new one, for a write
-                // or a delete through it. The content under the new name is
-                // what was written under the old one: its write comes along,
-                // at its own kernel time (`carry_write_actor`).
+                // The session reads the request, not its outcome: the file
+                // system can refuse it. The renaming object names the new
+                // path from here on, for a write or a delete through it; the
+                // file's other objects name it once the rename is shown done
+                // (`FileObjectPaths::renamed`, `witness`), and no file until
+                // then. The renamer's own write of the old name comes along
+                // to the new one, at its own kernel time (`carry_write_actor`),
+                // and goes back if the rename is shown refused.
+                let attributable = crate::fim_attribution::is_attributable(&new_path);
                 if let Some(file_object) = file_object {
-                    let old_path = file_object_path(file_object);
-                    // The file's other objects take the new name at their
-                    // next operation (`FileObjectPaths::follow`).
-                    move_file_object(file_object, file_key, old_path.as_deref(), &new_path, at_us);
-                    if let Some(old_path) = old_path {
+                    let old = file_object_name(file_object, file_key, at_us);
+                    if let (Some(key), ObjectName::Known(old_path)) = (file_key, &old) {
+                        let carried = attributable
+                            .then(|| carry_write_actor(old_path, &new_path, at, pid))
+                            .flatten();
+                        let now = Instant::now();
+                        THREAD_FILE_OBJECTS.with(|objects| {
+                            objects.borrow_mut().renamed(
+                                key,
+                                old_path,
+                                new_path.clone(),
+                                attributable,
+                                at_us,
+                                file_object,
+                                pid,
+                                carried,
+                                now,
+                            )
+                        });
+                        THREAD_FILE_ACCESS_TABLE.with(|t| {
+                            if let Some(table) = t.borrow().as_ref() {
+                                THREAD_FILE_ACCESSES.with(|accesses| {
+                                    accesses.borrow_mut().rename_asked(
+                                        key,
+                                        normalize_win_path(old_path),
+                                        attributable.then(|| normalize_win_path(&new_path)),
+                                        at_us,
+                                        pid,
+                                        Some(file_object),
+                                        now,
+                                        table,
+                                    )
+                                });
+                            }
+                        });
+                    }
+                    if let ObjectName::Known(old_path) = old {
                         store_record(store_ops::RENAME_FROM, &old_path, pid, at);
                         store_tree_changed(&old_path, at);
-                        carry_write_actor(&old_path, &new_path);
                         record_file_actor(FileActorTable::Namespace, old_path, pid, at);
                     }
+                    THREAD_FILE_OBJECTS.with(|objects| {
+                        objects.borrow_mut().moved(
+                            file_object,
+                            new_path.clone(),
+                            attributable,
+                            at_us,
+                            Instant::now(),
+                        )
+                    });
                 }
-                // The file keeps its identity under its new name.
-                note(
-                    Some(new_path.as_str())
-                        .filter(|path| crate::fim_attribution::is_attributable(path)),
-                );
+                // The renaming object's operation names the new name.
+                note(&if attributable {
+                    ObjectName::Known(new_path.clone())
+                } else {
+                    ObjectName::Unknown
+                });
                 store_record(store_ops::RENAME_TO, &new_path, pid, at);
                 store_tree_moved_in(&new_path, at);
                 record_file_actor(FileActorTable::Namespace, new_path, pid, at);
@@ -3252,9 +3373,9 @@ mod win {
                 // For the store-writer record and the access record only: the
                 // attribution tables do not read this event.
                 let ops = store_ops_for_set_info(info_class);
-                let path = file_object_path(file_object);
-                note(path.as_deref());
-                if let Some(path) = path {
+                let name = file_object_name(file_object, file_key, at_us);
+                note(&name);
+                if let ObjectName::Known(path) = name {
                     store_record(ops, &path, pid, at);
                 }
             }
@@ -3263,31 +3384,26 @@ mod win {
 
     /// One FileIo event for the access record
     /// (`etw_fileio_payload::FileAccesses::observe`): `pid` operated through
-    /// `object` on the file `file_key` names, at `at_us`; `named` is the path
-    /// the event or its object names, when the table knows one. `pid` is
-    /// `None` for the monitor's own events, which only name files. Only
-    /// attributable paths are named: the file-object table keeps no other
-    /// (`remember_file_object`), and a rename's new name is checked by the
-    /// caller, so the path is not checked again for every operation. An
-    /// operation through an object opened on a path that is not recorded
-    /// goes by its key only to a file the key is shown to still belong to
-    /// (`etw_fileio_payload::access_is_elsewhere`,
-    /// `FileAccesses::observe_elsewhere`).
+    /// `object` on the file `file_key` names, at `at_us`; `name` is what the
+    /// file-object table says the operation's object names
+    /// (`FileObjectPaths::name_at`). `pid` is `None` for the monitor's own
+    /// events, which only name files. Only attributable paths are named: the
+    /// file-object table keeps no other (`remember_file_object`), and a
+    /// rename's new name is checked by the caller, so the path is not
+    /// checked again for every operation. An operation through an object
+    /// opened on a path that is not recorded goes by its key only to a file
+    /// the key is shown to still belong to
+    /// (`FileAccesses::observe_elsewhere`). An operation whose file the
+    /// table cannot name goes by its object and key, or waits while a
+    /// rename of its file is undecided.
     fn note_access(
         pid: Option<u32>,
         object: Option<(u64, crate::etw_fileio_payload::ObjectUse)>,
         file_key: Option<u64>,
-        named: Option<&str>,
+        name: &ObjectName,
         at_us: u64,
     ) {
-        let elsewhere = THREAD_FILE_OBJECTS.with(|objects| {
-            crate::etw_fileio_payload::access_is_elsewhere(
-                &objects.borrow(),
-                object,
-                named.is_some(),
-            )
-        });
-        let named = named.map(normalize_win_path);
+        let named = name.known().map(normalize_win_path);
         if file_key.is_none() && named.is_none() {
             return;
         }
@@ -3298,8 +3414,8 @@ mod win {
             };
             THREAD_FILE_ACCESSES.with(|accesses| {
                 let mut accesses = accesses.borrow_mut();
-                match (elsewhere, pid, object) {
-                    (true, Some(pid), Some(object)) => accesses.observe_elsewhere(
+                match (name, pid, object) {
+                    (ObjectName::Elsewhere, Some(pid), Some(object)) => accesses.observe_elsewhere(
                         pid,
                         object,
                         file_key,
@@ -3307,8 +3423,8 @@ mod win {
                         Instant::now(),
                         table,
                     ),
-                    (true, _, _) => {}
-                    (false, _, _) => {
+                    (ObjectName::Elsewhere, _, _) => {}
+                    _ => {
                         accesses.observe(pid, object, file_key, named, at_us, Instant::now(), table)
                     }
                 }
@@ -3316,46 +3432,79 @@ mod win {
         });
     }
 
-    /// The file whose key is `file_key` was deleted at `at_us`
-    /// (`FileAccesses::note_deleted`): `named` is its path when the event or
-    /// its object names one. A later name of the key is another file's.
-    fn note_deleted(file_key: Option<u64>, named: Option<&str>, at_us: u64) {
-        let Some(key) = file_key else {
-            return;
-        };
-        let named = named.map(normalize_win_path);
-        THREAD_FILE_ACCESS_TABLE.with(|t| {
-            let t = t.borrow();
-            let Some(table) = t.as_ref() else {
-                return;
-            };
-            THREAD_FILE_ACCESSES
-                .with(|accesses| accesses.borrow_mut().note_deleted(key, named, at_us, table));
-        });
-    }
-
-    /// A rename moved the content written under `old_path` to `new_path`:
-    /// the old name's latest write becomes a write of the new name, with
-    /// the kernel time of the write (`etw_fileio_payload::carry_write_record`).
-    /// A file saved by renaming a temp file over it is written under the
-    /// temp name only, and its own name had no writer. The carried write is
-    /// older than any later write to the new name, so a lookup for a later
-    /// event takes that write once it is delivered (and the file monitor
-    /// reads the table again for an answer it got from an older write).
-    fn carry_write_actor(old_path: &str, new_path: &str) {
-        if !crate::fim_attribution::is_attributable(new_path) {
-            return;
-        }
+    /// A rename asked at `at` by `renamer` moves the content written under
+    /// `old_path` to `new_path`: the renamer's write of the old name nearest
+    /// before the request becomes a write of the new name, with the kernel
+    /// time of the write (`etw_fileio_payload::carry_write_record`). A file
+    /// saved by renaming a temp file over it is written under the temp name
+    /// only, and its own name had no writer. The carried write is older than
+    /// any later write to the new name, so a lookup for a later event takes
+    /// that write once it is delivered (and the file monitor reads the table
+    /// again for an answer it got from an older write). Another process's
+    /// write is not carried: the request can be refused. The kernel time
+    /// (Unix milliseconds) of the write carried, if one was.
+    fn carry_write_actor(
+        old_path: &str,
+        new_path: &str,
+        at: Option<i64>,
+        renamer: u32,
+    ) -> Option<u64> {
+        let at_ms = at
+            .and_then(super::filetime_to_unix_ms)
+            .unwrap_or_else(crate::store_writers::now_ms);
         THREAD_FILE_TABLE.with(|ft| {
-            if let Some(table) = ft.borrow().as_ref() {
+            ft.borrow().as_ref().and_then(|table| {
                 crate::etw_fileio_payload::carry_write_record(
                     table,
                     &normalize_win_path(old_path),
                     &normalize_win_path(new_path),
+                    at_ms,
                     record_is_fresh,
-                );
-            }
-        });
+                    |attr| attr.pid == renamer,
+                )
+            })
+        })
+    }
+
+    /// The same as `record_file_actor`, for a process the caller already
+    /// identified (`process_identity`): its image is not looked up again by
+    /// pid.
+    fn record_file_actor_as(
+        table: FileActorTable,
+        path: String,
+        actor: &DeleteOnCloseOpener,
+        at: Option<i64>,
+    ) {
+        if !crate::fim_attribution::is_attributable(&path) {
+            return;
+        }
+        let push = |file_table: &ActorTable, counter: &AtomicU64| {
+            FlodbaddL7Etw::push_file_attribution(
+                file_table,
+                counter,
+                path.clone(),
+                actor.pid,
+                actor.process_name.clone(),
+                actor.process_path.clone(),
+                at,
+            );
+        };
+        match table {
+            FileActorTable::Write => THREAD_FILE_TABLE.with(|ft| {
+                THREAD_FILE_COUNTER.with(|fc| {
+                    if let (Some(file_table), Some(file_counter)) =
+                        (ft.borrow().as_ref(), fc.borrow().as_ref())
+                    {
+                        push(file_table, file_counter);
+                    }
+                })
+            }),
+            FileActorTable::Namespace => THREAD_NAMESPACE_TABLE.with(|nt| {
+                if let Some(namespace_table) = nt.borrow().as_ref() {
+                    push(namespace_table, &NAMESPACE_INSERTS);
+                }
+            }),
+        }
     }
 
     fn record_file_actor(table: FileActorTable, path: String, pid: u32, at: Option<i64>) {
