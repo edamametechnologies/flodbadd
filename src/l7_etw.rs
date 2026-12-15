@@ -3383,37 +3383,25 @@ mod win {
                         store_tree_changed(old_path, at);
                         record_file_actor(FileActorTable::Namespace, old_path.clone(), pid, at);
                     }
-                    match old {
-                        _ if kept => request = old,
-                        // The object's file cannot be told: after the
-                        // request, nor can it under either name.
-                        ObjectName::Uncertain(mut names) => {
-                            if attributable {
-                                names.push(normalize_win_path(&new_path));
-                            }
-                            THREAD_FILE_OBJECTS.with(|objects| {
-                                objects.borrow_mut().renamed_uncertain(
-                                    file_object,
-                                    at_us,
-                                    names.clone(),
-                                )
-                            });
-                            request = ObjectName::Uncertain(names);
-                        }
-                        // A rename the table cannot keep (both names the
-                        // same file name, or an object whose open the
-                        // session did not see): the object names the new
-                        // name from here on.
-                        _ => THREAD_FILE_OBJECTS.with(|objects| {
-                            objects.borrow_mut().moved(
+                    // A rename the table cannot keep (an object whose file
+                    // it cannot name, no key, or the same file name): the
+                    // object names no file from the request on, unless
+                    // both names are the same file name
+                    // (`FileObjectPaths::renamed_unkept`).
+                    request = if kept {
+                        old
+                    } else {
+                        THREAD_FILE_OBJECTS.with(|objects| {
+                            objects.borrow_mut().renamed_unkept(
                                 file_object,
+                                old,
                                 new_path.clone(),
                                 attributable,
                                 at_us,
                                 Instant::now(),
                             )
-                        }),
-                    }
+                        })
+                    };
                 }
                 note(&request);
                 store_record(store_ops::RENAME_TO, &new_path, pid, at);

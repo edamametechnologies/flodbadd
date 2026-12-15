@@ -939,15 +939,6 @@ impl FimWatcher {
                                 &fim_event,
                                 crate::l7_etw::is_available(),
                             );
-                            // Without a writer while the kernel session's
-                            // lookup is under way: unmeasured until it ends
-                            // (`process_work_item_with`), and for good if
-                            // the lookup is dropped.
-                            #[cfg(target_os = "windows")]
-                            if attribution_work.is_some() {
-                                fim_event.writer_unmeasured |=
-                                    process_attribution_missing(&fim_event);
-                            }
                             store_clone.insert(fim_event);
                             #[cfg(target_os = "windows")]
                             if let Some(hash_work) = hash_work {
@@ -1743,7 +1734,7 @@ fn translate_notify_event_with_attribution(
             _ => best_effort_process_attribution(path, sensitive, event_type),
         };
         let writer_unmeasured =
-            process_name.is_none() && process_path.is_none() && writer_source_pending();
+            process_name.is_none() && process_path.is_none() && unnamed_writer_unmeasured();
 
         let ts = Utc::now();
         let uid = FimEvent::compute_uid(&path_str, &event_type, &ts);
@@ -2431,29 +2422,13 @@ const FIM_SETTLE_RECHECK_MS: u64 = 1_000;
 /// writer before the last attempt is read again then
 /// ([`revise_settled_holder`]).
 ///
-/// An event the lookup leaves without a writer is unmeasured when the
-/// session's access record may lack what it saw of the file around the
-/// event (`lookups.forgot`: a rename of it undecided or given up,
-/// operations whose file it could not tell or that it dropped, its bound),
-/// and measured otherwise ([`FimEventStore::settle_unmeasured`]); until the
-/// lookup ends it is unmeasured.
+/// An event the lookup leaves without a writer keeps the
+/// `writer_unmeasured` it was inserted with (always, on Windows:
+/// `unnamed_writer_unmeasured`): finding no record, no holder and no closer
+/// shows what the session could file under the path, not that nobody wrote
+/// the file. Every writer the lookup names clears it.
 #[cfg(any(target_os = "windows", test))]
 fn process_work_item_with(
-    store: &FimEventStore,
-    work: FimAttributionWorkItem,
-    lookups: &DeferredLookups<'_>,
-) -> Option<FimAttributionWorkItem> {
-    let (uid, path, event_ms) = (work.uid.clone(), work.path.clone(), work.event_ms);
-    let next = look_up_work_item(store, work, lookups);
-    if next.is_none() {
-        store.settle_unmeasured(&uid, (lookups.forgot)(&path, event_ms));
-    }
-    next
-}
-
-/// One attempt of [`process_work_item_with`].
-#[cfg(any(target_os = "windows", test))]
-fn look_up_work_item(
     store: &FimEventStore,
     mut work: FimAttributionWorkItem,
     lookups: &DeferredLookups<'_>,
@@ -3070,19 +3045,34 @@ fn read_file_for_fim_hash(path: &Path) -> std::io::Result<Vec<u8>> {
     std::fs::read(path)
 }
 
-/// Whether the kernel source that names a file's writer is expected but not
-/// running yet, so an event without a writer is unmeasured rather than
-/// unattributed. macOS only: the Endpoint Security client can take minutes to
-/// subscribe after an install (its Full Disk Access check, a macOS host,
-/// 2026-10-16), and FSEvents events in that span carry no writer. Linux
-/// (fanotify) and Windows (ETW) start their sources synchronously at FIM
-/// start, so an event there with no writer stays graded as before.
-fn writer_source_pending() -> bool {
+/// Whether an event the monitor holds without a writer is unmeasured rather
+/// than unattributed (`FimEvent::writer_unmeasured`).
+///
+/// - macOS: while the kernel source that names writers is expected but not
+///   running yet. The Endpoint Security client can take minutes to subscribe
+///   after an install (its Full Disk Access check, a macOS host,
+///   2026-10-16), and FSEvents events in that span carry no writer.
+/// - Windows: always. Nothing there shows that nobody wrote a file: the
+///   directory notification names no process, and the kernel session's
+///   tables hold only the operations they could file under the path. A
+///   write through a mapped view or through a handle whose file they cannot
+///   name, a change the file system notifies by itself (a modification
+///   notified with a delete or a rename of the file), an operation they
+///   dropped or a lookup that was never queued (no session, a path the
+///   monitor does not attribute) leave none. An event without a writer
+///   stays so until a writer is named (the deferred lookup, the backfill).
+/// - Linux: never, as before: fanotify starts with the monitor, and an
+///   event there with no writer stays graded as it was.
+fn unnamed_writer_unmeasured() -> bool {
     #[cfg(target_os = "macos")]
     {
         crate::l7_es::es_expected() && !crate::l7_es::is_available()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        true
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         false
     }
@@ -5288,6 +5278,10 @@ mod tests {
         records: std::cell::RefCell<
             crate::etw_fileio_payload::PathActorRecords<crate::l7_etw::EtwActor>,
         >,
+        /// Who deleted or renamed the path (the namespace table).
+        removals: std::cell::RefCell<
+            crate::etw_fileio_payload::PathActorRecords<crate::l7_etw::EtwActor>,
+        >,
         /// The holders the session saw operate only through another's object.
         through_anothers: std::cell::RefCell<Vec<u32>>,
         /// The closer, and whether the session vouches for it.
@@ -5310,6 +5304,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 records: std::cell::RefCell::new(Default::default()),
+                removals: std::cell::RefCell::new(Default::default()),
                 through_anothers: std::cell::RefCell::new(vec![3264]),
                 closer: None,
                 accesses: None,
@@ -5341,8 +5336,12 @@ mod tests {
             store: &FimEventStore,
             work: FimAttributionWorkItem,
         ) -> Option<FimAttributionWorkItem> {
-            let record = |_: &str, _: AttributionKind, event_ms: u64| {
-                self.records
+            let record = |_: &str, kind: AttributionKind, event_ms: u64| {
+                let table = match kind {
+                    AttributionKind::Writer => &self.records,
+                    AttributionKind::Remover => &self.removals,
+                };
+                table
                     .borrow()
                     .explaining(event_ms, |_| true)
                     .map(|r| r.actor.clone())
@@ -5424,34 +5423,42 @@ mod tests {
             .expect("stored")
     }
 
-    /// An event without a writer is unmeasured while its lookup is under
-    /// way (the watcher marks it so when it queues the lookup, and a lookup
-    /// dropped leaves it so). When the lookup ends without a writer, it
-    /// stays unmeasured if the session's access record may lack what it saw
-    /// of the file around the event (here: an operation whose file it could
-    /// not tell), and reads as measured otherwise. A writer named clears it.
+    /// Runs `event`'s deferred lookup to its end; the event stays
+    /// unmeasured while it is under way.
+    fn run_out(injected: &Injected, store: &FimEventStore, event: &FimEvent) -> FimEvent {
+        let mut work = work_for(event, NotifyAnswer::default());
+        let mut attempts = 0;
+        while let Some(next) = injected.run(store, work) {
+            assert!(after(store, event).writer_unmeasured, "under way");
+            work = next;
+            attempts += 1;
+            assert!(attempts < 16);
+        }
+        after(store, event)
+    }
+
+    /// An event inserted without a writer, as the Windows watcher inserts
+    /// it: unmeasured (`unnamed_writer_unmeasured`).
+    fn unmeasured_event(store: &FimEventStore, path: &str, event_type: FimEventType) -> FimEvent {
+        let mut event = attribution_test_event(path, true, event_type);
+        event.writer_unmeasured = true;
+        store.insert(event.clone());
+        event
+    }
+
+    /// On Windows an event without a writer is unmeasured from its
+    /// insertion, and stays so whatever its lookup finds unless it names a
+    /// writer: the record unsure about the file around the event, or holding
+    /// it whole with nobody in it. Finding no one shows what the session
+    /// could file under the path, never that nobody wrote the file. Until
+    /// 2026-12-15 the second case read as measured: "measured, nobody",
+    /// the shape a detector grades as an unknown writer. A writer named
+    /// clears it.
     #[test]
-    fn a_lookup_that_ends_without_a_writer_settles_whether_it_was_measured() {
-        let run_out = |injected: &Injected, store: &FimEventStore, event: &FimEvent| {
-            let mut work = work_for(event, NotifyAnswer::default());
-            let mut attempts = 0;
-            while let Some(next) = injected.run(store, work) {
-                assert!(after(store, event).writer_unmeasured, "under way");
-                work = next;
-                attempts += 1;
-                assert!(attempts < 16);
-            }
-            after(store, event)
-        };
-        let unmeasured_event = |store: &FimEventStore| {
-            let mut event = attribution_test_event(STORE_PATH, true, FimEventType::Modify);
-            event.writer_unmeasured = true;
-            store.insert(event.clone());
-            event
-        };
+    fn a_lookup_that_ends_without_a_writer_leaves_the_event_unmeasured() {
         // The record is unsure about the file around the event.
         let store = FimEventStore::new();
-        let event = unmeasured_event(&store);
+        let event = unmeasured_event(&store, STORE_PATH, FimEventType::Modify);
         let event_ms = event_time_ms(event.timestamp);
         let mut file = crate::etw_fileio_payload::PathAccesses::for_file(true);
         file.mark_unsure(event_ms.saturating_mul(1_000), std::time::Instant::now());
@@ -5459,17 +5466,18 @@ mod tests {
         let got = run_out(&injected, &store, &event);
         assert!(got.process_name.is_none());
         assert!(got.writer_unmeasured);
-        // The record holds the file whole: nobody the session saw wrote it.
+        // The record holds the file whole, and nobody the session saw wrote
+        // it.
         let store = FimEventStore::new();
-        let event = unmeasured_event(&store);
+        let event = unmeasured_event(&store, STORE_PATH, FimEventType::Modify);
         let injected =
             Injected::with_accesses(crate::etw_fileio_payload::PathAccesses::for_file(true));
         let got = run_out(&injected, &store, &event);
         assert!(got.process_name.is_none());
-        assert!(!got.writer_unmeasured);
+        assert!(got.writer_unmeasured);
         // A record names the writer.
         let store = FimEventStore::new();
-        let event = unmeasured_event(&store);
+        let event = unmeasured_event(&store, STORE_PATH, FimEventType::Modify);
         let injected = Injected::new();
         injected.record(event_time_ms(event.timestamp) - 23, 1848, "w.exe");
         assert!(injected
@@ -5478,6 +5486,45 @@ mod tests {
         let got = after(&store, &event);
         assert_eq!(got.process_pid, Some(1848));
         assert!(!got.writer_unmeasured);
+    }
+
+    /// A browser deletes a table file of an extension's store it compacted:
+    /// the file system notifies a modification and the delete together
+    /// (about 70 µs apart), on the path the watch root spells with a forward
+    /// slash. The session has the delete's remover and no write of the
+    /// file, no holder (the file is gone), and no closer (the notification
+    /// handled more than the delivery window after the delete's close, or
+    /// a close the record does not hold). The delete names its remover,
+    /// measured; the modification leaves the monitor without a writer and
+    /// unmeasured, never as measured with nobody, which a detector grades as
+    /// an unknown process writing a credential store.
+    #[test]
+    fn a_modification_notified_with_a_delete_leaves_its_writer_unmeasured() {
+        const BROWSER: u32 = 12_652;
+        let path = r"C:\Users\alice\AppData/Local\Google\Chrome\User Data\Default\Local Extension Settings\abcdefghijklmnopabcdefghijklmnop\000123.ldb";
+        let store = FimEventStore::new();
+        let modify = unmeasured_event(&store, path, FimEventType::Modify);
+        let delete = unmeasured_event(&store, path, FimEventType::Delete);
+        let injected = Injected::new();
+        injected.removals.borrow_mut().push(
+            event_time_ms(delete.timestamp),
+            actor(BROWSER, "chrome.exe", event_time_ms(delete.timestamp)),
+        );
+        let got = run_out(&injected, &store, &delete);
+        assert_eq!(got.process_pid, Some(BROWSER));
+        assert!(!got.writer_inferred);
+        assert!(!got.writer_unmeasured);
+        let got = run_out(&injected, &store, &modify);
+        assert!(process_attribution_missing(&got));
+        assert!(!got.writer_inferred);
+        assert!(got.writer_unmeasured);
+    }
+
+    /// The Windows watcher inserts an event without a writer as unmeasured.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn an_event_without_a_writer_is_unmeasured_on_windows() {
+        assert!(unnamed_writer_unmeasured());
     }
 
     /// A record is the measurement: it replaces a guess, and a record

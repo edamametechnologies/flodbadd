@@ -85,17 +85,16 @@ pub struct FimEvent {
     /// field reads as measured, which is what every event claimed before.
     #[serde(default)]
     pub writer_inferred: bool,
-    /// No writer was attributed because the kernel source that names writers
-    /// was not running yet (macOS: the Endpoint Security client still in
-    /// its Full Disk Access check after an install, a macOS host,
-    /// 2026-10-16), or (Windows) because the kernel session's deferred
-    /// lookup of the event is still under way, was dropped, or ended
-    /// without a writer around a moment the session's access record may
-    /// lack (a rename of the file undecided or given up, operations whose
-    /// file it could not tell or that its queue dropped, its bound that
-    /// forgot the file). Not "nobody wrote it": the measurement was missing,
-    /// and a consumer should read it as degraded evidence, never as an
-    /// absent writer. Cleared when a writer is named.
+    /// No writer was attributed and the monitor cannot show that nobody
+    /// wrote the file: on macOS while the kernel source that names writers
+    /// was not running yet (the Endpoint Security client still in its Full
+    /// Disk Access check after an install, a macOS host, 2026-10-16); on
+    /// Windows for every event without a writer (the kernel session's
+    /// tables hold only the operations they could file under the path: a
+    /// lookup under way, dropped, never queued, or that found nothing leaves
+    /// it so). Not "nobody wrote it": the measurement was missing, and a
+    /// consumer should read it as degraded evidence, never as an absent
+    /// writer. Cleared when a writer is named.
     /// `#[serde(default)]`: in a named-field encoding an event without the
     /// field reads as measured, as it was graded before.
     #[serde(default)]
@@ -624,9 +623,12 @@ impl FimEventStore {
             }
 
             // The writer this call filled in is as measured as its source; a
-            // writer already on the event keeps its own provenance.
+            // writer already on the event keeps its own provenance. A writer
+            // named is no longer an unmeasured one.
             if !had_writer && (event.process_name.is_some() || event.process_path.is_some()) {
                 event.writer_inferred = inferred;
+                changed |= event.writer_unmeasured;
+                event.writer_unmeasured = false;
             }
 
             if changed {
@@ -907,23 +909,6 @@ impl FimEventStore {
         event.process_pid = pid;
         event.writer_inferred = true;
         event.writer_unmeasured = false;
-        event.last_modified = Utc::now();
-        true
-    }
-
-    /// Say whether the event `uid` without a writer is unmeasured
-    /// (`writer_unmeasured`): set while a lookup of its writer is under way,
-    /// and settled when it ends. An event with a writer is not unmeasured.
-    /// `true` when the event changed.
-    pub fn settle_unmeasured(&self, uid: &str, unmeasured: bool) -> bool {
-        let Some(mut event) = self.events.get_mut(uid) else {
-            return false;
-        };
-        let unmeasured = unmeasured && process_attribution_missing(&event);
-        if event.writer_unmeasured == unmeasured {
-            return false;
-        }
-        event.writer_unmeasured = unmeasured;
         event.last_modified = Utc::now();
         true
     }
@@ -1349,7 +1334,8 @@ mod tests {
             process_path: None,
             process_pid: None,
             writer_inferred: false,
-            writer_unmeasured: false,
+            // Inserted without a writer the monitor could measure.
+            writer_unmeasured: true,
             parent_process_name: None,
             parent_process_path: None,
             is_sensitive: false,
@@ -1374,6 +1360,8 @@ mod tests {
             events[0].process_path.as_deref(),
             Some("/Applications/Cursor.app/Contents/MacOS/Cursor")
         );
+        // The writer is named: no longer unmeasured.
+        assert!(!events[0].writer_unmeasured);
     }
 
     #[test]

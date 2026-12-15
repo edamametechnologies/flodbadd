@@ -775,11 +775,12 @@ impl FileObjectPaths {
     }
 
     /// `file_object` renamed its file to `path` at kernel time `at_us`, by a
-    /// rename the table does not keep (its old name was not known, or it
-    /// carried no key): the object names the new path from then on, and its
-    /// old name before. An object the table does not name is recorded as
-    /// opened on the new path at the rename.
-    pub fn moved(
+    /// rename that changes nothing the table can be wrong about
+    /// ([`Self::renamed_unkept`]: two spellings of one name, or a path no
+    /// lookup asks about either way): the object names the new path from
+    /// then on, and its old name before. An object the table does not name
+    /// is recorded as opened on the new path at the rename.
+    fn moved(
         &mut self,
         file_object: u64,
         path: String,
@@ -976,26 +977,96 @@ impl FileObjectPaths {
         Some(outcomes)
     }
 
-    /// A rename of its file was asked through `file_object` at kernel time
-    /// `at_us` while the table could not tell the file
-    /// ([`ObjectName::Uncertain`]), so the table cannot keep it: from then
-    /// on an operation through the object names no file either, the file
-    /// being any of `names`.
-    pub fn renamed_uncertain(&mut self, file_object: u64, at_us: u64, names: Vec<String>) {
+    /// A rename of its file to `path` was asked through `file_object` at
+    /// kernel time `at_us`, and the table does not keep it
+    /// ([`Self::renamed`] took none of it): `old`, the name the object gave
+    /// its file then, is not known (an open the session did not see, an
+    /// object opened out of the roots, a file it could not tell), or is
+    /// known without the file's key, or is the same file name. The name the
+    /// request gives the file, for the access record:
+    /// - the same file name: the object takes the new spelling;
+    /// - an object opened out of the roots, renamed to a path no lookup asks
+    ///   about: out of the roots whichever way the rename went;
+    /// - otherwise the session does not see whether the rename took, so from
+    ///   then on an operation through the object names no file
+    ///   ([`ObjectName::Uncertain`]): the file is its old name, if known, or
+    ///   the new one, if any lookup asks about it, or one of the names it was
+    ///   already unsure between, or (none of them) a file its key named
+    ///   ([`FileAccesses::uncertain`]). Until 2026-12-15 the object named
+    ///   the new path from the request on, and a refused rename filed the
+    ///   renamer's later operations, its close among them, under a file it
+    ///   never touched.
+    pub fn renamed_unkept(
+        &mut self,
+        file_object: u64,
+        old: ObjectName,
+        path: String,
+        attributable: bool,
+        at_us: u64,
+        now: std::time::Instant,
+    ) -> ObjectName {
+        let new_key = crate::win_path_normalize::normalize_win_path(&path);
+        let mut names = match old {
+            ObjectName::Known(old) => {
+                let old_key = crate::win_path_normalize::normalize_win_path(&old);
+                if old_key == new_key {
+                    self.moved(file_object, path.clone(), attributable, at_us, now);
+                    return if attributable {
+                        ObjectName::Known(path)
+                    } else {
+                        ObjectName::Unknown
+                    };
+                }
+                vec![old_key]
+            }
+            // Out of the roots, whichever way the rename went.
+            ObjectName::Elsewhere if !attributable => {
+                self.moved(file_object, path, false, at_us, now);
+                return ObjectName::Unknown;
+            }
+            ObjectName::Uncertain(names) => names,
+            // No old name the table knows: the new one, if a lookup asks
+            // about it, and the files the object's key named.
+            ObjectName::Unknown | ObjectName::Elsewhere => Vec::new(),
+        };
+        if attributable && !names.contains(&new_key) {
+            names.push(new_key);
+        }
         self.latest_us = self.latest_us.max(at_us);
+        // From the request on, the request's own moment included.
+        let since_us = at_us.saturating_sub(1);
+        let held = self
+            .objects
+            .get(&file_object)
+            .is_some_and(|entry| at_us >= entry.opened_us);
+        if !held && !self.read_late(file_object, at_us) {
+            // An object the table did not name: recorded from the request,
+            // with what it knew of the object's open before (out of the
+            // roots) kept for the operations older than it.
+            let elsewhere = self.elsewhere.get(&file_object).cloned();
+            self.name(file_object, path, true, at_us, now);
+            if let Some(elsewhere) = elsewhere {
+                self.elsewhere.insert(file_object, elsewhere);
+            }
+        }
         if let Some(entry) = self
             .objects
             .get_mut(&file_object)
             .filter(|entry| at_us >= entry.opened_us)
         {
-            if entry
-                .unsure
-                .as_ref()
-                .is_none_or(|(since_us, _)| at_us < *since_us)
-            {
-                entry.unsure = Some((at_us, names));
+            match &mut entry.unsure {
+                Some((since, unsure_names)) => {
+                    *since = (*since).min(since_us);
+                    for name in &names {
+                        if !unsure_names.contains(name) {
+                            unsure_names.push(name.clone());
+                        }
+                    }
+                }
+                None => entry.unsure = Some((since_us, names.clone())),
             }
         }
+        ObjectName::Uncertain(names)
     }
 
     /// The renames older than the TTL go, at most every
@@ -1157,7 +1228,8 @@ impl FileObjectPaths {
             return outcomes;
         }
         // How the object was opened: on a name the table keeps (its open's
-        // name, kept at the first rename it follows), or elsewhere.
+        // name, kept at the first rename it follows), or elsewhere. An
+        // object whose file the table cannot tell then shows nothing.
         enum Opened {
             Here(String, (u64, u64)),
             Elsewhere(u64, u64),
@@ -1167,6 +1239,13 @@ impl FileObjectPaths {
             .get_mut(&file_object)
             .filter(|entry| at_us >= entry.opened_us)
         {
+            if entry
+                .unsure
+                .as_ref()
+                .is_some_and(|(since_us, _)| at_us > *since_us)
+            {
+                return outcomes;
+            }
             let key = entry
                 .opened_key
                 .get_or_insert_with(|| crate::win_path_normalize::normalize_win_path(&entry.path))
@@ -4045,19 +4124,18 @@ mod tests {
                         if let Some(old) = old.known() {
                             self.record(Table::Removals, old, at_ms, pid);
                         }
-                        match old {
-                            _ if kept => request = old,
-                            ObjectName::Uncertain(mut names) => {
-                                if attributable {
-                                    names.push(Self::key(&new_path));
-                                }
-                                self.objects.renamed_uncertain(fo, at_us, names.clone());
-                                request = ObjectName::Uncertain(names);
-                            }
-                            _ => self
-                                .objects
-                                .moved(fo, new_path.clone(), attributable, at_us, now),
-                        }
+                        request = if kept {
+                            old
+                        } else {
+                            self.objects.renamed_unkept(
+                                fo,
+                                old,
+                                new_path.clone(),
+                                attributable,
+                                at_us,
+                                now,
+                            )
+                        };
                     }
                     self.note(Some(pid), reading.object, file_key, &request, at_us);
                     if attributable {
@@ -7983,6 +8061,117 @@ mod tests {
             .get(&Replay::key(&store))
             .expect("the store's record");
         assert!(records.objects.iter().all(|object| object.object == O2));
+    }
+
+    /// A file its owner deletes (an open for delete, the disposition, the
+    /// close), as a browser deletes a table file of its profile it
+    /// compacted. The file system notifies a modification with the delete,
+    /// and nothing the session saw wrote the file: the delete names its
+    /// remover, the writes table no one, and the close that raised the
+    /// notification is the remover's only while the notification is handled
+    /// within the delivery window. The file monitor reports the watch root
+    /// as it was configured, here with a forward slash (`AppData/Local`):
+    /// every table is keyed by the canonical path, so the spellings meet.
+    /// What the tables cannot show is that nobody wrote the file, so the
+    /// monitor leaves such an event's writer unmeasured
+    /// (`fim::unnamed_writer_unmeasured`).
+    #[test]
+    fn a_deleted_file_names_its_remover_and_no_writer() {
+        const OWNER: u32 = 12_652;
+        const D: u64 = 0xffff_9a01_0005_0110;
+        const K: u64 = 0xffff_cf07_a2e5_e110;
+        let dir = r"C:\Users\alice\AppData\Local\Google\Chrome\User Data\Default\Local Extension Settings\abcdefghijklmnopabcdefghijklmnop";
+        let file = format!(r"{dir}\000123.ldb");
+        let notified = file.replacen(r"AppData\Local", "AppData/Local", 1);
+        assert_ne!(file, notified);
+        let events = vec![
+            (OWNER, 0, FILEIO_CREATE, rec_open(D, RV_OPEN, &file)),
+            (OWNER, 0, FILEIO_DELETE, rec_info(D, K, 13)),
+            (OWNER, 0, FILEIO_CLEANUP, rec_simple(D, K)),
+            (OWNER, 0, FILEIO_CLOSE, rec_simple(D, K)),
+        ];
+        let mut replay = Replay::new();
+        rv_run(&mut replay, &events);
+        let event_ms = RV_T0 + 1;
+        assert_eq!(replay.remover(&notified, event_ms), Some(OWNER));
+        assert_eq!(replay.writer(&notified, event_ms), None);
+        // Handled right after it, the remover's close is the last operation
+        // on the file and the only close: the close that raised the
+        // notification, measured.
+        assert_eq!(
+            replay.arbitrated(&notified, event_ms, None),
+            Some((OWNER, true))
+        );
+        // Handled more than the delivery window after it (a burst of
+        // notifications ahead of this one): no closer, and nothing in the
+        // tables names a writer, on a record that looks whole. That is not
+        // "nobody wrote it".
+        let late_ms = RV_T0 + RECORD_DELIVERY_WINDOW_MS + 500;
+        assert_eq!(replay.remover(&notified, late_ms), Some(OWNER));
+        assert_eq!(replay.writer(&notified, late_ms), None);
+        assert_eq!(replay.arbitrated(&notified, late_ms, None), None);
+        assert!(!replay.unmeasured(&notified, late_ms));
+    }
+
+    /// A rename through an object whose open the session did not see (a
+    /// handle older than the session), or that was opened out of the
+    /// roots, onto a watched name. The session reads the request, not its
+    /// outcome; refused here (the target exists). The renamer's later write
+    /// and close of its own object are not the target's: they name no file,
+    /// and the target's record is unsure around them. Until 2026-12-15 the
+    /// object named the target from the request on, and the renamer was the
+    /// target's measured writer and closer.
+    #[test]
+    fn a_rename_the_table_cannot_keep_files_nothing_under_the_new_name() {
+        const OWNER: u32 = 6120;
+        const RENAMER: u32 = 7777;
+        const R: u64 = 0xffff_9a01_0005_0210;
+        const S0: u64 = 0xffff_9a01_0005_0220;
+        const KR: u64 = 0xffff_cf07_a2e5_e210;
+        const KS: u64 = 0xffff_cf07_a2e5_e220;
+        let dir =
+            r"\Device\HarddiskVolume3\Users\alice\AppData\Local\Google\Chrome\User Data\Default";
+        let s = format!(r"{dir}\Login Data");
+        let outside = r"\Device\HarddiskVolume3\ProgramData\Vendor\cache.db";
+        for opened_outside in [false, true] {
+            let mut events = vec![
+                (OWNER, 0, FILEIO_CREATE, rec_open(S0, RV_OPEN, &s)),
+                (OWNER, 1, FILEIO_WRITE, rec_rw(S0, KS, 0x0006_0a00)),
+                (OWNER, 2, FILEIO_CLEANUP, rec_simple(S0, KS)),
+                (OWNER, 3, FILEIO_CLOSE, rec_simple(S0, KS)),
+            ];
+            if opened_outside {
+                events.push((RENAMER, 4, FILEIO_CREATE, rec_open(R, RV_OPEN, outside)));
+            }
+            events.extend([
+                (RENAMER, 5_000, FILEIO_RENAME, rec_info(R, KR, 10)),
+                (
+                    RENAMER,
+                    5_000,
+                    FILEIO_RENAME_PATH,
+                    rec_path_op(R, KR, 10, &s),
+                ),
+                (RENAMER, 6_000, FILEIO_WRITE, rec_rw(R, KR, 0x0006_0a00)),
+                (RENAMER, 6_010, FILEIO_CLEANUP, rec_simple(R, KR)),
+            ]);
+            let mut replay = Replay::new();
+            replay.unrecorded = Some(r"\Device\HarddiskVolume3\ProgramData\");
+            rv_run(&mut replay, &events);
+            let event_ms = RV_T0 + 6_020;
+            let label = if opened_outside {
+                "opened out of the roots"
+            } else {
+                "opened before the session"
+            };
+            assert_eq!(replay.writer(&s, event_ms), Some(OWNER), "{label}");
+            assert_eq!(replay.arbitrated(&s, event_ms, None), None, "{label}");
+            assert!(replay.unmeasured(&s, event_ms), "{label}");
+            assert_ne!(
+                replay.standing(&s, RENAMER, event_ms),
+                HolderStanding::OwnObject,
+                "{label}"
+            );
+        }
     }
 
     /// A rename carries the renamer's write to the new name when asked, and
