@@ -140,8 +140,9 @@ const RETENTION_SWEEP_INTERVAL_MS: i64 = 5_000;
 
 /// How long after its notification an event is first judged by
 /// [`FimEventStore::exclude_own_check_files`]: the file monitor's deferred
-/// lookups have settled its writer by then (`fim` asserts it).
-pub const OWN_CHECK_FILE_SETTLE_MS: i64 = 10_000;
+/// lookups have settled its writer by then
+/// ([`crate::fim_attribution::WRITER_SETTLE_MS`]).
+pub const OWN_CHECK_FILE_SETTLE_MS: i64 = crate::fim_attribution::WRITER_SETTLE_MS as i64;
 
 /// The oldest event [`FimEventStore::exclude_own_check_files`] judges: the
 /// kernel tables keep a write's record this long, and an event whose record

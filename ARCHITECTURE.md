@@ -80,7 +80,7 @@ src/
 ├── fim_events.rs         # FimEvent and the bounded event store
 ├── fim_es.rs             # macOS: Endpoint Security as the event source
 ├── fim_fanotify.rs       # Linux: kernel-time writer and creator tables (needs ebpf too)
-├── fim_attribution.rs    # Watch roots published to the sensors; always compiled
+├── fim_attribution.rs    # Watch roots published to the sensors, the writer settle time; always compiled
 ├── fim_delivery.rs       # Delivery probe: do events still reach the watcher
 ├── sensitive_paths.rs    # The sensitive-path catalog (labels, watch roots, credential set)
 ├── temp_paths.rs         # Temp-directory predicate; always compiled
@@ -192,7 +192,10 @@ Attribution is a ladder, tried in order:
    namespace table as a guess (`infer_remover_of_deleted_file`), only when
    that delete is the record nearest before both notifications, at most 5 s
    of kernel time earlier, and its close is the file's measured closer. A
-   guess never clears `writer_unmeasured`: only a measured writer does.
+   guess never clears `writer_unmeasured`: only a measured writer does. The
+   monitor's own lookups are over `fim_attribution::WRITER_SETTLE_MS` (10 s)
+   after the notification: a reader may hold a write without a writer that
+   long before it takes the missing writer as final.
 
 On Windows the ETW tables keep each operation's kernel time, and a lookup
 takes the operation nearest before the event, never a later one. While the

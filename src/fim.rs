@@ -446,13 +446,16 @@ static OWN_CHECK_FILE_SHAPE: arc_swap::ArcSwapOption<crate::fim_events::OwnCheck
 #[cfg(target_os = "windows")]
 const OWN_CHECK_FILE_PASS_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
 
-// An event is judged once its writer has settled: after the last deferred
-// lookup and the time the session takes to deliver an operation.
+// A writer has settled after the last deferred lookup and the time the
+// session takes to deliver an operation; an event is judged once its writer
+// has settled.
 #[cfg(any(target_os = "windows", test))]
 const _: () = assert!(
-    crate::fim_events::OWN_CHECK_FILE_SETTLE_MS as u64
+    crate::fim_attribution::WRITER_SETTLE_MS
         >= FIM_ATTRIBUTION_RETRY_DELAYS_MS[FIM_ATTRIBUTION_RETRY_DELAYS_MS.len() - 1]
             + crate::etw_fileio_payload::SESSION_DELIVERY_SLACK_MS
+        && crate::fim_events::OWN_CHECK_FILE_SETTLE_MS as u64
+            == crate::fim_attribution::WRITER_SETTLE_MS
 );
 
 // A recorded check answers for every event still judged: it is kept after

@@ -29,6 +29,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use arc_swap::ArcSwap;
 use once_cell::sync::Lazy;
 
+/// How long after its notification the file monitor may still name the
+/// writer of an event, in milliseconds. On Windows the monitor looks a write
+/// up again in the kernel session's tables, the last time 8 s after the
+/// notification, and the session can deliver an operation up to 2 s after
+/// it happened (`fim` asserts the bound against that schedule); past it the
+/// monitor's own lookups are over, and an event still without a writer
+/// keeps `writer_unmeasured`. A reader that grades a write by its writer may
+/// wait this long before it takes a missing writer as final. macOS marks an
+/// event so only while its kernel source is not running, and Linux never
+/// does.
+pub const WRITER_SETTLE_MS: u64 = 10_000;
+
 /// Lower-cased, forward-slash form used for prefix matching.
 ///
 /// On Windows this MUST go through `win_path_normalize` first. The same file
