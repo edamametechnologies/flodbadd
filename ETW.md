@@ -362,8 +362,10 @@ grew the record to about 180 MB, with a TTL of 120 s and no limit: some
 control block addresses, which are the files' keys, and a new file at a
 reused key took every object of the deleted file it replaced, up to 32. A
 key that names another file now carries the old file's objects only while
-one of them is still open (a rename); once every one was closed, the file is
-gone and nothing of it is the new one's. Which operations write and which use an object is
+one of them is still open and the record has not seen the file deleted (a
+rename), and only that file's objects (`PathAccesses::take_file`); once
+every one was closed, or once the file was deleted, the file is gone and
+nothing of it is the new one's (see 2026-12-15 below). Which operations write and which use an object is
 `etw_fileio_payload::read_operation`: FileIo/Read, QueryInfo and FSControl
 are decoded for it (`FileIoAction::Access`), and a paging write is read like
 any other write (it names no path in the measured sequences, and in the
@@ -1429,6 +1431,58 @@ operations made under another of its names; the change keeps them while the
 file is held open
 (`a_store_written_under_another_of_its_names_keeps_its_writer`).
 
+### 2026-12-15 -- a renamed file's objects follow it; a reused key moves only its own file
+
+A browser's profile on a Windows 10 host showed modifies with no writer on
+files the browser had just renamed (a database log renamed from `LOG` to
+`LOG.old` when the database opens again) or deleted (a table file of a
+database compaction), while the rename or the delete itself carried the
+browser. Reading the tables' rules against those shapes found three ways for
+the access record to lose the close that raised such a notification, and one
+for the namespace table to lose a remover:
+
+- **The file-object table kept an object's name for life.** A rename re-named
+  only the object it went through. Another object of the file opened before
+  the rename (the log of the database's previous instance, still open when
+  the next one renamed it) kept the old name: its writes were recorded under
+  the name the file no longer had, which is the new file's at that name, and
+  its close named the old path, so the access record moved the renamed
+  file's objects back there.
+- **A reused key moved whatever the old path held.** A key naming another
+  path read as a rename when any object at the old path was open, the
+  objects of the file created there since included: when the replaced
+  `LOG.old`'s key went to the new `LOG`, the renamed file's objects at
+  `LOG.old` moved to `LOG`.
+- **A delete's close read after the next file's first operation.** The
+  kernel reuses a deleted file's key once its last object is freed, and a
+  real-time session does not order events across processors: the next
+  file's first operation can be read before the delete's close, and the
+  delete's object, still open in the record, read as a rename.
+- **A delete on close was recorded at the open only.** An open with
+  `FILE_DELETE_ON_CLOSE` named its opener in the namespace table at the open,
+  and the file goes at the close of the object's last handle: a file held
+  longer than the table's TTL (30 s) was deleted with no remover.
+
+Now:
+
+| Event | Effect |
+|---|---|
+| `FileIo/RenamePath` | The file's rename is kept by its key (`FileObjectPaths::renamed`, at most `RENAMES_PER_KEY` per key, a sixteenth of the table's bound in keys) |
+| Any operation through an object, carrying a key | The object takes the new name of each rename of that file after its open, from the name it has (`FileObjectPaths::follow`); a rename whose new name is not recorded marks it as opened elsewhere |
+| An object opened after a rename, on its old name, at the same key | That rename moves nothing from then on: the session sees a rename asked, not done, and a refused rename (onto an existing file, without replacing it) is logged like one that succeeded |
+| `FileIo/Delete`, `FileIo/DeletePath` | The file's record is marked deleted under its key (`PathAccesses::note_deleted`) |
+| A key naming another path | Only the objects that carried the key move, and only while one is open and the file was not seen deleted; an object with no key yet moves only when the record holds no other file's (`PathAccesses::take_file`) |
+| An operation of a deleted file read after its key went to another file | Filed under the deleted file, by its name or through the object it went through (`FileAccesses::read_after_reuse`, `FileAccesses::record`); the key stays with the new file |
+| `FileIo/Cleanup` of an object opened with `FILE_DELETE_ON_CLOSE` | The opener is recorded in the namespace table at the close's time, and the file's record is marked deleted |
+
+The fixtures replay each shape through the handler's rules on every host
+(`a_renamed_files_objects_follow_it_and_a_reused_key_moves_nothing`,
+`a_deleted_files_key_given_to_a_new_file_keeps_the_delete_with_its_file`,
+`a_delete_on_close_names_its_opener_at_the_close`) with their guards: a
+write by another process just before the delete keeps its writer, an object
+opened after a rename keeps its name, a new file at a reused key takes none
+of the deleted file's operations. Not measured on a host yet.
+
 ### 2026-11-29 -- a reported check is taken over on its identity; each removal measured again
 
 A third pass (2026-11-29) reads the creator only from the start record of
@@ -1561,6 +1615,22 @@ has to re-derive that from `EnableFlags`, not as a roadmap.
 - **The remembered `FileObject` table is thread-local.** That is correct today
   because one trace thread delivers all FileIo events, and it is not safe to
   assume if a second consumer thread is ever added.
+- **A notification handled more than a second after the close that raised
+  it has no closer.** The closer is looked for within
+  `RECORD_DELIVERY_WINDOW_MS` before the moment the file monitor handled the
+  notification, which is later than the operation by however long the
+  monitor took over the events before it: a burst of sensitive events whose
+  attribution probes the files' holders can hold it for seconds. Such an
+  event keeps what its record or its holders said.
+- **A rename or a delete is seen asked, not done.** A refused rename is
+  logged like one that succeeded: the record moves the file's objects to the
+  new name, and the file-object table moves the objects opened before it,
+  until an operation under the old name at the same key (a new open there)
+  shows the file did not move. A delete disposition that does not take (the
+  file is mapped as an image, or the disposition is cleared before the last
+  close) marks the file deleted all the same: a later rename of it then
+  leaves its objects in the record under the old name, and a close there
+  can be read as the closer of a file created at that name since.
 - **A write through an object the table does not hold has no path.** The table
   keeps only objects opened on an attributable path while the session and the
   roots were in place: an object opened before the session started, or before
