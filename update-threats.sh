@@ -54,10 +54,9 @@ fetch_source_json() {
     else
         # THREATMODELS_BRANCH names the threatmodels branch the snapshots are
         # fetched from when it is not this branch's own (main or dev), as in
-        # edamame_foundation/update-threats.sh: a release cascade embeds
-        # models that reach threatmodels main only on release day, e.g.
-        # THREATMODELS_BRANCH=models-2.3.5 ../edamame_app/commit_all.sh.
-        # --local ignores it.
+        # edamame_foundation/update-threats.sh: a release embeds models that
+        # reach threatmodels main only on release day, e.g.
+        # THREATMODELS_BRANCH=models-2.3.5. --local ignores it.
         local branch
         branch=${THREATMODELS_BRANCH:-$(current_branch)}
         echo "  Fetching ${source_filename} from threatmodels@${branch}"
