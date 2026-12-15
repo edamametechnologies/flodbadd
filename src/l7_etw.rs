@@ -1191,15 +1191,17 @@ mod win {
                 .get(&key)
                 .is_some_and(|records| records.has_actor(pid, |attr| attr.pid, record_is_fresh));
             // A holder of a file the record has forgotten around that
-            // moment (its bound) is not named a measured writer either.
+            // moment (its bound), or may lack operations on then (a rename
+            // undecided or given up, operations whose file could not be
+            // told), is not named a measured writer either.
             Some(crate::etw_fileio_payload::holder_is_a_guess(
                 standing, wrote,
             ))
         }
 
-        /// Whether the access record forgot the file at `path` around an
-        /// event handled at `at_ms` (`etw_fileio_payload::forgot_at`):
-        /// `false` while no session runs.
+        /// Whether the access record may lack what the session saw of the
+        /// file at `path` around an event handled at `at_ms`
+        /// (`etw_fileio_payload::forgot_at`): `false` while no session runs.
         pub fn file_access_forgot(&self, path: &str, at_ms: u64) -> bool {
             self.is_available()
                 && crate::etw_fileio_payload::forgot_at(
@@ -2944,17 +2946,43 @@ mod win {
         });
     }
 
-    /// An operation through `file_object` carried `file_key`: whether it
-    /// shows a rename of the file, asked through another object, done or
-    /// refused (`FileObjectPaths::witness`). The access record files what
-    /// it held for each (`FileAccesses::rename_resolved`), and a refused
-    /// rename's carried write goes.
-    fn witness_file_object(file_object: u64, file_key: Option<u64>) {
+    /// An operation through `file_object` at `at_us` carried `file_key`:
+    /// whether it shows a rename of the file, asked through another object,
+    /// done or refused, while an object of the file from before the rename
+    /// is still open in the access record (`FileObjectPaths::witness`,
+    /// `etw_fileio_payload::holds_file_from_before`); and the renames the
+    /// file-object table gave up for their age (`resolve_renames`).
+    fn witness_file_object(file_object: u64, file_key: Option<u64>, at_us: u64) {
         let Some(key) = file_key else {
             return;
         };
-        let outcomes =
-            THREAD_FILE_OBJECTS.with(|objects| objects.borrow_mut().witness(file_object, key));
+        let outcomes = THREAD_FILE_ACCESS_TABLE.with(|t| {
+            let t = t.borrow();
+            let table = t.as_deref();
+            THREAD_FILE_OBJECTS.with(|objects| {
+                objects.borrow_mut().witness(
+                    file_object,
+                    key,
+                    at_us,
+                    Instant::now(),
+                    |from, key, before_us, at_us| {
+                        table.is_some_and(|table| {
+                            crate::etw_fileio_payload::holds_file_from_before(
+                                table, from, key, before_us, at_us,
+                            )
+                        })
+                    },
+                )
+            })
+        });
+        resolve_renames(outcomes);
+    }
+
+    /// Renames the file-object table decided or gave up
+    /// (`etw_fileio_payload::RenameOutcome`): the access record follows each
+    /// (`FileAccesses::rename_resolved`), and the write a rename not shown
+    /// done carried to its new name goes (`withdraw_carried_write`).
+    fn resolve_renames(outcomes: Vec<crate::etw_fileio_payload::RenameOutcome>) {
         for outcome in outcomes {
             THREAD_FILE_ACCESS_TABLE.with(|t| {
                 if let Some(table) = t.borrow().as_ref() {
@@ -2965,7 +2993,8 @@ mod win {
                     });
                 }
             });
-            if let (false, Some(carried_ms)) = (outcome.done, outcome.carried_ms) {
+            let done = outcome.decision == crate::etw_fileio_payload::RenameDecision::Done;
+            if let (false, Some(carried_ms)) = (done, outcome.carried_ms) {
                 THREAD_FILE_TABLE.with(|ft| {
                     if let Some(table) = ft.borrow().as_ref() {
                         crate::etw_fileio_payload::withdraw_carried_write(
@@ -3045,11 +3074,7 @@ mod win {
     /// nothing until the next open reuses it.
     fn free_file_object(opcode: u8, file_object: u64, at_us: u64) {
         if opcode == crate::etw_fileio_payload::FILEIO_CLOSE {
-            THREAD_FILE_OBJECTS.with(|objects| {
-                objects
-                    .borrow_mut()
-                    .freed(file_object, at_us, Instant::now())
-            });
+            THREAD_FILE_OBJECTS.with(|objects| objects.borrow_mut().freed(file_object, at_us));
         }
     }
 
@@ -3125,7 +3150,7 @@ mod win {
         // file shows whether the rename took (`witness_file_object`),
         // before any event reads a name.
         if let Some((file_object, _)) = reading.object {
-            witness_file_object(file_object, file_key);
+            witness_file_object(file_object, file_key, at_us);
         }
 
         // Our own file I/O is no one's write and no holder's operation. It
@@ -3296,22 +3321,32 @@ mod win {
                 new_path,
             } => {
                 // The session reads the request, not its outcome: the file
-                // system can refuse it. The renaming object names the new
-                // path from here on, for a write or a delete through it; the
-                // file's other objects name it once the rename is shown done
-                // (`FileObjectPaths::renamed`, `witness`), and no file until
-                // then. The renamer's own write of the old name comes along
-                // to the new one, at its own kernel time (`carry_write_actor`),
-                // and goes back if the rename is shown refused.
+                // system can refuse it. A rename of a file the table names is
+                // kept undecided (`FileObjectPaths::renamed`): every object of
+                // the file opened before it, the renaming one included,
+                // names the new name once the rename is shown done
+                // (`witness`), and no file until then, nor ever once it is
+                // given up; the access record is unsure of both names
+                // meanwhile (`FileAccesses::rename_asked`). The renamer's own
+                // write of the old name comes along to the new one, at its
+                // own kernel time (`carry_write_actor`), and goes back unless
+                // the rename is shown done (`resolve_renames`). The request
+                // itself is an operation on the file under its old name.
                 let attributable = crate::fim_attribution::is_attributable(&new_path);
+                let mut request = if attributable {
+                    ObjectName::Known(new_path.clone())
+                } else {
+                    ObjectName::Unknown
+                };
                 if let Some(file_object) = file_object {
                     let old = file_object_name(file_object, file_key, at_us);
+                    let mut kept = false;
                     if let (Some(key), ObjectName::Known(old_path)) = (file_key, &old) {
                         let carried = attributable
                             .then(|| carry_write_actor(old_path, &new_path, at, pid))
                             .flatten();
                         let now = Instant::now();
-                        THREAD_FILE_OBJECTS.with(|objects| {
+                        let given_up = THREAD_FILE_OBJECTS.with(|objects| {
                             objects.borrow_mut().renamed(
                                 key,
                                 old_path,
@@ -3324,44 +3359,63 @@ mod win {
                                 now,
                             )
                         });
-                        THREAD_FILE_ACCESS_TABLE.with(|t| {
-                            if let Some(table) = t.borrow().as_ref() {
-                                THREAD_FILE_ACCESSES.with(|accesses| {
-                                    accesses.borrow_mut().rename_asked(
-                                        key,
-                                        normalize_win_path(old_path),
-                                        attributable.then(|| normalize_win_path(&new_path)),
-                                        at_us,
-                                        pid,
-                                        Some(file_object),
-                                        now,
-                                        table,
-                                    )
-                                });
+                        if let Some(given_up) = given_up {
+                            kept = true;
+                            THREAD_FILE_ACCESS_TABLE.with(|t| {
+                                if let Some(table) = t.borrow().as_ref() {
+                                    THREAD_FILE_ACCESSES.with(|accesses| {
+                                        accesses.borrow_mut().rename_asked(
+                                            key,
+                                            normalize_win_path(old_path),
+                                            attributable.then(|| normalize_win_path(&new_path)),
+                                            at_us,
+                                            now,
+                                            table,
+                                        )
+                                    });
+                                }
+                            });
+                            resolve_renames(given_up);
+                        }
+                    }
+                    if let ObjectName::Known(old_path) = &old {
+                        store_record(store_ops::RENAME_FROM, old_path, pid, at);
+                        store_tree_changed(old_path, at);
+                        record_file_actor(FileActorTable::Namespace, old_path.clone(), pid, at);
+                    }
+                    match old {
+                        _ if kept => request = old,
+                        // The object's file cannot be told: after the
+                        // request, nor can it under either name.
+                        ObjectName::Uncertain(mut names) => {
+                            if attributable {
+                                names.push(normalize_win_path(&new_path));
                             }
-                        });
+                            THREAD_FILE_OBJECTS.with(|objects| {
+                                objects.borrow_mut().renamed_uncertain(
+                                    file_object,
+                                    at_us,
+                                    names.clone(),
+                                )
+                            });
+                            request = ObjectName::Uncertain(names);
+                        }
+                        // A rename the table cannot keep (both names the
+                        // same file name, or an object whose open the
+                        // session did not see): the object names the new
+                        // name from here on.
+                        _ => THREAD_FILE_OBJECTS.with(|objects| {
+                            objects.borrow_mut().moved(
+                                file_object,
+                                new_path.clone(),
+                                attributable,
+                                at_us,
+                                Instant::now(),
+                            )
+                        }),
                     }
-                    if let ObjectName::Known(old_path) = old {
-                        store_record(store_ops::RENAME_FROM, &old_path, pid, at);
-                        store_tree_changed(&old_path, at);
-                        record_file_actor(FileActorTable::Namespace, old_path, pid, at);
-                    }
-                    THREAD_FILE_OBJECTS.with(|objects| {
-                        objects.borrow_mut().moved(
-                            file_object,
-                            new_path.clone(),
-                            attributable,
-                            at_us,
-                            Instant::now(),
-                        )
-                    });
                 }
-                // The renaming object's operation names the new name.
-                note(&if attributable {
-                    ObjectName::Known(new_path.clone())
-                } else {
-                    ObjectName::Unknown
-                });
+                note(&request);
                 store_record(store_ops::RENAME_TO, &new_path, pid, at);
                 store_tree_moved_in(&new_path, at);
                 record_file_actor(FileActorTable::Namespace, new_path, pid, at);
@@ -3394,8 +3448,10 @@ mod win {
     /// opened on a path that is not recorded goes by its key only to a file
     /// the key is shown to still belong to
     /// (`FileAccesses::observe_elsewhere`). An operation whose file the
-    /// table cannot name goes by its object and key, or waits while a
-    /// rename of its file is undecided.
+    /// table cannot tell (`ObjectName::Uncertain`) is not taken: the files it
+    /// could have been read as unsure around it (`FileAccesses::uncertain`).
+    /// One whose object the table does not name goes by its key, and is not
+    /// taken either while its file cannot be told.
     fn note_access(
         pid: Option<u32>,
         object: Option<(u64, crate::etw_fileio_payload::ObjectUse)>,
@@ -3404,7 +3460,7 @@ mod win {
         at_us: u64,
     ) {
         let named = name.known().map(normalize_win_path);
-        if file_key.is_none() && named.is_none() {
+        if file_key.is_none() && named.is_none() && !matches!(name, ObjectName::Uncertain(_)) {
             return;
         }
         THREAD_FILE_ACCESS_TABLE.with(|t| {
@@ -3424,6 +3480,15 @@ mod win {
                         table,
                     ),
                     (ObjectName::Elsewhere, _, _) => {}
+                    (ObjectName::Uncertain(names), _, _) => accesses.uncertain(
+                        pid,
+                        object,
+                        file_key,
+                        names,
+                        at_us,
+                        Instant::now(),
+                        table,
+                    ),
                     _ => {
                         accesses.observe(pid, object, file_key, named, at_us, Instant::now(), table)
                     }
@@ -4021,10 +4086,13 @@ pub fn file_closer_before(path: &str, at_ms: u64, after_ms: Option<u64>) -> Opti
     win::global().file_closer_before(path, at_ms, after_ms)
 }
 
-/// Whether the access record's bound dropped what it held about the file at
-/// `path` around an event handled at `at_ms` (Unix milliseconds): nothing
-/// the session saw then vouches for any process
-/// (`etw_fileio_payload::forgot_at`). `false` without a session.
+/// Whether the access record may lack what the session saw of the file at
+/// `path` around an event handled at `at_ms` (Unix milliseconds): its bound
+/// dropped the file's objects, or it is unsure about the file then (a
+/// rename undecided or given up, operations whose file could not be told or
+/// that its queue dropped). Nothing the session saw then vouches for any
+/// process, nor for the absence of one (`etw_fileio_payload::forgot_at`).
+/// `false` without a session.
 pub fn file_access_forgot(path: &str, at_ms: u64) -> bool {
     win::global().file_access_forgot(path, at_ms)
 }

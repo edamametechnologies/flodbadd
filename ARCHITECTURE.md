@@ -158,7 +158,11 @@ Each event carries:
   consumer can join it to the process-event stream, and two flags that keep an
   unproven writer from reading as a measured one: `writer_inferred` (a guess,
   such as a process holding the parent directory open, or a directory's creator
-  on Linux) and `writer_unmeasured` (the kernel source was not running yet)
+  on Linux) and `writer_unmeasured` (no writer, and the measurement was
+  missing: on macOS the kernel source was not running yet; on Windows the
+  kernel session's lookup of the writer was under way or dropped, or the
+  session's access record may lack what it saw of the file around the event,
+  such as a rename of it whose outcome it has not seen)
 
 Attribution is a ladder, tried in order:
 

@@ -88,9 +88,14 @@ pub struct FimEvent {
     /// No writer was attributed because the kernel source that names writers
     /// was not running yet (macOS: the Endpoint Security client still in
     /// its Full Disk Access check after an install, a macOS host,
-    /// 2026-10-16). Not "nobody wrote it": the measurement was missing, and a
-    /// consumer should read it as degraded evidence, never as an absent
-    /// writer.
+    /// 2026-10-16), or (Windows) because the kernel session's deferred
+    /// lookup of the event is still under way, was dropped, or ended
+    /// without a writer around a moment the session's access record may
+    /// lack (a rename of the file undecided or given up, operations whose
+    /// file it could not tell or that its queue dropped, its bound that
+    /// forgot the file). Not "nobody wrote it": the measurement was missing,
+    /// and a consumer should read it as degraded evidence, never as an
+    /// absent writer. Cleared when a writer is named.
     /// `#[serde(default)]`: in a named-field encoding an event without the
     /// field reads as measured, as it was graded before.
     #[serde(default)]
@@ -696,6 +701,7 @@ impl FimEventStore {
         event.process_path = path;
         event.process_pid = Some(process_pid).filter(|pid| *pid > 0);
         event.writer_inferred = false;
+        event.writer_unmeasured = false;
         event.last_modified = Utc::now();
         true
     }
@@ -732,6 +738,7 @@ impl FimEventStore {
         event.process_path = path;
         event.process_pid = pid;
         event.writer_inferred = false;
+        event.writer_unmeasured = false;
         event.last_modified = Utc::now();
         true
     }
@@ -771,6 +778,7 @@ impl FimEventStore {
         event.process_path = path;
         event.process_pid = pid;
         event.writer_inferred = inferred;
+        event.writer_unmeasured = false;
         event.last_modified = Utc::now();
         true
     }
@@ -810,6 +818,7 @@ impl FimEventStore {
         event.process_path = path;
         event.process_pid = pid;
         event.writer_inferred = !measured;
+        event.writer_unmeasured = false;
         event.last_modified = Utc::now();
         true
     }
@@ -843,6 +852,7 @@ impl FimEventStore {
         event.process_path = path;
         event.process_pid = Some(process_pid).filter(|pid| *pid > 0);
         event.writer_inferred = inferred;
+        event.writer_unmeasured = false;
         event.last_modified = Utc::now();
         true
     }
@@ -896,6 +906,24 @@ impl FimEventStore {
         event.process_path = path;
         event.process_pid = pid;
         event.writer_inferred = true;
+        event.writer_unmeasured = false;
+        event.last_modified = Utc::now();
+        true
+    }
+
+    /// Say whether the event `uid` without a writer is unmeasured
+    /// (`writer_unmeasured`): set while a lookup of its writer is under way,
+    /// and settled when it ends. An event with a writer is not unmeasured.
+    /// `true` when the event changed.
+    pub fn settle_unmeasured(&self, uid: &str, unmeasured: bool) -> bool {
+        let Some(mut event) = self.events.get_mut(uid) else {
+            return false;
+        };
+        let unmeasured = unmeasured && process_attribution_missing(&event);
+        if event.writer_unmeasured == unmeasured {
+            return false;
+        }
+        event.writer_unmeasured = unmeasured;
         event.last_modified = Utc::now();
         true
     }

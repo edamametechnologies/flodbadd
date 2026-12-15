@@ -362,10 +362,10 @@ fn utf16_cstring(bytes: &[u8]) -> String {
 /// close of its address (another processor's buffer) replaces nothing.
 ///
 /// The objects opened on a path no lookup asks about are kept apart, by
-/// address only, until they are freed ([`Self::opened_elsewhere`]): the
-/// access record files an operation through one of them by its key only
-/// under a file the key is shown to still belong to
-/// ([`FileAccesses::observe_elsewhere`]).
+/// address, with the kernel time of the open, until they are freed
+/// ([`Self::opened_elsewhere`]): the access record files an operation
+/// through one of them by its key only under a file the key is shown to
+/// still belong to ([`FileAccesses::observe_elsewhere`]).
 ///
 /// A rename moves a file, not the objects other processes, or other threads
 /// of the renamer, opened on it before. The session sees a rename when it is
@@ -373,31 +373,45 @@ fn utf16_cstring(bytes: &[u8]) -> String {
 /// whether it took: the table keeps each rename of the files it names, by
 /// file key ([`Self::renamed`]), and reads it as done only once an object
 /// opened on the new name after it carries the file's key, and as refused
-/// once an object opened on the old name after it does ([`Self::witness`]).
-/// An operation through another object of the file, opened before the
-/// rename and made after it, names the new name once the rename is shown
-/// done, and no file while it is not ([`Self::name_at`]); an operation made
-/// before a rename names the name the object had then, whenever it is read.
-/// The object the rename went through takes the new name at once
-/// ([`Self::moved`]).
+/// once an object opened on the old name after it does, in either case only
+/// while an object of the file from before the rename is still open
+/// ([`Self::witness`]). An operation made after a rename through an object
+/// of the file opened before it, the object the rename went through among
+/// them, names the new name once the rename is shown done, and no file while
+/// it is not ([`ObjectName::Uncertain`], [`Self::name_at`]); an operation
+/// made before a rename names the name the object had then, whenever it is
+/// read. A rename the table drops undecided (its age, its bound, or no
+/// object of the file left to show it) leaves those objects naming no file
+/// from the rename on, for as long as they live ([`Self::fold`]): the table
+/// never falls back to the old name.
 pub struct FileObjectPaths {
     objects: std::collections::HashMap<u64, RecordedObject>,
     /// The objects opened, during the session, on a file no lookup asks
-    /// about, and when.
-    elsewhere: std::collections::HashMap<u64, std::time::Instant>,
+    /// about.
+    elsewhere: std::collections::HashMap<u64, ElsewhereObject>,
     /// The roots `elsewhere` was classed against
     /// (`fim_attribution::roots_version`).
     roots: u64,
-    /// The renames of the files whose objects the table names, by file
-    /// key, in kernel order ([`RENAMES_PER_KEY`] at most for a key).
+    /// The renames of the files whose objects the table names, by file key,
+    /// in kernel order: those not shown done or refused yet, and those shown
+    /// done until they are folded into the objects that follow them
+    /// ([`RENAMES_PER_KEY`] at most for a key, a sixteenth of the table's
+    /// bound in keys; each kept the table's TTL after it was asked, or after
+    /// it was shown done).
     renames: std::collections::HashMap<u64, Vec<FileRename>>,
     /// The addresses freed lately, with the kernel time of the close: an
     /// open older than its address's close was read late, and its object
-    /// is gone.
-    freed: std::collections::HashMap<u64, (u64, std::time::Instant)>,
+    /// is gone. The table's bound at most, the oldest close first out.
+    freed: std::collections::HashMap<u64, u64>,
+    freed_order: std::collections::VecDeque<(u64, u64)>,
     /// The order in which opens and renames were read: of an open and a
     /// rename in the same microsecond, the one read later came after.
     read_order: u64,
+    /// The latest kernel time the table read: the moment a rename it drops
+    /// undecided is given up.
+    latest_us: u64,
+    /// When the renames were last checked against the TTL.
+    expired_at: Option<std::time::Instant>,
     max_entries: usize,
     ttl: std::time::Duration,
 }
@@ -406,7 +420,7 @@ pub struct FileObjectPaths {
 #[derive(Debug, Clone)]
 struct RecordedObject {
     /// The path as the kernel spelled it: the open's, or the new name of
-    /// the last rename made through this object.
+    /// the last rename it follows.
     path: String,
     /// The same, canonical, once a rename of the file asked for it.
     canonical: Option<String>,
@@ -419,12 +433,12 @@ struct RecordedObject {
     opened_us: u64,
     opened_order: u64,
     /// The kernel time and read order from which `path` is the object's
-    /// name: its open, or the rename made through it.
+    /// name: its open, or the last rename it follows.
     named_us: u64,
     named_order: u64,
-    /// The names the object had before the renames made through it, each
-    /// with the kernel time it took the name and the time it lost it,
-    /// oldest first ([`RENAMES_PER_KEY`] at most).
+    /// The names the object had before, each with the kernel time it took
+    /// the name and the time it lost it, oldest first ([`RENAMES_PER_KEY`]
+    /// at most).
     earlier: Vec<(String, u64, u64)>,
     /// An operation older than this kernel time names nothing: the names
     /// the object had then are no longer kept.
@@ -432,6 +446,68 @@ struct RecordedObject {
     /// The process that opened the object with `FILE_DELETE_ON_CLOSE`: the
     /// file goes when the last handle to the object closes.
     deletes_on_close: Option<DeleteOnCloseOpener>,
+    /// The key of the file it is an object of, as the operations through it
+    /// carried it.
+    key: Option<u64>,
+    /// From this kernel time on, an operation through the object names no
+    /// file: a rename of its file was dropped undecided, or the object
+    /// carried no key when a rename of a file of its name was dropped
+    /// ([`FileObjectPaths::fold`]). With the names the file could have.
+    unsure: Option<(u64, Vec<String>)>,
+}
+
+impl RecordedObject {
+    /// The object follows a rename of its file to `to` (`to_key`
+    /// canonical), asked at `at_us` (read order `order`).
+    fn rename_to(&mut self, to: String, to_key: String, at_us: u64, order: u64) {
+        if self.opened_key.is_none() && self.earlier.is_empty() {
+            self.opened_key = Some(
+                self.canonical
+                    .clone()
+                    .unwrap_or_else(|| crate::win_path_normalize::normalize_win_path(&self.path)),
+            );
+        }
+        if self.earlier.len() >= RENAMES_PER_KEY {
+            let (_, _, until_us) = self.earlier.remove(0);
+            self.earlier_kept_from_us = until_us;
+        }
+        let old = std::mem::replace(&mut self.path, to);
+        self.earlier.push((old, self.named_us, at_us));
+        self.canonical = Some(to_key);
+        self.named_us = at_us;
+        self.named_order = order;
+    }
+}
+
+/// An object opened, during the session, on a path no lookup asks about.
+#[derive(Debug, Clone, Copy)]
+struct ElsewhereObject {
+    /// The kernel time of the open: a close older than it is another
+    /// object's.
+    opened_us: u64,
+    /// [`path_fold_hash`] of the path it was opened on: an object opened on
+    /// the new name of a rename out of the watched roots shows the rename
+    /// done ([`FileObjectPaths::witness`]).
+    path_hash: u64,
+    seen: std::time::Instant,
+}
+
+/// A hash of a kernel path as Windows compares names: ASCII letters folded,
+/// either separator. A rename out of the watched roots keeps it for its new
+/// name, and an object opened elsewhere keeps it for its path, so that the
+/// table does not keep every path opened outside the roots. A path spelled
+/// another way does not match: the rename then stays undecided.
+fn path_fold_hash(path: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in path.bytes() {
+        let byte = match byte {
+            b'/' => b'\\',
+            byte => byte.to_ascii_lowercase(),
+        };
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
 }
 
 /// The process that opened an object with `FILE_DELETE_ON_CLOSE`, as the
@@ -464,31 +540,62 @@ impl DeleteOnCloseOpener {
 struct FileRename {
     /// The old name, canonical (`win_path_normalize::normalize_win_path`).
     from: String,
-    /// The new name as the kernel spelled it, and canonical.
+    /// The new name as the kernel spelled it, canonical, and its
+    /// [`path_fold_hash`].
     to: String,
     to_key: String,
+    to_hash: u64,
     /// Whether a lookup can ask about the new name.
     to_attributable: bool,
     /// The kernel time of the request (Unix microseconds), and its read
     /// order.
     at_us: u64,
     order: u64,
-    /// The object the rename went through (it takes the new name at once),
-    /// and the process that asked it.
-    renaming_object: u64,
+    /// The process that asked it.
     requester: u32,
     /// The kernel time (Unix milliseconds) of the write the rename carried
     /// to the new name ([`carry_write_record`]), if it carried one.
     carried_ms: Option<u64>,
     /// Shown done: an object opened on the new name after the rename
-    /// carried the file's key.
+    /// carried the file's key while an object of the file from before it
+    /// was still open.
     done: bool,
+    /// When it was asked, or shown done (its age).
     seen: std::time::Instant,
+}
+
+impl FileRename {
+    /// The names the file could have after the rename, while it is not
+    /// known whether it took: the old one, and the new one when a lookup
+    /// can ask about it.
+    fn names(&self) -> Vec<String> {
+        let mut names = vec![self.from.clone()];
+        if self.to_attributable {
+            names.push(self.to_key.clone());
+        }
+        names
+    }
+
+    fn outcome(&self, key: u64, decision: RenameDecision, decided_us: u64) -> RenameOutcome {
+        RenameOutcome {
+            key,
+            from: self.from.clone(),
+            to: self.to_key.clone(),
+            at_us: self.at_us,
+            decided_us,
+            requester: self.requester,
+            carried_ms: self.carried_ms,
+            decision,
+        }
+    }
 }
 
 /// How many renames of one file the file-object table keeps, and how many
 /// earlier names of one object.
 pub const RENAMES_PER_KEY: usize = 4;
+
+/// How often the file-object table drops the renames older than its TTL.
+const RENAME_EXPIRY_PERIOD: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The name an operation through a file object gives its file
 /// ([`FileObjectPaths::name_at`]).
@@ -499,10 +606,12 @@ pub enum ObjectName {
     Unknown,
     /// The path, as the kernel spelled it.
     Known(String),
-    /// The object's file was renamed after the object's open, through
-    /// another object, before the operation, and the session has not seen
-    /// whether the rename took: the operation names no file.
-    Uncertain,
+    /// The object's file was renamed after the object's open and before the
+    /// operation, and the session has not seen whether the rename took, or
+    /// dropped the rename undecided: the operation names no file. The names
+    /// (canonical) the file could have, for the access record
+    /// ([`FileAccesses::uncertain`]).
+    Uncertain(Vec<String>),
     /// The object names a file no lookup asks about.
     Elsewhere,
 }
@@ -517,19 +626,81 @@ impl ObjectName {
     }
 }
 
-/// A rename of a file the session has now seen done or refused
-/// ([`FileObjectPaths::witness`]): the file's key, its old and new names
-/// (canonical), the kernel time of the request, the process that asked it,
-/// the write it carried to the new name, and whether it took.
+/// What the session made of a rename the file-object table kept
+/// ([`RenameOutcome`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenameDecision {
+    /// Shown done.
+    Done,
+    /// Shown refused (or the file renamed back).
+    Refused,
+    /// Dropped undecided: its age, the table's bound, or no object of the
+    /// file left open to show it. The objects that followed the file name
+    /// no file from the rename on.
+    Forgotten,
+}
+
+/// A rename the file-object table kept, decided or given up
+/// ([`FileObjectPaths::witness`], [`FileObjectPaths::renamed`]): the file's
+/// key, its old and new names (canonical), the kernel time of the request
+/// and of the decision, the process that asked it, the write it carried to
+/// the new name, and what became of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenameOutcome {
     pub key: u64,
     pub from: String,
     pub to: String,
     pub at_us: u64,
+    pub decided_us: u64,
     pub requester: u32,
     pub carried_ms: Option<u64>,
-    pub done: bool,
+    pub decision: RenameDecision,
+}
+
+/// What one key's renames, dropped from the file-object table, say of an
+/// object ([`FileObjectPaths::fold`]): the renames it follows, then the
+/// moment from which its file cannot be told, if one does that.
+struct Followed {
+    renames: Vec<(String, String, u64, u64, bool)>,
+    unsure: Option<(u64, Vec<String>)>,
+}
+
+/// [`Followed`] for `entry`, from its current name, by `renames` (one key's,
+/// in kernel order). A rename it follows that is not shown done leaves its
+/// file unknown from then on, and so does any rename when `keyed` is false:
+/// an object that carried no key may be another file's.
+fn follow(entry: &mut RecordedObject, renames: &[FileRename], keyed: bool) -> Followed {
+    let mut name_key = entry
+        .canonical
+        .get_or_insert_with(|| crate::win_path_normalize::normalize_win_path(&entry.path))
+        .clone();
+    let mut since = (entry.named_us, entry.named_order);
+    let mut followed = Followed {
+        renames: Vec::new(),
+        unsure: None,
+    };
+    for rename in renames {
+        if (rename.at_us, rename.order) <= since || rename.from != name_key {
+            continue;
+        }
+        if !rename.done || !keyed {
+            followed.unsure = Some((rename.at_us, rename.names()));
+            break;
+        }
+        followed.renames.push((
+            rename.to.clone(),
+            rename.to_key.clone(),
+            rename.at_us,
+            rename.order,
+            rename.to_attributable,
+        ));
+        if !rename.to_attributable {
+            break;
+        }
+        name_key = rename.to_key.clone();
+        since = (rename.at_us, rename.order);
+    }
+    followed
 }
 
 impl FileObjectPaths {
@@ -540,7 +711,10 @@ impl FileObjectPaths {
             roots: 0,
             renames: std::collections::HashMap::new(),
             freed: std::collections::HashMap::new(),
+            freed_order: std::collections::VecDeque::new(),
             read_order: 0,
+            latest_us: 0,
+            expired_at: None,
             max_entries: max_entries.max(1),
             ttl,
         }
@@ -577,6 +751,7 @@ impl FileObjectPaths {
         now: std::time::Instant,
     ) {
         self.read_order += 1;
+        self.latest_us = self.latest_us.max(at_us);
         if self.read_late(file_object, at_us) {
             return;
         }
@@ -590,15 +765,20 @@ impl FileObjectPaths {
             .get(&file_object)
             .is_some_and(|entry| entry.opened_us > at_us)
             || self
+                .elsewhere
+                .get(&file_object)
+                .is_some_and(|entry| entry.opened_us > at_us)
+            || self
                 .freed
                 .get(&file_object)
-                .is_some_and(|(closed_us, _)| *closed_us >= at_us)
+                .is_some_and(|closed_us| *closed_us >= at_us)
     }
 
-    /// `file_object` renamed its file to `path` at kernel time `at_us`: the
-    /// object names the new path from then on, and its old name before. An
-    /// object the table does not name is recorded as opened on the new path
-    /// at the rename.
+    /// `file_object` renamed its file to `path` at kernel time `at_us`, by a
+    /// rename the table does not keep (its old name was not known, or it
+    /// carried no key): the object names the new path from then on, and its
+    /// old name before. An object the table does not name is recorded as
+    /// opened on the new path at the rename.
     pub fn moved(
         &mut self,
         file_object: u64,
@@ -608,6 +788,7 @@ impl FileObjectPaths {
         now: std::time::Instant,
     ) {
         self.read_order += 1;
+        self.latest_us = self.latest_us.max(at_us);
         let order = self.read_order;
         match self.objects.get_mut(&file_object) {
             Some(entry) if attributable => {
@@ -642,18 +823,7 @@ impl FileObjectPaths {
             // The address now names a file nobody asks about: whatever it
             // named before is gone.
             self.objects.remove(&file_object);
-            if self.elsewhere.len() >= self.max_entries
-                && !self.elsewhere.contains_key(&file_object)
-            {
-                evict_oldest(
-                    &mut self.elsewhere,
-                    self.max_entries,
-                    self.ttl,
-                    now,
-                    |seen| *seen,
-                );
-            }
-            self.elsewhere.insert(file_object, now);
+            self.mark_elsewhere(file_object, at_us, path_fold_hash(&path), now);
             return;
         }
         self.elsewhere.remove(&file_object);
@@ -675,6 +845,34 @@ impl FileObjectPaths {
                 earlier: Vec::new(),
                 earlier_kept_from_us: 0,
                 deletes_on_close: None,
+                key: None,
+                unsure: None,
+            },
+        );
+    }
+
+    fn mark_elsewhere(
+        &mut self,
+        file_object: u64,
+        opened_us: u64,
+        path_hash: u64,
+        now: std::time::Instant,
+    ) {
+        if self.elsewhere.len() >= self.max_entries && !self.elsewhere.contains_key(&file_object) {
+            evict_oldest(
+                &mut self.elsewhere,
+                self.max_entries,
+                self.ttl,
+                now,
+                |entry| entry.seen,
+            );
+        }
+        self.elsewhere.insert(
+            file_object,
+            ElsewhereObject {
+                opened_us,
+                path_hash,
+                seen: now,
             },
         );
     }
@@ -712,9 +910,11 @@ impl FileObjectPaths {
     /// through `renaming_object`, that the file whose key is `file_key` be
     /// renamed from `from` to `to`; `to_attributable` says whether any
     /// lookup can ask about the new name, `carried_ms` the time of the
-    /// write the request carried to it. Kept for the file's other objects
-    /// ([`Self::name_at`]) until the session sees whether it took
-    /// ([`Self::witness`]).
+    /// write the request carried to it. Kept for the file's objects, the
+    /// renaming one among them ([`Self::name_at`]), until the session sees
+    /// whether it took ([`Self::witness`]), the table's TTL at most. `None`
+    /// when both names are the same file name (nothing to keep); else the
+    /// renames the table dropped to make room ([`Self::fold`]).
     #[allow(clippy::too_many_arguments)]
     pub fn renamed(
         &mut self,
@@ -727,87 +927,312 @@ impl FileObjectPaths {
         requester: u32,
         carried_ms: Option<u64>,
         now: std::time::Instant,
-    ) {
+    ) -> Option<Vec<RenameOutcome>> {
+        let from = crate::win_path_normalize::normalize_win_path(from);
+        let to_key = crate::win_path_normalize::normalize_win_path(&to);
+        if from == to_key {
+            return None;
+        }
         self.read_order += 1;
+        self.latest_us = self.latest_us.max(at_us);
+        // The object the rename went through is an object of the file.
+        if let Some(entry) = self
+            .objects
+            .get_mut(&renaming_object)
+            .filter(|entry| at_us >= entry.opened_us)
+        {
+            entry.key.get_or_insert(file_key);
+        }
         let rename = FileRename {
-            from: crate::win_path_normalize::normalize_win_path(from),
-            to_key: crate::win_path_normalize::normalize_win_path(&to),
+            from,
+            to_hash: path_fold_hash(&to),
+            to_key,
             to,
             to_attributable,
             at_us,
             order: self.read_order,
-            renaming_object,
             requester,
             carried_ms,
             done: false,
             seen: now,
         };
+        let mut outcomes = self.expire(now);
         let max_keys = (self.max_entries / 16).max(1);
         if self.renames.len() >= max_keys && !self.renames.contains_key(&file_key) {
-            evict_oldest(&mut self.renames, max_keys, self.ttl, now, |renames| {
-                renames.last().map_or(now, |rename| rename.seen)
-            });
+            outcomes.extend(self.evict_renames(max_keys, now));
         }
         let renames = self.renames.entry(file_key).or_default();
-        if renames.len() >= RENAMES_PER_KEY {
-            renames.remove(0);
-        }
+        // Room for one more: a rename shown done goes before one that is
+        // not.
+        let dropped = (renames.len() >= RENAMES_PER_KEY).then(|| {
+            let index = renames.iter().position(|rename| rename.done).unwrap_or(0);
+            renames.remove(index)
+        });
         renames.push(rename);
         renames.sort_by_key(|rename| (rename.at_us, rename.order));
+        if let Some(dropped) = dropped {
+            outcomes.extend(self.fold(vec![(file_key, vec![dropped])], now));
+        }
+        Some(outcomes)
     }
 
-    /// An operation through `file_object` carried `file_key`: the object is
-    /// an object of that file. Opened after a rename of the file asked
-    /// through another object, on the rename's new name, it shows the
-    /// rename done; on its old name, refused (or the file renamed back).
-    /// The renames this shows, once each.
-    pub fn witness(&mut self, file_object: u64, file_key: u64) -> Vec<RenameOutcome> {
-        if self.renames.is_empty() {
+    /// A rename of its file was asked through `file_object` at kernel time
+    /// `at_us` while the table could not tell the file
+    /// ([`ObjectName::Uncertain`]), so the table cannot keep it: from then
+    /// on an operation through the object names no file either, the file
+    /// being any of `names`.
+    pub fn renamed_uncertain(&mut self, file_object: u64, at_us: u64, names: Vec<String>) {
+        self.latest_us = self.latest_us.max(at_us);
+        if let Some(entry) = self
+            .objects
+            .get_mut(&file_object)
+            .filter(|entry| at_us >= entry.opened_us)
+        {
+            if entry
+                .unsure
+                .as_ref()
+                .is_none_or(|(since_us, _)| at_us < *since_us)
+            {
+                entry.unsure = Some((at_us, names));
+            }
+        }
+    }
+
+    /// The renames older than the TTL go, at most every
+    /// [`RENAME_EXPIRY_PERIOD`] ([`Self::fold`]).
+    fn expire(&mut self, now: std::time::Instant) -> Vec<RenameOutcome> {
+        let period = self.ttl.min(RENAME_EXPIRY_PERIOD);
+        if self.renames.is_empty()
+            || self
+                .expired_at
+                .is_some_and(|at| now.saturating_duration_since(at) < period)
+        {
             return Vec::new();
         }
-        let (Some(entry), Some(renames)) = (
-            self.objects.get_mut(&file_object),
-            self.renames.get_mut(&file_key),
-        ) else {
-            return Vec::new();
-        };
-        // The open's name: kept at the first rename made through the
-        // object, else the name it has.
-        let opened_key = entry
-            .opened_key
-            .get_or_insert_with(|| crate::win_path_normalize::normalize_win_path(&entry.path))
-            .clone();
-        let opened = (entry.opened_us, entry.opened_order);
-        let mut outcomes = Vec::new();
-        renames.retain_mut(|rename| {
-            if rename.done
-                || rename.renaming_object == file_object
-                || opened <= (rename.at_us, rename.order)
-            {
-                return true;
+        self.expired_at = Some(now);
+        let ttl = self.ttl;
+        let old = |rename: &FileRename| now.saturating_duration_since(rename.seen) >= ttl;
+        let mut evicted = Vec::new();
+        self.renames.retain(|key, renames| {
+            if renames.iter().any(old) {
+                let (gone, kept): (Vec<FileRename>, Vec<FileRename>) =
+                    std::mem::take(renames).into_iter().partition(old);
+                evicted.push((*key, gone));
+                *renames = kept;
             }
-            let outcome = |done| RenameOutcome {
-                key: file_key,
-                from: rename.from.clone(),
-                to: rename.to_key.clone(),
-                at_us: rename.at_us,
-                requester: rename.requester,
-                carried_ms: rename.carried_ms,
-                done,
-            };
-            if opened_key == rename.to_key {
-                outcomes.push(outcome(true));
-                rename.done = true;
-                true
-            } else if opened_key == rename.from {
-                outcomes.push(outcome(false));
-                false
-            } else {
-                true
-            }
+            !renames.is_empty()
         });
+        self.fold(evicted, now)
+    }
+
+    /// The rename keys are full: the tenth whose last rename is oldest goes
+    /// ([`Self::fold`]).
+    fn evict_renames(&mut self, max_keys: usize, now: std::time::Instant) -> Vec<RenameOutcome> {
+        let mut by_age: Vec<(std::time::Instant, u64)> = self
+            .renames
+            .iter()
+            .map(|(key, renames)| {
+                let seen = renames.iter().map(|rename| rename.seen).max();
+                (seen.unwrap_or(now), *key)
+            })
+            .collect();
+        by_age.sort_unstable();
+        let evicted = by_age
+            .into_iter()
+            .take((max_keys / 10).max(1))
+            .filter_map(|(_, key)| self.renames.remove(&key).map(|renames| (key, renames)))
+            .collect();
+        self.fold(evicted, now)
+    }
+
+    /// The table drops `evicted` (renames of each key, in kernel order):
+    /// what they said goes into the objects that follow them. An object of
+    /// the key takes the new name of each rename shown done that it follows
+    /// (out of the watched roots, it is kept apart as opened elsewhere); one
+    /// whose file it cannot tell (a rename not shown done, or an object that
+    /// carried no key yet, which may be another file's) names no file from
+    /// that rename on. The renames not shown done are given up: their
+    /// outcomes say so, once each.
+    fn fold(
+        &mut self,
+        evicted: Vec<(u64, Vec<FileRename>)>,
+        now: std::time::Instant,
+    ) -> Vec<RenameOutcome> {
+        if evicted.is_empty() {
+            return Vec::new();
+        }
+        let latest_us = self.latest_us;
+        let outcomes: Vec<RenameOutcome> = evicted
+            .iter()
+            .flat_map(|(key, renames)| {
+                renames
+                    .iter()
+                    .filter(|rename| !rename.done)
+                    .map(move |rename| rename.outcome(*key, RenameDecision::Forgotten, latest_us))
+            })
+            .collect();
+        let by_key: std::collections::HashMap<u64, &[FileRename]> = evicted
+            .iter()
+            .map(|(key, renames)| (*key, renames.as_slice()))
+            .collect();
+        let mut left = Vec::new();
+        for (address, entry) in self.objects.iter_mut() {
+            let followed = match entry.key {
+                Some(key) => match by_key.get(&key) {
+                    Some(renames) => follow(entry, renames, true),
+                    None => continue,
+                },
+                None => {
+                    let mut unsure = None;
+                    for renames in by_key.values() {
+                        unsure = follow(entry, renames, false).unsure;
+                        if unsure.is_some() {
+                            break;
+                        }
+                    }
+                    Followed {
+                        renames: Vec::new(),
+                        unsure,
+                    }
+                }
+            };
+            let mut out_of_roots = false;
+            for (to, to_key, at_us, order, attributable) in followed.renames {
+                entry.rename_to(to, to_key, at_us, order);
+                out_of_roots = !attributable;
+            }
+            if let Some((at_us, names)) = followed.unsure {
+                if entry
+                    .unsure
+                    .as_ref()
+                    .is_none_or(|(since_us, _)| at_us < *since_us)
+                {
+                    entry.unsure = Some((at_us, names));
+                }
+            }
+            if out_of_roots {
+                left.push(*address);
+            }
+        }
+        for address in left {
+            if let Some(entry) = self.objects.remove(&address) {
+                self.mark_elsewhere(address, entry.opened_us, path_fold_hash(&entry.path), now);
+            }
+        }
+        outcomes
+    }
+
+    /// An operation through `file_object` at kernel time `at_us` carried
+    /// `file_key`: the object is an object of that file. Opened after a
+    /// rename of the file asked through another object, on the rename's new
+    /// name (for a new name no lookup asks about, an object opened elsewhere
+    /// on the path as the rename spelled it), it shows the rename done; on
+    /// its old name, refused (or the file renamed back). Either holds only
+    /// while an object of the file from before the rename is still open:
+    /// `alive(old name, key, the rename's time, this operation's time)`, the
+    /// access record's view ([`holds_file_from_before`]). The kernel gives a
+    /// file's key to the next file once the last object of the file is
+    /// freed, and an object of that next file shows nothing; with no object
+    /// of the file left, the rename is dropped undecided ([`Self::fold`]).
+    /// The renames this decides, and those the table dropped for their age,
+    /// once each.
+    pub fn witness(
+        &mut self,
+        file_object: u64,
+        file_key: u64,
+        at_us: u64,
+        now: std::time::Instant,
+        alive: impl Fn(&str, u64, u64, u64) -> bool,
+    ) -> Vec<RenameOutcome> {
+        self.latest_us = self.latest_us.max(at_us);
+        if let Some(entry) = self
+            .objects
+            .get_mut(&file_object)
+            .filter(|entry| at_us >= entry.opened_us)
+        {
+            entry.key.get_or_insert(file_key);
+        }
+        let mut outcomes = self.expire(now);
+        if !self.renames.contains_key(&file_key) {
+            return outcomes;
+        }
+        // How the object was opened: on a name the table keeps (its open's
+        // name, kept at the first rename it follows), or elsewhere.
+        enum Opened {
+            Here(String, (u64, u64)),
+            Elsewhere(u64, u64),
+        }
+        let opened = if let Some(entry) = self
+            .objects
+            .get_mut(&file_object)
+            .filter(|entry| at_us >= entry.opened_us)
+        {
+            let key = entry
+                .opened_key
+                .get_or_insert_with(|| crate::win_path_normalize::normalize_win_path(&entry.path))
+                .clone();
+            Opened::Here(key, (entry.opened_us, entry.opened_order))
+        } else if let Some(entry) = self
+            .elsewhere
+            .get(&file_object)
+            .filter(|entry| at_us >= entry.opened_us)
+        {
+            Opened::Elsewhere(entry.path_hash, entry.opened_us)
+        } else {
+            return outcomes;
+        };
+        let Some(renames) = self.renames.get_mut(&file_key) else {
+            return outcomes;
+        };
+        let mut forgotten = Vec::new();
+        let mut index = 0;
+        while index < renames.len() {
+            let rename = &renames[index];
+            let shows = if rename.done {
+                None
+            } else {
+                match &opened {
+                    Opened::Here(key, opened) if *opened > (rename.at_us, rename.order) => {
+                        if *key == rename.to_key {
+                            Some(RenameDecision::Done)
+                        } else if *key == rename.from {
+                            Some(RenameDecision::Refused)
+                        } else {
+                            None
+                        }
+                    }
+                    Opened::Elsewhere(hash, opened_us)
+                        if *opened_us > rename.at_us
+                            && !rename.to_attributable
+                            && *hash == rename.to_hash =>
+                    {
+                        Some(RenameDecision::Done)
+                    }
+                    _ => None,
+                }
+            };
+            let Some(decision) = shows else {
+                index += 1;
+                continue;
+            };
+            if !alive(&rename.from, file_key, rename.at_us, at_us) {
+                forgotten.push(renames.remove(index));
+                continue;
+            }
+            outcomes.push(rename.outcome(file_key, decision, at_us));
+            if decision == RenameDecision::Done {
+                renames[index].done = true;
+                renames[index].seen = now;
+                index += 1;
+            } else {
+                renames.remove(index);
+            }
+        }
         if renames.is_empty() {
             self.renames.remove(&file_key);
+        }
+        if !forgotten.is_empty() {
+            outcomes.extend(self.fold(vec![(file_key, forgotten)], now));
         }
         outcomes
     }
@@ -815,11 +1240,13 @@ impl FileObjectPaths {
     /// The name an operation through `file_object` at kernel time `at_us`
     /// gives its file, which carried `file_key` (none for an open):
     /// - the name the object had at that moment: its open's, or the new
-    ///   name of a rename made through it before the operation;
-    /// - after a rename of the file asked through another object after the
-    ///   object's open and before the operation, from that name: the new
-    ///   name once the rename is shown done, no file while it is not
-    ///   ([`ObjectName::Uncertain`]);
+    ///   name of a rename it follows from before the operation;
+    /// - after a rename of the file, asked after the object's name was
+    ///   taken and before the operation, from that name: the new name once
+    ///   the rename is shown done, no file while it is not
+    ///   ([`ObjectName::Uncertain`]), the object the rename went through
+    ///   included;
+    /// - no file after a rename the table dropped undecided;
     /// - none for an operation older than the open the table holds for the
     ///   address: it went through an earlier object.
     ///
@@ -832,7 +1259,11 @@ impl FileObjectPaths {
             .get_mut(&file_object)
             .filter(|entry| at_us >= entry.opened_us)
         else {
-            return if self.elsewhere.contains_key(&file_object) {
+            return if self
+                .elsewhere
+                .get(&file_object)
+                .is_some_and(|entry| at_us >= entry.opened_us)
+            {
                 ObjectName::Elsewhere
             } else {
                 ObjectName::Unknown
@@ -853,6 +1284,11 @@ impl FileObjectPaths {
                 None => (&entry.path, (entry.named_us, entry.named_order)),
             }
         };
+        if let Some((since_us, names)) = &entry.unsure {
+            if at_us > *since_us {
+                return ObjectName::Uncertain(names.clone());
+            }
+        }
         let renames = match file_key.and_then(|key| self.renames.get(&key)) {
             Some(renames) => renames,
             None => return ObjectName::Known(name.clone()),
@@ -872,14 +1308,11 @@ impl FileObjectPaths {
             if rename.at_us >= at_us {
                 break;
             }
-            if rename.renaming_object == file_object
-                || (rename.at_us, rename.order) <= since
-                || rename.from != name_key
-            {
+            if (rename.at_us, rename.order) <= since || rename.from != name_key {
                 continue;
             }
             if !rename.done {
-                return ObjectName::Uncertain;
+                return ObjectName::Uncertain(rename.names());
             }
             name = &rename.to;
             name_key = rename.to_key.clone();
@@ -920,8 +1353,11 @@ impl FileObjectPaths {
 
     /// `file_object` was freed (FileIo/Close) at kernel time `at_us`: its
     /// address names nothing until the next open reuses it, and an open of
-    /// it read later that is older than the close is not that open.
-    pub fn freed(&mut self, file_object: u64, at_us: u64, now: std::time::Instant) {
+    /// it read later that is older than the close is not that open. A close
+    /// older than the open the table holds for the address, in either
+    /// table, is the previous object's, read late: it ends nothing.
+    pub fn freed(&mut self, file_object: u64, at_us: u64) {
+        self.latest_us = self.latest_us.max(at_us);
         if self
             .objects
             .get(&file_object)
@@ -929,21 +1365,28 @@ impl FileObjectPaths {
         {
             self.objects.remove(&file_object);
         }
-        self.elsewhere.remove(&file_object);
-        if self.freed.len() >= self.max_entries && !self.freed.contains_key(&file_object) {
-            evict_oldest(
-                &mut self.freed,
-                self.max_entries,
-                self.ttl,
-                now,
-                |(_, seen)| *seen,
-            );
+        if self
+            .elsewhere
+            .get(&file_object)
+            .is_some_and(|entry| at_us >= entry.opened_us)
+        {
+            self.elsewhere.remove(&file_object);
         }
         let closed_us = self
             .freed
             .get(&file_object)
-            .map_or(at_us, |(closed_us, _)| (*closed_us).max(at_us));
-        self.freed.insert(file_object, (closed_us, now));
+            .map_or(at_us, |closed_us| (*closed_us).max(at_us));
+        self.freed.insert(file_object, closed_us);
+        self.freed_order.push_back((file_object, closed_us));
+        // The oldest close goes first; an entry of the queue whose address
+        // was closed again since is spent.
+        while self.freed_order.len() > self.max_entries {
+            if let Some((address, closed_us)) = self.freed_order.pop_front() {
+                if self.freed.get(&address) == Some(&closed_us) {
+                    self.freed.remove(&address);
+                }
+            }
+        }
     }
 
     /// Whether `file_object` was opened, during the session, on a path no
@@ -957,7 +1400,7 @@ impl FileObjectPaths {
     }
 
     /// The path `file_object` names now (its open's, or the new name of
-    /// the last rename made through it), if its open was recorded.
+    /// the last rename it follows), if its open was recorded.
     pub fn path(&self, file_object: u64) -> Option<String> {
         self.objects
             .get(&file_object)
@@ -1252,6 +1695,12 @@ pub struct ObjectRecord {
     /// The file key its operations carried: the file it is an object of
     /// (an open carries none).
     pub key: Option<u64>,
+    /// The record may lack operations through the object from this kernel
+    /// time on: one was made while its file could not be told (a rename of
+    /// it undecided or given up: [`PathAccesses::lose`]), or the object was
+    /// first seen on a file the record was then unsure about. Never read as
+    /// the object a holder held the file through on its own.
+    pub unsure_since: Option<u64>,
 }
 
 impl ObjectRecord {
@@ -1269,6 +1718,7 @@ impl ObjectRecord {
             first_at_us: op.at_us,
             recorded_at: op.recorded_at,
             key: None,
+            unsure_since: None,
         }
     }
 
@@ -1362,7 +1812,11 @@ pub enum HolderStanding {
     /// having opened or written it.
     AnothersObject,
     /// The record dropped what it saw of the file around that moment (its
-    /// bound, [`FILE_ACCESS_MAX_PATHS`]): whatever the process did then is
+    /// bound, [`FILE_ACCESS_MAX_PATHS`]), or may lack operations on the file
+    /// then (a rename of it, or onto its name, undecided or given up;
+    /// operations whose file could not be told; operations its queue
+    /// dropped before the file was named), and the process held no object of
+    /// its own that the record holds whole: whatever the process did then is
     /// unknown. Never read as a measured writer.
     Forgotten,
 }
@@ -1378,7 +1832,31 @@ pub struct PathAccesses {
     /// The record dropped the file's objects, which held operations up to
     /// this kernel time (Unix microseconds), at this moment.
     forgotten: Option<(u64, std::time::Instant)>,
+    /// The spans of kernel time over which the record may lack operations
+    /// on the file ([`UnsureSpan`]).
+    unsure: Vec<UnsureSpan>,
 }
+
+/// A span of kernel time over which the access record may lack operations
+/// on a file: a rename of the file, or onto its name, was asked and not yet
+/// shown done or refused (open until it is, or until it is given up), or
+/// operations that may have been the file's were dropped because their file
+/// could not be told, or the record's queue dropped operations of the file
+/// before it was named (from the start of the session).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UnsureSpan {
+    from_us: u64,
+    /// `None` while the rename that opened it is undecided.
+    through_us: Option<u64>,
+    /// That rename's key, while it is undecided.
+    key: Option<u64>,
+    /// When it was last changed (its age for the prune).
+    at: std::time::Instant,
+}
+
+/// How many closed [`UnsureSpan`]s a file keeps: past it, the two nearest
+/// merge into one that covers both.
+const UNSURE_SPANS_MAX: usize = 4;
 
 /// How far past the last operation a dropped record held an event is still
 /// read as forgotten: the event's own operations may have been read before
@@ -1425,8 +1903,146 @@ impl PathAccesses {
             .is_some_and(|(through_us, _)| at_us <= through_us.saturating_add(FORGOTTEN_REACH_US))
     }
 
-    /// Drop the objects last used more than `ttl` before `now`, and the mark
-    /// of a drop older than that; `true` when nothing is left.
+    /// A rename of the file, or onto its name, whose key is `key`, was asked
+    /// at `from_us` and is undecided: from then on the record may lack the
+    /// operations of the renamed file's objects, which name no file until
+    /// it is decided.
+    pub fn open_unsure(&mut self, key: u64, from_us: u64, now: std::time::Instant) {
+        self.unsure.push(UnsureSpan {
+            from_us,
+            through_us: None,
+            key: Some(key),
+            at: now,
+        });
+    }
+
+    /// That rename was decided, or given up, at `through_us`.
+    pub fn close_unsure(
+        &mut self,
+        key: u64,
+        from_us: u64,
+        through_us: u64,
+        now: std::time::Instant,
+    ) {
+        if let Some(span) = self.unsure.iter_mut().find(|span| {
+            span.key == Some(key) && span.through_us.is_none() && span.from_us == from_us
+        }) {
+            span.through_us = Some(through_us.max(from_us));
+            span.key = None;
+            span.at = now;
+        }
+        self.compact_unsure();
+    }
+
+    /// An operation made at `at_us` that may have been this file's was not
+    /// taken.
+    pub fn mark_unsure(&mut self, at_us: u64, now: std::time::Instant) {
+        if self
+            .unsure
+            .iter()
+            .any(|span| span.through_us.is_none() && span.from_us <= at_us)
+        {
+            return;
+        }
+        let near = |span: &&mut UnsureSpan| {
+            span.through_us.is_some_and(|through_us| {
+                span.from_us <= at_us.saturating_add(FORGOTTEN_REACH_US)
+                    && at_us <= through_us.saturating_add(FORGOTTEN_REACH_US)
+            })
+        };
+        if let Some(span) = self.unsure.iter_mut().find(near) {
+            span.from_us = span.from_us.min(at_us);
+            span.through_us = span.through_us.map(|through_us| through_us.max(at_us));
+            span.at = now;
+            return;
+        }
+        self.unsure.push(UnsureSpan {
+            from_us: at_us,
+            through_us: Some(at_us),
+            key: None,
+            at: now,
+        });
+        self.compact_unsure();
+    }
+
+    /// The record's queue dropped operations of the file, the latest made
+    /// at `through_us`, before the file was named: it may lack any of them.
+    pub fn mark_lost(&mut self, through_us: u64, now: std::time::Instant) {
+        self.unsure.push(UnsureSpan {
+            from_us: 0,
+            through_us: Some(through_us),
+            key: None,
+            at: now,
+        });
+        self.compact_unsure();
+    }
+
+    /// At most [`UNSURE_SPANS_MAX`] closed spans: the two nearest merge.
+    fn compact_unsure(&mut self) {
+        loop {
+            let mut closed: Vec<(u64, u64, usize)> = self
+                .unsure
+                .iter()
+                .enumerate()
+                .filter_map(|(i, span)| span.through_us.map(|t| (span.from_us, t, i)))
+                .collect();
+            if closed.len() <= UNSURE_SPANS_MAX {
+                return;
+            }
+            closed.sort_unstable();
+            let Some((_, keep, gone)) = closed
+                .windows(2)
+                .map(|pair| (pair[1].0.saturating_sub(pair[0].1), pair[0].2, pair[1].2))
+                .min()
+            else {
+                return;
+            };
+            let other = self.unsure[gone];
+            let span = &mut self.unsure[keep];
+            span.from_us = span.from_us.min(other.from_us);
+            span.through_us = span.through_us.max(other.through_us);
+            span.at = span.at.max(other.at);
+            self.unsure.remove(gone);
+        }
+    }
+
+    /// Whether the record may lack operations on the file made between
+    /// `from_us` and `until_us`.
+    fn unsure_between(&self, from_us: u64, until_us: u64) -> bool {
+        self.unsure.iter().any(|span| {
+            span.from_us <= until_us
+                && span.through_us.is_none_or(|through_us| {
+                    through_us.saturating_add(FORGOTTEN_REACH_US) >= from_us
+                })
+        })
+    }
+
+    /// `op`, an operation through one of the file's objects, was not taken:
+    /// its file could not be told. The object's record says it may lack
+    /// operations from then on, and a close (FileIo/Close) still ends it:
+    /// the object is gone whatever its name. `false` when the record holds
+    /// no such object.
+    pub fn lose(&mut self, op: &FileOperation) -> bool {
+        let Some(record) = self
+            .objects
+            .iter_mut()
+            .filter(|o| {
+                o.object == op.object && o.closed_at_us.is_none_or(|closed| op.at_us <= closed)
+            })
+            .min_by_key(|o| o.first_at_us)
+        else {
+            return false;
+        };
+        record.unsure_since = Some(record.unsure_since.map_or(op.at_us, |u| u.min(op.at_us)));
+        if op.kind == ObjectUse::Close {
+            record.closed_at_us = Some(record.closed_at_us.map_or(op.at_us, |c| c.max(op.at_us)));
+        }
+        true
+    }
+
+    /// Drop the objects last used more than `ttl` before `now`, and the
+    /// marks of a drop or of a span closed longer ago than that (a span still
+    /// open stays); `true` when nothing is left.
     pub fn prune(&mut self, now: std::time::Instant, ttl: std::time::Duration) -> bool {
         self.objects
             .retain(|object| now.saturating_duration_since(object.recorded_at) < ttl);
@@ -1436,7 +2052,10 @@ impl PathAccesses {
         {
             self.forgotten = None;
         }
-        self.objects.is_empty() && self.forgotten.is_none()
+        self.unsure.retain(|span| {
+            span.through_us.is_none() || now.saturating_duration_since(span.at) < ttl
+        });
+        self.is_spent()
     }
 
     /// Note one operation. Operations are read close to, but not strictly
@@ -1478,7 +2097,15 @@ impl PathAccesses {
             .min_by_key(|o| o.first_at_us)
         {
             Some(record) => record.used(op),
-            None => self.push(ObjectRecord::started(op)),
+            None => {
+                let mut record = ObjectRecord::started(op);
+                // First seen through a later operation on a file the record
+                // was unsure about: what came before may be missing.
+                if self.unsure.iter().any(|span| span.from_us <= op.at_us) {
+                    record.unsure_since = Some(op.at_us);
+                }
+                self.push(record);
+            }
         }
     }
 
@@ -1511,6 +2138,18 @@ impl PathAccesses {
         })
     }
 
+    /// Whether an object of the file whose key is `key` was first seen at
+    /// or before `before_us` and was still open at `at_us`: not closed
+    /// before it. A close of the last such object not yet delivered when
+    /// this is read leaves it open.
+    pub fn holds_key_from_before(&self, key: u64, before_us: u64, at_us: u64) -> bool {
+        self.objects.iter().any(|o| {
+            o.key == Some(key)
+                && o.first_at_us <= before_us
+                && o.closed_at_us.is_none_or(|closed| closed >= at_us)
+        })
+    }
+
     fn push(&mut self, record: ObjectRecord) {
         if self.objects.len() >= OBJECTS_PER_PATH {
             // The object closed longest ago goes first, else the one used
@@ -1539,28 +2178,20 @@ impl PathAccesses {
         self.objects.push(record);
     }
 
-    /// The objects of the file whose key is `key`, as it was when it was
-    /// renamed at kernel time `at_us` through `renaming_object`, taken out
-    /// of the record to go with the file to its new name. The file is the
-    /// one whose objects (those that carried the key, and the renaming
-    /// object) were open at the rename: they and the objects of the key
-    /// closed since the earliest of them was first seen. An object of the
-    /// key closed before that belongs to an earlier file that had the key
-    /// at this path (the kernel reuses a deleted file's key). An object seen
-    /// only opened, which carried no key yet, goes with the file only when
-    /// it was first seen before the rename and the record holds no other
-    /// file's object: an open after it is of the file created at the old
-    /// name since. `owner`, when given, keeps the objects of other
-    /// processes in the record (the renaming object goes whoever owns it).
-    /// `None`, and nothing taken, when no such object is in the record.
-    pub fn take_file(
-        &mut self,
-        key: u64,
-        at_us: u64,
-        renaming_object: Option<u64>,
-        owner: Option<u32>,
-    ) -> Option<PathAccesses> {
-        let of_key = |o: &ObjectRecord| o.key == Some(key) || Some(o.object) == renaming_object;
+    /// The objects of the file whose key is `key`, as it was when a rename
+    /// of it asked at kernel time `at_us` was shown done, taken out of the
+    /// record to go with the file to its new name. The file is the one whose
+    /// objects (those that carried the key) were open at the rename: they
+    /// and the objects of the key closed since the earliest of them was
+    /// first seen. An object of the key closed before that belongs to an
+    /// earlier file that had the key at this path (the kernel reuses a
+    /// deleted file's key). An object seen only opened, which carried no key
+    /// yet, goes with the file only when it was first seen before the rename
+    /// and the record holds no other file's object: an open after it is of
+    /// the file created at the old name since. `None`, and nothing taken,
+    /// when no such object is in the record.
+    pub fn take_file(&mut self, key: u64, at_us: u64) -> Option<PathAccesses> {
+        let of_key = |o: &ObjectRecord| o.key == Some(key);
         let start = self
             .objects
             .iter()
@@ -1572,14 +2203,11 @@ impl PathAccesses {
             .unwrap_or(at_us);
         let only_this_file = self.objects.iter().all(|o| o.key.is_none_or(|k| k == key));
         let goes = |o: &ObjectRecord| {
-            let of_file = if of_key(o) {
+            if of_key(o) {
                 o.closed_at_us.is_none_or(|c| c >= start)
             } else {
                 o.key.is_none() && only_this_file && o.first_at_us <= at_us
-            };
-            of_file
-                && (Some(o.object) == renaming_object
-                    || owner.is_none_or(|owner| o.owner() == Some(owner)))
+            }
         };
         if !self.objects.iter().any(|o| goes(o)) {
             return None;
@@ -1592,35 +2220,28 @@ impl PathAccesses {
         Some(self.split_off(taken))
     }
 
-    /// The objects at the addresses `objects` (each with the kernel time it
-    /// was first seen), taken out of the record.
-    pub fn take_objects(&mut self, objects: &[(u64, u64)]) -> Option<PathAccesses> {
-        let picked = |o: &ObjectRecord| objects.contains(&(o.object, o.first_at_us));
-        if !self.objects.iter().any(|o| picked(o)) {
-            return None;
-        }
-        let (taken, kept): (Vec<ObjectRecord>, Vec<ObjectRecord>) =
-            std::mem::take(&mut self.objects)
-                .into_iter()
-                .partition(|o| picked(o));
-        self.objects = kept;
-        Some(self.split_off(taken))
-    }
-
     fn split_off(&self, objects: Vec<ObjectRecord>) -> PathAccesses {
         PathAccesses {
             objects,
             sensitive: self.sensitive,
             noted_at: self.noted_at,
             // What the record forgot about the path, it forgot about both
-            // files.
+            // files. Its spans stay with the path: the new name has its own.
             forgotten: self.forgotten,
+            unsure: Vec::new(),
         }
     }
 
-    /// Whether the record holds nothing: no object and no mark of a drop.
+    /// Whether the record holds nothing: no object, no mark of a drop, no
+    /// span.
     fn is_spent(&self) -> bool {
-        self.objects.is_empty() && self.forgotten.is_none()
+        self.objects.is_empty() && self.forgotten.is_none() && self.unsure.is_empty()
+    }
+
+    /// Whether the record has a span over which it may lack operations
+    /// ([`UnsureSpan`]).
+    fn has_unsure(&self) -> bool {
+        !self.unsure.is_empty()
     }
 
     /// Take what `other` saw (the same file under its old name).
@@ -1629,6 +2250,8 @@ impl PathAccesses {
         if let Some((through_us, at)) = other.forgotten {
             self.forget_merge(through_us, at);
         }
+        self.unsure.extend(other.unsure);
+        self.compact_unsure();
         for record in other.objects {
             self.push(record);
         }
@@ -1655,6 +2278,12 @@ impl PathAccesses {
             return HolderStanding::Forgotten;
         }
         let mut through_anothers = false;
+        // What the record may lack around that moment, or about an object
+        // that existed then, leaves any other answer unknown.
+        let mut unsure = self.unsure_between(
+            at_us.saturating_sub(slack_us),
+            at_us.saturating_add(slack_us),
+        );
         for object in &self.objects {
             // Only an object that existed at that moment can be what the
             // process held the file through.
@@ -1666,6 +2295,10 @@ impl PathAccesses {
             {
                 continue;
             }
+            let object_unsure = object
+                .unsure_since
+                .is_some_and(|since_us| since_us <= at_us.saturating_add(slack_us));
+            unsure |= object_unsure;
             let Some(first_use_us) = object
                 .users
                 .iter()
@@ -1682,13 +2315,18 @@ impl PathAccesses {
                 Some((_, cleaned_at_us)) if first_use_us > cleaned_at_us => {
                     through_anothers = true;
                 }
+                // An object whose operations the record may lack: its close
+                // may be among them.
+                _ if object_unsure => {}
                 // While a handle was open, or no close of the last handle
                 // was seen: through a handle, the object's own (its opener,
                 // its first user) or one duplicated or inherited.
                 _ => return HolderStanding::OwnObject,
             }
         }
-        if through_anothers {
+        if unsure {
+            HolderStanding::Forgotten
+        } else if through_anothers {
             HolderStanding::AnothersObject
         } else {
             HolderStanding::Unseen
@@ -1712,6 +2350,11 @@ impl PathAccesses {
     /// - nobody else operated on the file through a handle between its close
     ///   and the notification: its close is the last operation the session
     ///   saw on the file.
+    ///
+    /// Never while the record may lack operations on the file within that
+    /// window ([`UnsureSpan`]): a rename of it, or onto its name, undecided
+    /// or given up then, or operations dropped because their file could not
+    /// be told.
     ///
     /// Otherwise it is the likeliest modifier, a guess. What is left: a
     /// reader whose close is the last is named measured only when the
@@ -1752,10 +2395,11 @@ impl PathAccesses {
         let last = !objects
             .iter()
             .any(|object| object.used_by_another_between(pid, cleaned_at_us, until_us));
+        let whole = !self.unsure_between(from_us, until_us);
         Some(Closer {
             pid,
             at_us: cleaned_at_us,
-            measured: after_record && only_closer && last,
+            measured: after_record && only_closer && last && whole,
         })
     }
 
@@ -1789,6 +2433,7 @@ pub struct FileAccessTable {
     paths: undeadlock::CustomDashMap<String, PathAccesses>,
     evicted_sensitive: std::sync::atomic::AtomicU64,
     evicted_other: std::sync::atomic::AtomicU64,
+    unsure_drops: std::sync::atomic::AtomicU64,
 }
 
 impl FileAccessTable {
@@ -1797,7 +2442,15 @@ impl FileAccessTable {
             paths: undeadlock::CustomDashMap::new(name),
             evicted_sensitive: std::sync::atomic::AtomicU64::new(0),
             evicted_other: std::sync::atomic::AtomicU64::new(0),
+            unsure_drops: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// The operations the record did not take since it was made because
+    /// their file could not be told ([`FileAccesses::uncertain`]), each
+    /// leaving the files it could have been unsure around it.
+    pub fn unsure_drops(&self) -> u64 {
+        self.unsure_drops.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The files whose objects the bound dropped since the record was made:
@@ -1919,10 +2572,6 @@ pub fn access_class(path_key: &str) -> AccessClass {
 /// their file is named by another event (a few seconds of a busy host).
 pub const UNRESOLVED_ACCESSES_MAX: usize = 8_192;
 
-/// How many operations the access record holds while a rename of their
-/// file is undecided ([`FileAccesses::rename_asked`]).
-pub const PARKED_ACCESSES_MAX: usize = 4_096;
-
 /// Through whose file object each process operated on which file, on the
 /// session's thread.
 ///
@@ -1942,8 +2591,10 @@ pub const PARKED_ACCESSES_MAX: usize = 4_096;
 /// monitor's own opens of the files it watches (its holder probe and its
 /// content hash), so the file behind a handle older than the session is
 /// known as soon as the monitor looks at it. Operations on a key not named
-/// yet wait in a bounded queue. Paths are canonical, and only the paths the
-/// caller names (the attributable ones) are recorded.
+/// yet wait in a bounded queue; a key whose operations the queue dropped
+/// marks the file it is first named for as unsure up to the latest of them
+/// ([`PathAccesses::mark_lost`]). Paths are canonical, and only the paths
+/// the caller names (the attributable ones) are recorded.
 ///
 /// An operation whose object names its file is filed under that name. The
 /// name of a key follows the kernel times of the operations that name it: an
@@ -1951,22 +2602,29 @@ pub const PARKED_ACCESSES_MAX: usize = 4_096;
 /// does not rename the key. A key that turns up under another name moves
 /// nothing: the kernel gives a gone file's key to the next file, and a key
 /// alone cannot tell that from a rename. A file's objects move with it only
-/// on a rename the session read: those of the process that asked it at once,
-/// the others once the rename is shown done ([`Self::rename_asked`],
-/// [`Self::rename_resolved`]).
+/// on a rename the session read and saw done: the file-object table decides
+/// ([`FileObjectPaths::witness`]), and the record follows its outcomes
+/// ([`Self::rename_asked`], [`Self::rename_resolved`]). An operation whose
+/// file cannot be told (a rename of it undecided, or given up) is not
+/// taken: it marks the files it could have been as unsure around it, and
+/// no reader vouches for a holder or a closer of them over that moment
+/// ([`Self::uncertain`]).
 pub struct FileAccesses {
     /// Each named key's file.
     key_paths: std::collections::HashMap<u64, NamedKey>,
     /// Operations waiting for their key to be named, and whether each went
     /// through an object opened on a path the record does not keep.
     unresolved: std::collections::VecDeque<(u64, FileOperation, bool)>,
-    /// The renames asked of the files the record keeps and not yet shown
-    /// done or refused, by key ([`RENAMES_PER_KEY`] at most for a key).
-    undecided: std::collections::HashMap<u64, Vec<UndecidedRename>>,
-    /// Operations made after a rename of their file was asked, through an
-    /// object the rename did not take along: their file is the old name or
-    /// the new one, which the session has not seen yet.
-    parked: std::collections::VecDeque<(u64, FileOperation)>,
+    /// The keys whose waiting operations the queue dropped before the key
+    /// was named, with the kernel time of the latest dropped
+    /// ([`UNRESOLVED_ACCESSES_MAX`] keys at most, the oldest mark out).
+    lost: KeyMarks<u64>,
+    /// The renames the file-object table holds undecided, by key, as the
+    /// caller told them; each goes with its outcome.
+    pending: std::collections::HashMap<u64, Vec<PendingRename>>,
+    /// The keys whose file cannot be told from a moment on: a rename of it
+    /// was given up undecided (`max_keys` at most, the oldest mark out).
+    unknown: KeyMarks<UnknownKey>,
     max_keys: usize,
     ttl: std::time::Duration,
     /// When the record last dropped what is older than its TTL.
@@ -2010,20 +2668,76 @@ impl NamedKey {
     }
 }
 
-/// A rename the access record read and has not seen done or refused.
+/// A rename the file-object table holds undecided: the old name and the new
+/// one (canonical; `None` for a new name the record does not keep), and the
+/// kernel time of the request.
 #[derive(Debug, Clone)]
-struct UndecidedRename {
-    /// The old name and the new one (canonical); `None` for a new name the
-    /// record does not keep.
+struct PendingRename {
     from: String,
     to: Option<String>,
-    /// The kernel time of the request.
     at_us: u64,
-    /// The objects the rename took along at the request (the requester's
-    /// objects of the file), by address and the kernel time each was first
-    /// seen.
-    moved: Vec<(u64, u64)>,
-    seen: std::time::Instant,
+}
+
+/// A key whose file cannot be told after `since_us`, and the names it could
+/// have.
+#[derive(Debug, Clone)]
+struct UnknownKey {
+    since_us: u64,
+    names: Vec<String>,
+}
+
+/// Marks by file key, at most `max`: past it, the key marked first loses
+/// its mark.
+struct KeyMarks<V> {
+    marks: std::collections::HashMap<u64, (V, u64)>,
+    order: std::collections::VecDeque<(u64, u64)>,
+    next: u64,
+    max: usize,
+}
+
+impl<V> KeyMarks<V> {
+    fn new(max: usize) -> Self {
+        Self {
+            marks: std::collections::HashMap::new(),
+            order: std::collections::VecDeque::new(),
+            next: 0,
+            max: max.max(1),
+        }
+    }
+
+    fn get(&self, key: u64) -> Option<&V> {
+        self.marks.get(&key).map(|(value, _)| value)
+    }
+
+    /// `update` the mark of `key`, or give it `make()`.
+    fn mark(&mut self, key: u64, make: impl FnOnce() -> V, update: impl FnOnce(&mut V)) {
+        if let Some((value, _)) = self.marks.get_mut(&key) {
+            update(value);
+            return;
+        }
+        self.next += 1;
+        self.marks.insert(key, (make(), self.next));
+        self.order.push_back((key, self.next));
+        while self.marks.len() > self.max {
+            let Some((key, seq)) = self.order.pop_front() else {
+                break;
+            };
+            if self.marks.get(&key).is_some_and(|(_, at)| *at == seq) {
+                self.marks.remove(&key);
+            }
+        }
+        // The order keeps the keys whose mark was taken since: dropped once
+        // they outnumber the marks.
+        if self.order.len() > 2 * self.max + 16 {
+            let marks = &self.marks;
+            self.order
+                .retain(|(key, seq)| marks.get(key).is_some_and(|(_, at)| at == seq));
+        }
+    }
+
+    fn remove(&mut self, key: u64) -> Option<V> {
+        self.marks.remove(&key).map(|(value, _)| value)
+    }
 }
 
 /// How often the access record drops what is older than its TTL. A read
@@ -2043,8 +2757,9 @@ impl FileAccesses {
         Self {
             key_paths: std::collections::HashMap::new(),
             unresolved: std::collections::VecDeque::new(),
-            undecided: std::collections::HashMap::new(),
-            parked: std::collections::VecDeque::new(),
+            lost: KeyMarks::new(UNRESOLVED_ACCESSES_MAX),
+            pending: std::collections::HashMap::new(),
+            unknown: KeyMarks::new(max_keys),
             max_keys: max_keys.max(1),
             ttl,
             pruned_at: None,
@@ -2102,6 +2817,35 @@ impl FileAccesses {
         }
     }
 
+    /// One FileIo operation of `pid` through `object`, carrying `file_key`,
+    /// whose file the file-object table cannot tell
+    /// ([`ObjectName::Uncertain`]): the file could be any of `names`
+    /// (canonical). Not taken ([`Self::drop_op`]). Nothing for the
+    /// monitor's own events.
+    #[allow(clippy::too_many_arguments)]
+    pub fn uncertain(
+        &mut self,
+        pid: Option<u32>,
+        object: Option<(u64, ObjectUse)>,
+        file_key: Option<u64>,
+        names: &[String],
+        at_us: u64,
+        now: std::time::Instant,
+        table: &FileAccessTable,
+    ) {
+        let (Some(pid), Some((object, kind))) = (pid, object) else {
+            return;
+        };
+        let op = FileOperation {
+            pid,
+            object,
+            kind,
+            at_us,
+            recorded_at: now,
+        };
+        self.drop_op(file_key, &op, names.to_vec(), table);
+    }
+
     /// `key` names the file now at `path_key`, by an operation of kernel
     /// time `at_us`. A key named for the first time takes the operations
     /// that waited for it. A name older than the key's latest is not taken
@@ -2118,7 +2862,7 @@ impl FileAccesses {
         table: &FileAccessTable,
     ) {
         if self
-            .undecided
+            .pending
             .get(&key)
             .is_some_and(|renames| renames.iter().any(|rename| rename.at_us <= at_us))
         {
@@ -2136,6 +2880,13 @@ impl FileAccesses {
             }
             Some(_) => {}
             None => {
+                // Operations of the key the queue dropped: the file may
+                // lack any of them.
+                if let Some(through_us) = self.lost.remove(key) {
+                    self.with_entry(table, path_key.clone(), through_us, now, |entry| {
+                        entry.mark_lost(through_us, now)
+                    });
+                }
                 let waiting: Vec<(FileOperation, bool)> = self
                     .unresolved
                     .iter()
@@ -2146,11 +2897,22 @@ impl FileAccesses {
                     self.unresolved
                         .retain(|(waiting_key, _, _)| *waiting_key != key);
                 }
-                let (elsewhere, own): (Vec<_>, Vec<_>) =
-                    waiting.into_iter().partition(|(_, elsewhere)| *elsewhere);
-                if let Some(at_us) = own.iter().map(|(op, _)| op.at_us).max() {
+                // Those made after a rename of the file was asked name no
+                // file.
+                let mut own = Vec::new();
+                let mut elsewhere = Vec::new();
+                for (op, opened_elsewhere) in waiting {
+                    if let Some(names) = self.unsure_names(key, op.at_us) {
+                        self.drop_op(Some(key), &op, names, table);
+                    } else if opened_elsewhere {
+                        elsewhere.push(op);
+                    } else {
+                        own.push(op);
+                    }
+                }
+                if let Some(at_us) = own.iter().map(|op| op.at_us).max() {
                     self.with_entry(table, path_key.clone(), at_us, now, |entry| {
-                        for (op, _) in &own {
+                        for op in &own {
                             entry.note_keyed(op, key);
                         }
                     });
@@ -2158,7 +2920,7 @@ impl FileAccesses {
                 // An operation through an object opened under another name
                 // is this file's only where the file is shown to exist then
                 // (`observe_elsewhere`).
-                for (op, _) in &elsewhere {
+                for op in &elsewhere {
                     let alive = table
                         .get(&path_key)
                         .is_some_and(|records| records.key_alive_at(key, op.at_us));
@@ -2236,21 +2998,14 @@ impl FileAccesses {
     }
 
     /// `op` went through an object of the file `key` names, an object whose
-    /// name the caller does not know: filed with the object's record, under
-    /// the file the key names or one of an undecided rename of it; held
-    /// while a rename of the file asked before it is undecided and did not
-    /// take the object along; dropped for an excluded file; or kept until
-    /// the key is named.
+    /// name the caller does not know: not taken when the file cannot be
+    /// told then (a rename of it asked before the operation is undecided or
+    /// was given up: [`Self::drop_op`]); else filed with the object's
+    /// record, under the file the key names or one it named lately; dropped
+    /// for an excluded file; or kept until the key is named.
     pub fn record(&mut self, key: u64, op: FileOperation, table: &FileAccessTable) {
-        if self.undecided.get(&key).is_some_and(|renames| {
-            renames.iter().any(|rename| {
-                rename.at_us < op.at_us && !rename.moved.iter().any(|(o, _)| *o == op.object)
-            })
-        }) {
-            if self.parked.len() >= PARKED_ACCESSES_MAX {
-                self.parked.pop_front();
-            }
-            self.parked.push_back((key, op));
+        if let Some(names) = self.unsure_names(key, op.at_us) {
+            self.drop_op(Some(key), &op, names, table);
             return;
         }
         if let Some(path) = self.placed(key, op.object, op.at_us, table) {
@@ -2268,23 +3023,85 @@ impl FileAccesses {
         self.wait(key, op, false);
     }
 
-    /// The file whose record holds `object` at `at_us`, among the file
-    /// `key` names, the files it named lately and the names of its
-    /// undecided renames.
-    fn placed(&self, key: u64, object: u64, at_us: u64, table: &FileAccessTable) -> Option<String> {
-        let named = self.key_paths.get(&key);
-        let renames = self.undecided.get(&key).into_iter().flatten();
-        named
-            .map(|named| named.path.as_str())
+    /// The names the file whose key is `key` could have at `at_us` when it
+    /// cannot be told then: a rename of it asked before is undecided, or
+    /// was given up before. `None` when nothing says so.
+    fn unsure_names(&self, key: u64, at_us: u64) -> Option<Vec<String>> {
+        let mut unsure = false;
+        let mut names: Vec<String> = Vec::new();
+        for rename in self
+            .pending
+            .get(&key)
             .into_iter()
-            .chain(
-                named
-                    .into_iter()
-                    .flat_map(|named| named.earlier.iter().rev().map(String::as_str)),
-            )
-            .chain(renames.flat_map(|rename| {
-                std::iter::once(rename.from.as_str()).chain(rename.to.as_deref())
-            }))
+            .flatten()
+            .filter(|rename| rename.at_us < at_us)
+        {
+            unsure = true;
+            names.push(rename.from.clone());
+            names.extend(rename.to.clone());
+        }
+        if let Some(unknown) = self
+            .unknown
+            .get(key)
+            .filter(|unknown| unknown.since_us < at_us)
+        {
+            unsure = true;
+            names.extend(unknown.names.iter().cloned());
+        }
+        names.sort_unstable();
+        names.dedup();
+        unsure.then_some(names)
+    }
+
+    /// `op`, whose file could be any of `names`, is not taken. The record
+    /// of its object, where the record holds one (under `names`, or where
+    /// the key's operations went), may lack operations from then on
+    /// ([`PathAccesses::lose`]; a close still ends it), and every file it
+    /// could have been is unsure around it ([`PathAccesses::mark_unsure`]):
+    /// no reader vouches for a holder or a closer of them over that moment.
+    /// Counted ([`FileAccessTable::unsure_drops`]).
+    fn drop_op(
+        &mut self,
+        key: Option<u64>,
+        op: &FileOperation,
+        names: Vec<String>,
+        table: &FileAccessTable,
+    ) {
+        table
+            .unsure_drops
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let now = op.recorded_at;
+        let mut places = names.clone();
+        if let Some(named) = key.and_then(|key| self.key_paths.get(&key)) {
+            places.push(named.path.clone());
+            places.extend(named.earlier.iter().cloned());
+        }
+        places.sort_unstable();
+        places.dedup();
+        for path in &places {
+            if let Some(mut records) = table.get_mut(path) {
+                if records.lose(op) || names.contains(path) {
+                    records.mark_unsure(op.at_us, now);
+                }
+            }
+        }
+        for name in names {
+            let unrecorded = table.get(&name).is_none();
+            if unrecorded {
+                self.with_entry(table, name, op.at_us, now, |entry| {
+                    entry.mark_unsure(op.at_us, now)
+                });
+            }
+        }
+        self.maybe_prune(now, table);
+    }
+
+    /// The file whose record holds `object` at `at_us`, among the file
+    /// `key` names and the files it named lately.
+    fn placed(&self, key: u64, object: u64, at_us: u64, table: &FileAccessTable) -> Option<String> {
+        let named = self.key_paths.get(&key)?;
+        std::iter::once(named.path.as_str())
+            .chain(named.earlier.iter().rev().map(String::as_str))
             .find(|path| {
                 table
                     .get(*path)
@@ -2293,80 +3110,45 @@ impl FileAccesses {
             .map(str::to_string)
     }
 
-    /// `requester` asked, at kernel time `at_us`, through `renaming_object`,
-    /// to rename the file whose key is `key` from `from` to `to` (canonical;
-    /// `None` for a name the record does not keep). The file system can
-    /// refuse it, and the session reads the request, not its outcome: the
-    /// requester's objects of the file (the renaming object among them) go
-    /// to the new name at once, and the record keeps the rename undecided
-    /// until it is shown done or refused ([`Self::rename_resolved`]). Until
-    /// then the operations made after it through the file's other objects
-    /// are held, and the key keeps its name.
-    #[allow(clippy::too_many_arguments)]
+    /// A rename of the file whose key is `key`, from `from` to `to`
+    /// (canonical; `None` for a name the record does not keep), was asked
+    /// at kernel time `at_us`, and the file-object table holds it undecided
+    /// ([`FileObjectPaths::renamed`]). The file system can refuse it, and
+    /// the session reads the request, not its outcome: nothing moves, both
+    /// names are unsure from the request until the rename is decided or
+    /// given up ([`Self::rename_resolved`]), the operations through the
+    /// file's objects made after it are not taken ([`Self::record`],
+    /// [`Self::uncertain`]), and the key keeps its name.
     pub fn rename_asked(
         &mut self,
         key: u64,
         from: String,
         to: Option<String>,
         at_us: u64,
-        requester: u32,
-        renaming_object: Option<u64>,
         now: std::time::Instant,
         table: &FileAccessTable,
     ) {
         if to.as_deref() == Some(from.as_str()) {
             return;
         }
-        let mut moved = Vec::new();
-        if let Some(to) = &to {
-            if let Some(records) =
-                self.take_file(table, &from, key, at_us, renaming_object, Some(requester))
-            {
-                moved = records
-                    .objects
-                    .iter()
-                    .map(|o| (o.object, o.first_at_us))
-                    .collect();
-                self.with_entry(table, to.clone(), at_us, now, |entry| entry.merge(records));
-            }
-        }
-        let max_keys = (self.max_keys / 16).max(1);
-        if self.undecided.len() >= max_keys && !self.undecided.contains_key(&key) {
-            let ttl = self.ttl;
-            self.undecided.retain(|_, renames| {
-                renames.retain(|rename| now.saturating_duration_since(rename.seen) < ttl);
-                !renames.is_empty()
+        for name in std::iter::once(&from).chain(to.as_ref()) {
+            self.with_entry(table, name.clone(), at_us, now, |entry| {
+                entry.open_unsure(key, at_us, now)
             });
-            if self.undecided.len() >= max_keys {
-                if let Some(oldest) = self
-                    .undecided
-                    .iter()
-                    .filter_map(|(key, renames)| renames.last().map(|r| (*key, r.seen)))
-                    .min_by_key(|(_, seen)| *seen)
-                    .map(|(key, _)| key)
-                {
-                    self.undecided.remove(&oldest);
-                }
-            }
         }
-        let renames = self.undecided.entry(key).or_default();
-        if renames.len() >= RENAMES_PER_KEY {
-            renames.remove(0);
-        }
-        renames.push(UndecidedRename {
-            from,
-            to,
-            at_us,
-            moved,
-            seen: now,
-        });
+        self.pending
+            .entry(key)
+            .or_default()
+            .push(PendingRename { from, to, at_us });
     }
 
-    /// The session saw whether a rename the record holds undecided took
-    /// ([`FileObjectPaths::witness`]). Done: the file's other objects go to
-    /// the new name, and the key names it. Refused: the objects the rename
-    /// took along at the request come back. Either way the operations held
-    /// for it are filed.
+    /// What the file-object table made of a rename the record holds
+    /// undecided ([`RenameOutcome`]). Both names are unsure from the
+    /// request to the decision. Done: the file's objects from its time go
+    /// to the new name, and the key names it. Refused: nothing moved.
+    /// Given up: the file whose key it is cannot be told from the request
+    /// on, and the operations carrying the key made after it are not taken
+    /// for as long as the mark lasts.
     pub fn rename_resolved(
         &mut self,
         outcome: &RenameOutcome,
@@ -2374,7 +3156,7 @@ impl FileAccesses {
         table: &FileAccessTable,
     ) {
         let key = outcome.key;
-        let Some(renames) = self.undecided.get_mut(&key) else {
+        let Some(renames) = self.pending.get_mut(&key) else {
             return;
         };
         let Some(index) = renames
@@ -2385,56 +3167,58 @@ impl FileAccesses {
         };
         let rename = renames.remove(index);
         if renames.is_empty() {
-            self.undecided.remove(&key);
+            self.pending.remove(&key);
         }
-        if outcome.done {
-            let rest = self.take_file(table, &rename.from, key, rename.at_us, None, None);
-            match &rename.to {
-                Some(to) => {
-                    if let Some(records) = rest {
-                        self.with_entry(table, to.clone(), rename.at_us, now, |entry| {
-                            entry.merge(records)
-                        });
-                    }
-                    if self
-                        .key_paths
-                        .get(&key)
-                        .is_none_or(|named| named.named_us <= rename.at_us)
-                    {
-                        self.name_key(key, to.clone(), rename.at_us, now, table);
-                    }
-                }
-                // The file left the names the record keeps.
-                None => {
-                    self.key_paths.remove(&key);
-                }
-            }
-        } else if let Some(to) = &rename.to {
-            let back = match table.get_mut(to) {
-                Some(mut records) => records
-                    .take_objects(&rename.moved)
-                    .map(|taken| (taken, records.is_spent())),
-                None => None,
-            };
-            if let Some((records, spent)) = back {
-                if spent {
-                    table.remove(to);
-                }
-                self.with_entry(table, rename.from.clone(), rename.at_us, now, |entry| {
-                    entry.merge(records)
-                });
+        for name in std::iter::once(&rename.from).chain(rename.to.as_ref()) {
+            if let Some(mut records) = table.get_mut(name) {
+                records.close_unsure(key, rename.at_us, outcome.decided_us, now);
             }
         }
-        let held: Vec<FileOperation> = self
-            .parked
-            .iter()
-            .filter(|(parked_key, _)| *parked_key == key)
-            .map(|(_, op)| op.clone())
-            .collect();
-        if !held.is_empty() {
-            self.parked.retain(|(parked_key, _)| *parked_key != key);
-            for op in held {
-                self.record(key, op, table);
+        match outcome.decision {
+            RenameDecision::Done => {
+                let taken = self.take_file(table, &rename.from, key, rename.at_us);
+                match &rename.to {
+                    Some(to) => {
+                        if let Some(records) = taken {
+                            self.with_entry(table, to.clone(), rename.at_us, now, |entry| {
+                                entry.merge(records)
+                            });
+                        }
+                        if self
+                            .key_paths
+                            .get(&key)
+                            .is_none_or(|named| named.named_us <= rename.at_us)
+                        {
+                            self.name_key(key, to.clone(), rename.at_us, now, table);
+                        }
+                    }
+                    // The file left the names the record keeps.
+                    None => {
+                        self.key_paths.remove(&key);
+                    }
+                }
+            }
+            RenameDecision::Refused => {}
+            RenameDecision::Forgotten => {
+                let names: Vec<String> = std::iter::once(rename.from.clone())
+                    .chain(rename.to.clone())
+                    .collect();
+                let since_us = rename.at_us;
+                self.unknown.mark(
+                    key,
+                    || UnknownKey {
+                        since_us,
+                        names: names.clone(),
+                    },
+                    |unknown| {
+                        unknown.since_us = unknown.since_us.min(since_us);
+                        for name in &names {
+                            if !unknown.names.contains(name) {
+                                unknown.names.push(name.clone());
+                            }
+                        }
+                    },
+                );
             }
         }
     }
@@ -2447,12 +3231,10 @@ impl FileAccesses {
         path_key: &str,
         key: u64,
         at_us: u64,
-        renaming_object: Option<u64>,
-        owner: Option<u32>,
     ) -> Option<PathAccesses> {
         let (taken, spent) = match table.get_mut(path_key) {
             Some(mut records) => {
-                let taken = records.take_file(key, at_us, renaming_object, owner);
+                let taken = records.take_file(key, at_us);
                 (taken, records.is_spent())
             }
             None => (None, false),
@@ -2473,7 +3255,8 @@ impl FileAccesses {
     /// under the file its key names only when that file is shown to exist
     /// at the operation's time (an object of it open then:
     /// [`PathAccesses::key_alive_at`]), which a reused key never is; it
-    /// waits for an unnamed key under the same condition.
+    /// waits for an unnamed key under the same condition. It is not taken
+    /// when the key's file cannot be told then ([`Self::record`]).
     pub fn observe_elsewhere(
         &mut self,
         pid: u32,
@@ -2493,6 +3276,10 @@ impl FileAccesses {
             at_us,
             recorded_at: now,
         };
+        if let Some(names) = self.unsure_names(key, at_us) {
+            self.drop_op(Some(key), &op, names, table);
+            return;
+        }
         let Some(named) = self.key_paths.get(&key) else {
             self.wait(key, op, true);
             return;
@@ -2509,9 +3296,19 @@ impl FileAccesses {
         }
     }
 
+    /// `op` waits for `key` to be named. Past the queue's bound the oldest
+    /// waiting operation goes, and its key is marked: the file it is first
+    /// named for may lack it.
     fn wait(&mut self, key: u64, op: FileOperation, elsewhere: bool) {
         if self.unresolved.len() >= UNRESOLVED_ACCESSES_MAX {
-            self.unresolved.pop_front();
+            if let Some((lost_key, lost, _)) = self.unresolved.pop_front() {
+                let at_us = lost.at_us;
+                self.lost.mark(
+                    lost_key,
+                    || at_us,
+                    |through_us| *through_us = (*through_us).max(at_us),
+                );
+            }
         }
         self.unresolved.push_back((key, op, elsewhere));
     }
@@ -2524,28 +3321,24 @@ impl FileAccesses {
         table: &FileAccessTable,
     ) {
         let now = op.recorded_at;
-        let ttl = self.ttl;
         self.with_entry(table, path_key, op.at_us, now, |entry| match key {
             Some(key) => entry.note_keyed(op, key),
             None => entry.note(op),
         });
+        self.maybe_prune(now, table);
+    }
+
+    /// Drop what is older than the TTL, at most every
+    /// [`FILE_ACCESS_PRUNE_PERIOD`].
+    fn maybe_prune(&mut self, now: std::time::Instant, table: &FileAccessTable) {
         let Some(pruned_at) = self.pruned_at else {
             self.pruned_at = Some(now);
             return;
         };
         if now.saturating_duration_since(pruned_at) >= FILE_ACCESS_PRUNE_PERIOD {
             self.pruned_at = Some(now);
+            let ttl = self.ttl;
             table.retain(|_, records| !records.prune(now, ttl));
-            // A rename the session never saw decided, and the operations
-            // held for it, go with the TTL: those operations name no file.
-            self.undecided.retain(|_, renames| {
-                renames.retain(|rename| now.saturating_duration_since(rename.seen) < ttl);
-                !renames.is_empty()
-            });
-            let undecided = &self.undecided;
-            self.parked.retain(|(key, op)| {
-                undecided.contains_key(key) && now.saturating_duration_since(op.recorded_at) < ttl
-            });
         }
     }
 
@@ -2581,10 +3374,11 @@ impl FileAccesses {
     /// it, the files used least recently go, every file that is not
     /// sensitive before any sensitive one, and never a sensitive file used
     /// within [`SENSITIVE_FILE_PIN`] (its writer may not be settled yet). A
-    /// sensitive file is not removed: its objects are dropped and it reads
-    /// as forgotten for the moments they covered
-    /// (`HolderStanding::Forgotten`), so a holder of it is never named a
-    /// measured writer on what is no longer known.
+    /// sensitive file is not removed, nor one the record is unsure about
+    /// ([`UnsureSpan`]): its objects are dropped and it reads as forgotten
+    /// for the moments they covered (`HolderStanding::Forgotten`), so a
+    /// holder of it is never named a measured writer on what is no longer
+    /// known.
     fn bound_paths(&mut self, table: &FileAccessTable, at_us: u64, now: std::time::Instant) {
         let target = self.max_paths - self.max_paths / 8;
         let excess = table.len().saturating_sub(target);
@@ -2602,7 +3396,10 @@ impl FileAccesses {
             .collect();
         order.sort_unstable();
         for (sensitive, _, path_key) in order.into_iter().take(excess) {
-            if sensitive {
+            let unsure = table
+                .get(&path_key)
+                .is_some_and(|records| records.has_unsure());
+            if sensitive || unsure {
                 if let Some(mut records) = table.get_mut(&path_key) {
                     let through_us = records
                         .objects
@@ -2620,7 +3417,7 @@ impl FileAccesses {
                         .max(at_us);
                     records.forget(through_us, now);
                 }
-                self.evicted(table, true);
+                self.evicted(table, sensitive);
             } else {
                 table.remove(&path_key);
                 self.evicted(table, false);
@@ -2645,6 +3442,23 @@ impl FileAccesses {
     pub fn path_of(&self, key: u64) -> Option<&str> {
         self.key_paths.get(&key).map(|named| named.path.as_str())
     }
+}
+
+/// Whether the file whose key is `key` had, in the record of `path_key`, an
+/// object first seen at or before `before_us` (a rename's request) that was
+/// still open at `at_us` ([`PathAccesses::holds_key_from_before`]): the
+/// file existed from the rename to that moment, so the key was still its
+/// own then ([`FileObjectPaths::witness`]).
+pub fn holds_file_from_before(
+    table: &FileAccessTable,
+    path_key: &str,
+    key: u64,
+    before_us: u64,
+    at_us: u64,
+) -> bool {
+    table
+        .get(path_key)
+        .is_some_and(|records| records.holds_key_from_before(key, before_us, at_us))
 }
 
 /// Whether a holder whose standing is `standing` is only a guess at the
@@ -2706,14 +3520,22 @@ pub fn closer_at(
     })
 }
 
-/// Whether the access record dropped what it held about the file at
+/// Whether the access record may lack what the session saw of the file at
 /// `path_key` around an event handled at `at_ms` (Unix milliseconds): its
-/// bound forgot the file's objects ([`HolderStanding::Forgotten`]). Nothing
-/// the session saw then vouches for any process.
+/// bound forgot the file's objects, or it is unsure about the file within
+/// the event's delivery window ([`UnsureSpan`]: a rename of it, or onto its
+/// name, undecided or given up; operations whose file could not be told;
+/// operations its queue dropped before the file was named). Nothing the
+/// session saw then vouches for any process, nor for the absence of one.
 pub fn forgot_at(table: &FileAccessTable, path_key: &str, at_ms: u64) -> bool {
-    table
-        .get(path_key)
-        .is_some_and(|records| records.forgot(at_ms.saturating_mul(1_000)))
+    let at_us = at_ms.saturating_mul(1_000);
+    table.get(path_key).is_some_and(|records| {
+        records.forgot(at_us)
+            || records.unsure_between(
+                at_us.saturating_sub(RECORD_DELIVERY_WINDOW_MS * 1_000),
+                at_us.saturating_add(EVENT_TIME_SLACK_MS * 1_000),
+            )
+    })
 }
 
 /// A rename moves a file's content: what is now under `new_key` was written
@@ -2938,6 +3760,9 @@ mod tests {
         /// The start time of the process holding each pid (the process
         /// table's `started_at`); a pid absent here has an unknown start.
         started: std::collections::HashMap<u32, i64>,
+        /// How far the replay's clock runs ahead of the host's: the tables'
+        /// ages without sleeping.
+        skew: std::time::Duration,
     }
 
     /// The monitor's own process in the replays.
@@ -2962,7 +3787,12 @@ mod tests {
                 published: true,
                 roots: 1,
                 started: std::collections::HashMap::new(),
+                skew: std::time::Duration::ZERO,
             }
+        }
+
+        fn now(&self) -> std::time::Instant {
+            std::time::Instant::now() + self.skew
         }
 
         /// A watcher starts (`true`) or stops: the roots change.
@@ -2990,7 +3820,7 @@ mod tests {
             name: &ObjectName,
             at_us: u64,
         ) {
-            let now = std::time::Instant::now();
+            let now = self.now();
             match name {
                 ObjectName::Elsewhere => {
                     if let (Some(pid), Some(object)) = (pid, object) {
@@ -3004,6 +3834,15 @@ mod tests {
                         );
                     }
                 }
+                ObjectName::Uncertain(names) => self.accesses.uncertain(
+                    pid,
+                    object,
+                    file_key,
+                    names,
+                    at_us,
+                    now,
+                    &self.access_table,
+                ),
                 name => self.accesses.observe(
                     pid,
                     object,
@@ -3016,12 +3855,14 @@ mod tests {
             }
         }
 
-        /// The handler's `rename_resolved`: the access record files what it
-        /// held, and a refused rename's carried write goes.
+        /// The handler's `resolve_renames`: the access record follows the
+        /// outcome, and the write a rename not shown done carried goes.
         fn resolved(&mut self, outcome: RenameOutcome) {
+            let now = self.now();
             self.accesses
-                .rename_resolved(&outcome, std::time::Instant::now(), &self.access_table);
-            if let (false, Some(carried_ms)) = (outcome.done, outcome.carried_ms) {
+                .rename_resolved(&outcome, now, &self.access_table);
+            let done = outcome.decision == RenameDecision::Done;
+            if let (false, Some(carried_ms)) = (done, outcome.carried_ms) {
                 withdraw_carried_write(&self.writes, &outcome.to, carried_ms, |actor| {
                     *actor == outcome.requester
                 });
@@ -3031,7 +3872,7 @@ mod tests {
         /// One event of `pid` at kernel time `at_us` (Unix microseconds),
         /// through the handler's rules (`l7_etw::handle_fileio_event`).
         fn apply(&mut self, pid: u32, at_us: u64, opcode: u8, payload: &[u8]) {
-            let now = std::time::Instant::now();
+            let now = self.now();
             self.objects.follow_roots(self.roots);
             let at_ms = at_us / 1_000;
             let file_key = file_key(opcode, payload, 8);
@@ -3040,7 +3881,13 @@ mod tests {
             };
             let reading = read_operation(opcode, &action);
             if let (Some((fo, _)), Some(key)) = (reading.object, file_key) {
-                for outcome in self.objects.witness(fo, key) {
+                let table = &self.access_table;
+                let outcomes =
+                    self.objects
+                        .witness(fo, key, at_us, now, |from, key, before_us, at_us| {
+                            holds_file_from_before(table, from, key, before_us, at_us)
+                        });
+                for outcome in outcomes {
                     self.resolved(outcome);
                 }
             }
@@ -3059,7 +3906,7 @@ mod tests {
                         let name = self.objects.released_at(file_object, file_key, at_us);
                         self.note(None, None, file_key, &name, at_us);
                         if opcode == FILEIO_CLOSE {
-                            self.objects.freed(file_object, at_us, now);
+                            self.objects.freed(file_object, at_us);
                         }
                     }
                     FileIoAction::Access { file_object }
@@ -3123,7 +3970,7 @@ mod tests {
                         }
                     }
                     if opcode == FILEIO_CLOSE {
-                        self.objects.freed(file_object, at_us, now);
+                        self.objects.freed(file_object, at_us);
                     }
                 }
                 FileIoAction::Access { file_object }
@@ -3148,8 +3995,14 @@ mod tests {
                     new_path,
                 } => {
                     let attributable = self.attributable(&new_path);
+                    let mut request = if attributable {
+                        ObjectName::Known(new_path.clone())
+                    } else {
+                        ObjectName::Unknown
+                    };
                     if let Some(fo) = file_object {
                         let old = self.objects.name_at(fo, file_key, at_us);
+                        let mut kept = false;
                         if let (Some(key), Some(old)) = (file_key, old.known()) {
                             let carried = attributable
                                 .then(|| {
@@ -3163,7 +4016,7 @@ mod tests {
                                     )
                                 })
                                 .flatten();
-                            self.objects.renamed(
+                            let given_up = self.objects.renamed(
                                 key,
                                 old,
                                 new_path.clone(),
@@ -3174,29 +4027,39 @@ mod tests {
                                 carried,
                                 now,
                             );
-                            self.accesses.rename_asked(
-                                key,
-                                Self::key(old),
-                                attributable.then(|| Self::key(&new_path)),
-                                at_us,
-                                pid,
-                                Some(fo),
-                                now,
-                                &self.access_table,
-                            );
+                            if let Some(given_up) = given_up {
+                                kept = true;
+                                self.accesses.rename_asked(
+                                    key,
+                                    Self::key(old),
+                                    attributable.then(|| Self::key(&new_path)),
+                                    at_us,
+                                    now,
+                                    &self.access_table,
+                                );
+                                for outcome in given_up {
+                                    self.resolved(outcome);
+                                }
+                            }
                         }
                         if let Some(old) = old.known() {
                             self.record(Table::Removals, old, at_ms, pid);
                         }
-                        self.objects
-                            .moved(fo, new_path.clone(), attributable, at_us, now);
+                        match old {
+                            _ if kept => request = old,
+                            ObjectName::Uncertain(mut names) => {
+                                if attributable {
+                                    names.push(Self::key(&new_path));
+                                }
+                                self.objects.renamed_uncertain(fo, at_us, names.clone());
+                                request = ObjectName::Uncertain(names);
+                            }
+                            _ => self
+                                .objects
+                                .moved(fo, new_path.clone(), attributable, at_us, now),
+                        }
                     }
-                    let name = if attributable {
-                        ObjectName::Known(new_path.clone())
-                    } else {
-                        ObjectName::Unknown
-                    };
-                    self.note(Some(pid), reading.object, file_key, &name, at_us);
+                    self.note(Some(pid), reading.object, file_key, &request, at_us);
                     if attributable {
                         self.record(Table::Removals, &new_path, at_ms, pid);
                     }
@@ -3239,6 +4102,13 @@ mod tests {
                 .map(|closer| closer.pid)
         }
 
+        /// Whether an event of `path` at `at_ms` left without a writer is
+        /// unmeasured: the record may lack what it saw of the file then
+        /// (`forgot_at`, the file monitor's `writer_unmeasured`).
+        fn unmeasured(&self, path: &str, at_ms: u64) -> bool {
+            forgot_at(&self.access_table, &Self::key(path), at_ms)
+        }
+
         /// The closer of an event handled at `at_ms` and answered by a
         /// record of `after_ms`, and whether it is measured.
         fn arbitrated(&self, path: &str, at_ms: u64, after_ms: Option<u64>) -> Option<(u32, bool)> {
@@ -3269,11 +4139,11 @@ mod tests {
     /// - the rename carries the temp file's write to the store, at its time,
     ///   so a modify of the store just after the save is the saver's;
     /// - the engine operated on the file through the writer's object, after
-    ///   the writer's handle closed, before the file was named by the
-    ///   rename: the access record still reads it as holding the store
-    ///   through another's object, by the file's key.
+    ///   the writer's handle closed and after the refused move was asked:
+    ///   until the session sees whether a rename took, those operations
+    ///   name no file, and no holder of the store stands measured.
     #[test]
-    fn a_save_by_replace_names_the_saver_and_the_engine_holds_through_its_object() {
+    fn a_save_by_replace_names_the_saver_and_no_holder_stands_measured() {
         const SAVER: u32 = 3544;
         const ENGINE: u32 = 3264;
         const SYSTEM: u32 = 4;
@@ -3390,49 +4260,28 @@ mod tests {
                 .is_some_and(|r| r.actor == SAVER)),
             "neither the engine nor the system process wrote anything"
         );
-        // The engine operated through the saver's object only, after the
-        // saver's handle closed: it holds the store through another's
-        // object. The saver opened it; a process the session never saw is
-        // unseen.
-        assert_eq!(
-            replay.standing(&store, ENGINE, t0 + 18),
-            HolderStanding::AnothersObject
-        );
-        assert_eq!(
-            replay.standing(&store, SAVER, t0 + 18),
-            HolderStanding::OwnObject
-        );
-        assert_eq!(
-            replay.standing(&store, 4321, t0 + 18),
-            HolderStanding::Unseen
-        );
-        // While the engine scanned the temp file (the saver's handle closed
-        // at 5 ms, the object released at 12 ms), the same.
+        // Both renames of the temp file were asked and none shown done:
+        // the refused move is shown refused by `ReplaceFileW`'s object on
+        // the temp file, the replace is undecided. The engine's operations
+        // through the saver's object came after the move was asked: they
+        // name no file and are not taken. So the store's record may lack
+        // operations around the trailing modify: no holder of it stands
+        // measured, no closer is measured, and an event of it left without
+        // a writer is unmeasured. The write record still names the saver.
+        for pid in [ENGINE, SAVER, SYSTEM, 4321] {
+            assert_eq!(
+                replay.standing(&store, pid, t0 + 18),
+                HolderStanding::Forgotten
+            );
+        }
+        assert_eq!(replay.arbitrated(&store, t0 + 18, Some(t0 + 1)), None);
+        assert!(replay.unmeasured(&store, t0 + 18));
+        // On the temp file, the saver's own move object is its own.
         assert_eq!(
             replay.standing(&temp, SAVER, t0 + 7),
-            HolderStanding::Unseen,
-            "the record moved to the store with the file"
-        );
-        // The system process: through the saver's closed object, and through
-        // the stream object the saver's flush used first, which never had a
-        // handle to close. Nothing shows the second as a kernel reference, so
-        // it stays a measured holder, as before.
-        assert_eq!(
-            replay.standing(&store, SYSTEM, t0 + 18),
             HolderStanding::OwnObject
         );
-        assert_eq!(
-            replay.standing(&store, SYSTEM, t0 + 6),
-            HolderStanding::OwnObject
-        );
-        assert_eq!(replay.closer(&store, t0 + 18), Some(SAVER));
-        // The saver's close is the last operation through a handle after its
-        // write: measured. The engine's operations and the system process's
-        // close came through the closed object.
-        assert_eq!(
-            replay.arbitrated(&store, t0 + 18, Some(t0 + 1)),
-            Some((SAVER, true))
-        );
+        assert!(replay.access_table.unsure_drops() > 0);
         assert!(replay.objects.is_empty(), "every object was closed");
     }
 
@@ -4239,8 +5088,10 @@ mod tests {
     }
 
     /// The access record's files: an operation on a key named later waits
-    /// for it, an open is recorded under its path, a rename moves the
-    /// record with the file, and the queue of unnamed operations is bounded.
+    /// for it, an open is recorded under its path, a rename shown done moves
+    /// the record with the file (both names unsure from the request to the
+    /// decision), and the queue of unnamed operations is bounded: a key whose
+    /// operations it dropped reads as unknown, not unseen.
     #[test]
     fn the_access_record_follows_the_file_and_waits_for_its_name() {
         let table = FileAccessTable::new("test_accesses");
@@ -4345,53 +5196,66 @@ mod tests {
             HolderStanding::AnothersObject
         );
         assert_eq!(accesses.path_of(7), Some("c:/s/other"));
-        // A rename through 0x55 moves the requester's objects of the file
-        // (the renaming object among them) at once; the others wait for
-        // the rename to be shown done.
+        // A rename asked 200 ms later moves nothing until it is shown done:
+        // both names are unsure meanwhile, and the key keeps its name.
         accesses.rename_asked(
             7,
             "c:/s/a.tmp".to_string(),
             Some("c:/s/store".to_string()),
-            s + 800,
-            1840,
-            Some(0x55),
+            s + 200_000,
             now,
             &table,
         );
         assert_eq!(
-            standing("c:/s/store", 3264, s + 1_000),
+            standing("c:/s/store", 3264, s + 250_000),
+            HolderStanding::Forgotten
+        );
+        assert_eq!(
+            standing("c:/s/a.tmp", 3264, s + 600),
             HolderStanding::AnothersObject
         );
+        assert_eq!(accesses.path_of(7), Some("c:/s/other"));
         accesses.rename_resolved(
             &RenameOutcome {
                 key: 7,
                 from: "c:/s/a.tmp".to_string(),
                 to: "c:/s/store".to_string(),
-                at_us: s + 800,
+                at_us: s + 200_000,
+                decided_us: s + 300_000,
                 requester: 1840,
                 carried_ms: None,
-                done: true,
+                decision: RenameDecision::Done,
             },
             now,
             &table,
         );
         assert_eq!(accesses.path_of(7), Some("c:/s/store"));
         assert_eq!(
-            standing("c:/s/store", 3264, s + 1_000),
+            standing("c:/s/store", 3264, s + 600),
             HolderStanding::AnothersObject
         );
         assert_eq!(
-            standing("c:/s/a.tmp", 3264, s + 1_000),
-            HolderStanding::Unseen
+            standing("c:/s/a.tmp", 3264, s + 600),
+            HolderStanding::Unseen,
+            "the record moved with the file"
+        );
+        // Around the rename, both names stay unsure.
+        assert_eq!(
+            standing("c:/s/store", 3264, s + 250_000),
+            HolderStanding::Forgotten
         );
         assert_eq!(
-            closer_at(&table, "c:/s/store", at_ms(s + 1_000), None, |_| true)
-                .map(|closer| (closer.pid, closer.at_us)),
-            Some((1840, s))
+            standing("c:/s/a.tmp", 3264, s + 250_000),
+            HolderStanding::Forgotten
         );
+        let closer = closer_at(&table, "c:/s/store", at_ms(s + 250_000), None, |_| true)
+            .expect("the close is in the window");
+        assert_eq!((closer.pid, closer.at_us), (1840, s));
+        assert!(!closer.measured, "the record may lack operations then");
+        assert!(forgot_at(&table, "c:/s/store", at_ms(s + 250_000)));
         // A process the session never saw is unseen.
         assert_eq!(
-            standing("c:/s/store", 4242, s + 1_000),
+            standing("c:/s/store", 4242, s + 600),
             HolderStanding::Unseen
         );
         // The queue of unnamed operations is bounded.
@@ -4406,7 +5270,12 @@ mod tests {
             );
         }
         observe(&mut accesses, None, None, Some(1_000), Some("c:/s/b"), 0);
-        assert_eq!(standing("c:/s/b", 1, s), HolderStanding::Unseen, "evicted");
+        assert_eq!(
+            standing("c:/s/b", 1, s),
+            HolderStanding::Forgotten,
+            "evicted: unknown, not unseen"
+        );
+        assert!(forgot_at(&table, "c:/s/b", at_ms(s)));
         observe(&mut accesses, None, None, Some(1_010), Some("c:/s/c"), 0);
         assert_eq!(standing("c:/s/c", 1, s), HolderStanding::OwnObject, "kept");
     }
@@ -4818,8 +5687,8 @@ mod tests {
     }
 
     /// The kernel can reuse a gone file's key for a new file, which takes
-    /// none of the old file's objects; a rename of the new file moves its
-    /// own objects only, never the gone file's.
+    /// none of the old file's objects; a rename of the new file, once shown
+    /// done, moves its own objects only, never the gone file's.
     #[test]
     fn a_reused_key_does_not_carry_a_gone_files_objects() {
         let table = FileAccessTable::new("test_reuse");
@@ -4881,15 +5750,27 @@ mod tests {
             s + 1_500,
         );
         assert_eq!(table.get("c:/t/new.o").map(|r| r.len()), Some(1));
-        // A rename of the new file through its object: that object takes the
-        // new name at the request; the gone file's stays where it was.
+        // A rename of the new file through its object, shown done: that
+        // object goes to the new name; the gone file's stays where it was.
         accesses.rename_asked(
             9,
             "c:/t/new.o".to_string(),
             Some("c:/t/new.rlib".to_string()),
             s + 2_000,
-            6,
-            Some(0x2),
+            now,
+            &table,
+        );
+        accesses.rename_resolved(
+            &RenameOutcome {
+                key: 9,
+                from: "c:/t/new.o".to_string(),
+                to: "c:/t/new.rlib".to_string(),
+                at_us: s + 2_000,
+                decided_us: s + 2_005,
+                requester: 6,
+                carried_ms: None,
+                decision: RenameDecision::Done,
+            },
             now,
             &table,
         );
@@ -4899,9 +5780,9 @@ mod tests {
             0x2,
             ObjectUse::Use,
             "c:/t/new.rlib",
-            s + 2_001,
+            s + 2_010,
         );
-        assert!(table.get("c:/t/new.o").is_none(), "moved");
+        assert_eq!(table.get("c:/t/new.o").map(|r| r.len()), Some(0), "moved");
         assert_eq!(table.get("c:/t/new.rlib").map(|r| r.len()), Some(1));
         assert_eq!(table.get("c:/t/old.o").map(|r| r.len()), Some(1));
     }
@@ -5019,17 +5900,21 @@ mod tests {
                 .iter()
                 .all(|object| object.users.iter().all(|user| user.pid != SERVICE)));
         }
+        // The rename onto the store is undecided: its record may lack the
+        // temp file's operations since, so no holder stands measured and
+        // the closer (the saver's earlier close of the store) is not
+        // vouched for.
         assert_eq!(
             replay.standing(&store, SAVER, t0 + 620),
-            HolderStanding::OwnObject
+            HolderStanding::Forgotten
         );
         assert_eq!(
             replay.standing(&store, SERVICE, t0 + 620),
-            HolderStanding::Unseen
+            HolderStanding::Forgotten
         );
         assert_eq!(
             replay.arbitrated(&store, t0 + 620, None),
-            Some((SAVER, true))
+            Some((SAVER, false))
         );
         assert!(replay.access_table.get(&Replay::key(&state1)).is_none());
         assert!(replay.access_table.get(&Replay::key(&state2)).is_none());
@@ -5218,7 +6103,8 @@ mod tests {
     /// An object opened on a file no lookup asks about is known as such
     /// until it is freed (FileIo/Close), not at the close of its last handle
     /// (the object still takes operations then); an open at its address, of
-    /// any file, says what the address is now.
+    /// any file, says what the address is now, and a close of the address's
+    /// previous object read after that open ends nothing.
     #[test]
     fn an_object_opened_elsewhere_is_known_until_freed_or_reopened() {
         let now = std::time::Instant::now();
@@ -5233,7 +6119,7 @@ mod tests {
             "after the last handle's close"
         );
         assert_eq!(objects.name_at(FO, Some(KEY), 4), ObjectName::Elsewhere);
-        objects.freed(FO, 5, now);
+        objects.freed(FO, 5);
         assert!(!objects.opened_elsewhere(FO));
         assert_eq!(objects.name_at(FO, Some(KEY), 6), ObjectName::Unknown);
         objects.opened(FO, "C:/elsewhere/c".to_string(), false, 7, now);
@@ -5242,7 +6128,7 @@ mod tests {
         assert_eq!(objects.path(FO), Some("C:/w/d".to_string()));
         // An open older than the close of its address, read after it, is
         // not the object the address holds.
-        objects.freed(FO, 10, now);
+        objects.freed(FO, 10);
         objects.opened(FO, "C:/w/late".to_string(), true, 9, now);
         assert_eq!(objects.path(FO), None);
         assert_eq!(objects.name_at(FO, Some(KEY), 9), ObjectName::Unknown);
@@ -5253,6 +6139,15 @@ mod tests {
         assert!(objects.opened_elsewhere(FO), "the same roots");
         objects.follow_roots(2);
         assert!(!objects.opened_elsewhere(FO), "marked against other roots");
+        // The previous object's close, read after an open elsewhere at its
+        // address, is not that object's.
+        objects.opened(FO, "C:/elsewhere/f".to_string(), false, 20, now);
+        objects.freed(FO, 19);
+        assert!(objects.opened_elsewhere(FO), "the previous object's close");
+        assert_eq!(objects.name_at(FO, Some(KEY), 21), ObjectName::Elsewhere);
+        assert_eq!(objects.name_at(FO, Some(KEY), 19), ObjectName::Unknown);
+        objects.freed(FO, 22);
+        assert!(!objects.opened_elsewhere(FO), "its own close");
         // Bounded like the recorded objects.
         let mut objects = FileObjectPaths::new(10, std::time::Duration::from_secs(120));
         for i in 0..25u64 {
@@ -5260,11 +6155,15 @@ mod tests {
         }
         assert!(objects.elsewhere.len() <= 10);
         assert!(objects.opened_elsewhere(24), "the newest object kept");
-        // So are the closes it keeps to tell a late open.
+        // So are the closes it keeps to tell a late open: the oldest close
+        // goes first, without a pass over the whole table.
         for i in 0..25u64 {
-            objects.freed(i, 1, now);
+            objects.freed(i, 1);
         }
         assert!(objects.freed.len() <= 10);
+        assert!(objects.freed_order.len() <= 10);
+        assert!(objects.freed.contains_key(&24), "the newest close kept");
+        assert!(!objects.freed.contains_key(&0), "the oldest gone");
     }
 
     /// A file's records are allocated for what they hold: most hold one.
@@ -5701,9 +6600,13 @@ mod tests {
             Some(NEW_INSTANCE),
             "the old instance wrote LOG.old, not the new LOG"
         );
+        // The renamed file's close is under its new name; not measured
+        // within the session's delivery slack of the rename's undecided
+        // span, whose operations were not taken (the renaming object's
+        // close among them). The write record names the writer.
         assert_eq!(
             replay.arbitrated(&log_old, event_ms, None),
-            Some((OLD_INSTANCE, true)),
+            Some((OLD_INSTANCE, false)),
             "the renamed file's close is under its new name"
         );
         assert_eq!(
@@ -5723,7 +6626,7 @@ mod tests {
         drop(records);
         assert_eq!(
             replay.standing(&log, OLD_INSTANCE, event_ms),
-            HolderStanding::Unseen
+            HolderStanding::Forgotten
         );
     }
 
@@ -6092,15 +6995,18 @@ mod tests {
         }
         let event_ms = t0 + 300;
         assert_eq!(replay.writer(&temp, event_ms), Some(OTHER));
+        // The rename's span is within the session's slack: the close is
+        // there, not vouched for.
         assert_eq!(
             replay.arbitrated(&temp, event_ms, None),
-            Some((OTHER, true))
+            Some((OTHER, false))
         );
-        assert_eq!(
-            replay.writer(&done, event_ms),
-            Some(SAVER),
-            "the carried write, and no other"
-        );
+        // The open of `out.bin` came after the renamed file's last object
+        // was freed: it cannot show the rename done (the key may be another
+        // file's by then). The rename is given up and its carried write
+        // goes; the close of that object is `out.bin`'s all the same.
+        assert_eq!(replay.writer(&done, event_ms), None);
+        assert!(replay.unmeasured(&done, event_ms));
         assert_eq!(replay.closer(&done, event_ms), Some(SAVER));
     }
 
@@ -6246,7 +7152,7 @@ mod tests {
         assert_eq!(objects.delete_on_close_owner(FO, 300), None);
         // An open read after its own close.
         let mut objects = FileObjectPaths::new(16, std::time::Duration::from_secs(120));
-        objects.freed(FO, 150, now);
+        objects.freed(FO, 150);
         objects.opened(FO, "C:/w/doc".to_string(), true, 100, now);
         objects.deletes_on_close(FO, opener(7), 100);
         assert_eq!(objects.delete_on_close_owner(FO, 300), None);
@@ -6262,27 +7168,35 @@ mod tests {
     }
 
     /// The file-object table's rename rules alone. An object opened before
-    /// a rename of its file, on the old name, through another object:
+    /// a rename of its file, on the old name, the renaming object among
+    /// them:
     /// - an operation it made before the rename names the old name, read
     ///   when it may;
     /// - one made after it names no file while the rename is undecided, the
     ///   new name once an object opened on it after the rename carries the
     ///   file's key, and the old name again once one opened on the old name
-    ///   does (the rename was refused);
+    ///   does (the rename was refused), either only while an object of the
+    ///   file from before the rename is still open (`alive`);
     /// - an object on another name of the file (a hard link), or opened
     ///   after the rename, keeps its name;
-    /// - the renaming object takes the new name at once.
+    /// - a rename out of the watched trees is shown done by an object
+    ///   opened elsewhere on its new name, as Windows compares names.
     #[test]
     fn the_file_object_table_follows_a_rename_once_it_is_shown_done() {
         const K: u64 = 0x9001;
         let now = std::time::Instant::now();
         let known = |path: &str| ObjectName::Known(path.to_string());
+        let key = |path: &str| crate::win_path_normalize::normalize_win_path(path);
+        let alive = |_: &str, _: u64, _: u64, _: u64| true;
         let mut objects = FileObjectPaths::new(64, std::time::Duration::from_secs(120));
         objects.opened(1, r"C:\w\LOG".to_string(), true, 100, now);
         objects.opened(2, r"C:\w\link".to_string(), true, 100, now);
         objects.opened(3, r"C:\w\Log".to_string(), true, 100, now);
         objects.opened(9, r"C:\w\LOG".to_string(), true, 150, now);
-        objects.renamed(
+        for object in [1, 3, 9] {
+            assert!(objects.witness(object, K, 160, now, alive).is_empty());
+        }
+        let given_up = objects.renamed(
             K,
             r"C:\w\LOG",
             r"C:\w\LOG.old".to_string(),
@@ -6293,35 +7207,39 @@ mod tests {
             None,
             now,
         );
-        objects.moved(9, r"C:\w\LOG.old".to_string(), true, 200, now);
-        assert_eq!(objects.name_at(9, Some(K), 201), known(r"C:\w\LOG.old"));
+        assert_eq!(given_up, Some(Vec::new()));
+        let undecided = ObjectName::Uncertain(vec![key(r"C:\w\LOG"), key(r"C:\w\LOG.old")]);
+        assert_eq!(
+            objects.name_at(9, Some(K), 201),
+            undecided,
+            "the renaming object too"
+        );
         assert_eq!(objects.name_at(9, Some(K), 199), known(r"C:\w\LOG"));
         assert_eq!(objects.name_at(1, Some(K), 150), known(r"C:\w\LOG"));
-        assert_eq!(objects.name_at(1, Some(K), 250), ObjectName::Uncertain);
-        assert_eq!(
-            objects.name_at(3, Some(K), 250),
-            ObjectName::Uncertain,
-            "another case"
-        );
+        assert_eq!(objects.name_at(1, Some(K), 250), undecided);
+        assert_eq!(objects.name_at(3, Some(K), 250), undecided, "another case");
         assert_eq!(objects.name_at(2, Some(K), 250), known(r"C:\w\link"));
         // Another key's renames change nothing.
         assert_eq!(objects.name_at(1, Some(0x9002), 250), known(r"C:\w\LOG"));
         // An object opened on the old name after the rename names it, and
         // carrying another key shows nothing.
         objects.opened(4, r"C:\w\LOG".to_string(), true, 300, now);
-        assert!(objects.witness(4, 0x9002).is_empty());
+        assert!(objects.witness(4, 0x9002, 301, now, alive).is_empty());
         assert_eq!(objects.name_at(4, Some(0x9002), 301), known(r"C:\w\LOG"));
         // The renaming object's own operations show nothing.
-        assert!(objects.witness(9, K).is_empty());
+        assert!(objects.witness(9, K, 302, now, alive).is_empty());
         // An object opened on the new name after the rename, carrying the
-        // key: the rename took.
+        // key, while an object of the file from before it is open: the
+        // rename took.
         objects.opened(5, r"C:\w\LOG.old".to_string(), true, 310, now);
-        let outcomes = objects.witness(5, K);
+        let outcomes = objects.witness(5, K, 311, now, alive);
         assert_eq!(outcomes.len(), 1);
-        assert!(outcomes[0].done);
+        assert_eq!(outcomes[0].decision, RenameDecision::Done);
+        assert_eq!((outcomes[0].at_us, outcomes[0].decided_us), (200, 311));
         assert_eq!(outcomes[0].requester, 77);
-        assert!(objects.witness(5, K).is_empty(), "once");
+        assert!(objects.witness(5, K, 312, now, alive).is_empty(), "once");
         assert_eq!(objects.name_at(1, Some(K), 250), known(r"C:\w\LOG.old"));
+        assert_eq!(objects.name_at(9, Some(K), 250), known(r"C:\w\LOG.old"));
         assert_eq!(objects.name_at(1, Some(K), 150), known(r"C:\w\LOG"));
         // A second rename, asked and refused: once an object opened on the
         // old name after it carries the key, the first rename's name holds.
@@ -6337,16 +7255,24 @@ mod tests {
             Some(5),
             now,
         );
-        objects.moved(10, r"C:\w\LOG.older".to_string(), true, 400, now);
-        assert_eq!(objects.name_at(1, Some(K), 450), ObjectName::Uncertain);
+        assert!(matches!(
+            objects.name_at(1, Some(K), 450),
+            ObjectName::Uncertain(_)
+        ));
         objects.opened(6, r"C:\w\LOG.old".to_string(), true, 500, now);
-        let outcomes = objects.witness(6, K);
+        let outcomes = objects.witness(6, K, 501, now, alive);
         assert_eq!(outcomes.len(), 1);
-        assert!(!outcomes[0].done);
+        assert_eq!(outcomes[0].decision, RenameDecision::Refused);
         assert_eq!(outcomes[0].carried_ms, Some(5));
         assert_eq!(objects.name_at(1, Some(K), 450), known(r"C:\w\LOG.old"));
-        // A rename out of the watched trees, shown done: the object names a
-        // file no lookup asks about.
+        assert_eq!(
+            objects.name_at(10, Some(K), 450),
+            known(r"C:\w\LOG.old"),
+            "the renaming object stays"
+        );
+        // A rename out of the watched trees: the glue keeps an object
+        // opened there apart (`attributable` false); one opened on the new
+        // name, spelled as Windows compares names, shows the rename done.
         objects.opened(11, r"C:\w\LOG.old".to_string(), true, 590, now);
         objects.renamed(
             K,
@@ -6359,38 +7285,182 @@ mod tests {
             None,
             now,
         );
-        objects.moved(11, r"C:\elsewhere\x".to_string(), false, 600, now);
-        assert_eq!(objects.name_at(1, Some(K), 650), ObjectName::Uncertain);
-        objects.opened(7, r"C:\elsewhere\x".to_string(), true, 700, now);
-        assert!(objects.witness(7, K).iter().all(|outcome| outcome.done));
+        assert_eq!(
+            objects.name_at(1, Some(K), 650),
+            ObjectName::Uncertain(vec![key(r"C:\w\LOG.old")])
+        );
+        objects.opened(7, r"c:/ELSEWHERE/X".to_string(), false, 700, now);
+        let outcomes = objects.witness(7, K, 701, now, alive);
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].decision, RenameDecision::Done);
         assert_eq!(objects.name_at(1, Some(K), 650), ObjectName::Elsewhere);
-        // The renames of one file are bounded.
+        // The renames of one file are bounded: those shown done go first,
+        // then the oldest undecided, given up.
+        let mut given_up = Vec::new();
         for i in 0..10u64 {
-            objects.renamed(
-                K,
-                r"C:\w\a",
-                format!(r"C:\w\b{i}"),
-                true,
-                1_000 + i,
-                12,
-                80,
-                None,
-                now,
+            given_up.extend(
+                objects
+                    .renamed(
+                        K,
+                        r"C:\w\a",
+                        format!(r"C:\w\b{i}"),
+                        true,
+                        1_000 + i,
+                        12,
+                        80,
+                        None,
+                        now,
+                    )
+                    .expect("kept"),
             );
         }
         assert!(objects
             .renames
             .get(&K)
             .is_some_and(|renames| renames.len() <= RENAMES_PER_KEY));
+        assert_eq!(given_up.len(), 6);
+        assert!(given_up
+            .iter()
+            .all(|outcome| outcome.decision == RenameDecision::Forgotten));
+        // Both names the same file name: nothing to keep.
+        assert_eq!(
+            objects.renamed(
+                K,
+                r"C:\w\c",
+                r"C:\W\C".to_string(),
+                true,
+                2_000,
+                12,
+                80,
+                None,
+                now
+            ),
+            None
+        );
     }
 
-    /// What a rename takes out of the old name's record: the renamed
-    /// file's objects open when it was asked (not those of an earlier file
-    /// at the key, closed before them), the renaming object, and an object
-    /// that carried no key only when its open came before the request and
-    /// every object of the name is of that file (a new file's open at the
-    /// old name, read before the rename, stays). With an owner, only that
-    /// process's objects and the renaming object.
+    /// A witness counts only while an object of the file from before the
+    /// rename is still open: the kernel gives a gone file's key to the next
+    /// file. Without one the rename is given up, and the file's objects from
+    /// before it name no file from the rename on, for as long as they live;
+    /// so they do once the rename is older than the table's TTL.
+    #[test]
+    fn a_rename_no_open_object_can_show_is_given_up() {
+        const K: u64 = 0x9101;
+        let now = std::time::Instant::now();
+        let key = |path: &str| crate::win_path_normalize::normalize_win_path(path);
+        let unsure = ObjectName::Uncertain(vec![key(r"C:\w\LOG"), key(r"C:\w\LOG.old")]);
+        let mut objects = FileObjectPaths::new(64, std::time::Duration::from_secs(120));
+        objects.opened(1, r"C:\w\LOG".to_string(), true, 100, now);
+        assert!(objects
+            .witness(1, K, 110, now, |_, _, _, _| true)
+            .is_empty());
+        objects.renamed(
+            K,
+            r"C:\w\LOG",
+            r"C:\w\LOG.old".to_string(),
+            true,
+            200,
+            2,
+            77,
+            Some(9),
+            now,
+        );
+        objects.opened(5, r"C:\w\LOG.old".to_string(), true, 300, now);
+        let outcomes = objects.witness(5, K, 301, now, |from, key, before_us, at_us| {
+            assert_eq!((from, key, before_us, at_us), (r"c:\w\log", K, 200, 301));
+            false
+        });
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].decision, RenameDecision::Forgotten);
+        assert_eq!(outcomes[0].carried_ms, Some(9));
+        assert!(objects.renames.get(&K).is_none());
+        assert_eq!(objects.name_at(1, Some(K), 250), unsure);
+        assert_eq!(objects.name_at(1, Some(K), 5_000), unsure, "for good");
+        assert_eq!(
+            objects.name_at(1, Some(K), 150),
+            ObjectName::Known(r"C:\w\LOG".to_string())
+        );
+        assert_eq!(
+            objects.name_at(5, Some(K), 302),
+            ObjectName::Known(r"C:\w\LOG.old".to_string()),
+            "opened after the rename"
+        );
+        // Its age: the table's TTL, as the access record's.
+        let mut objects = FileObjectPaths::new(64, std::time::Duration::from_secs(120));
+        objects.opened(1, r"C:\w\LOG".to_string(), true, 100, now);
+        assert!(objects
+            .witness(1, K, 110, now, |_, _, _, _| true)
+            .is_empty());
+        objects.renamed(
+            K,
+            r"C:\w\LOG",
+            r"C:\w\LOG.old".to_string(),
+            true,
+            200,
+            2,
+            77,
+            None,
+            now,
+        );
+        assert!(objects
+            .witness(
+                1,
+                K,
+                300,
+                now + std::time::Duration::from_secs(60),
+                |_, _, _, _| true
+            )
+            .is_empty());
+        let outcomes = objects.witness(
+            1,
+            K,
+            400,
+            now + std::time::Duration::from_secs(121),
+            |_, _, _, _| true,
+        );
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].decision, RenameDecision::Forgotten);
+        assert_eq!(outcomes[0].decided_us, 400);
+        assert_eq!(objects.name_at(1, Some(K), 250), unsure);
+        // An object whose operations carried no key yet may be another
+        // file's: a rename of a file of its name given up leaves it naming
+        // no file either.
+        let mut objects = FileObjectPaths::new(64, std::time::Duration::from_secs(1));
+        objects.opened(1, r"C:\w\LOG".to_string(), true, 100, now);
+        objects.renamed(
+            K,
+            r"C:\w\LOG",
+            r"C:\w\LOG.old".to_string(),
+            true,
+            200,
+            2,
+            77,
+            None,
+            now,
+        );
+        objects.opened(3, r"C:\w\other".to_string(), true, 300, now);
+        assert_eq!(
+            objects
+                .witness(
+                    3,
+                    0x77,
+                    301,
+                    now + std::time::Duration::from_secs(2),
+                    |_, _, _, _| true
+                )
+                .len(),
+            1
+        );
+        assert_eq!(objects.name_at(1, None, 250), unsure);
+    }
+
+    /// What a rename shown done takes out of the old name's record: the
+    /// renamed file's objects open when it was asked (not those of an
+    /// earlier file at the key, closed before them), and an object that
+    /// carried no key only when its open came before the request and every
+    /// object of the name is of that file (a new file's open at the old
+    /// name, read before the rename, stays).
     #[test]
     fn a_rename_takes_the_files_objects_of_its_time_only() {
         const K: u64 = 0x77;
@@ -6423,17 +7493,8 @@ mod tests {
             objects.sort_unstable();
             objects
         };
-        // At the request: the requester's own objects and the renaming
-        // object only.
-        let asked = records
-            .take_file(K, 200, Some(0x60), Some(REQUESTER))
-            .expect("the renaming object");
-        assert_eq!(objects(&asked), vec![0x60]);
-        // Shown done: the rest of the file's objects of that time.
-        let done = records
-            .take_file(K, 200, None, None)
-            .expect("the file's objects");
-        assert_eq!(objects(&done), vec![0x20, 0x30, 0x40]);
+        let done = records.take_file(K, 200).expect("the file's objects");
+        assert_eq!(objects(&done), vec![0x20, 0x30, 0x40, 0x60]);
         assert_eq!(objects(&records), vec![0x10, 0x50]);
         // Another file's object at the name: an object without a key is no
         // longer known to be the renamed file's.
@@ -6443,9 +7504,7 @@ mod tests {
         records.note(&op(5, 0x80, ObjectUse::Open, 105));
         records.note_keyed(&op(5, 0x80, ObjectUse::Use, 106), K + 1);
         records.note(&op(2, 0x40, ObjectUse::Open, 120));
-        let done = records
-            .take_file(K, 200, None, None)
-            .expect("the keyed object");
+        let done = records.take_file(K, 200).expect("the keyed object");
         assert_eq!(objects(&done), vec![0x20]);
         assert_eq!(objects(&records), vec![0x40, 0x80]);
     }
@@ -6532,18 +7591,27 @@ mod tests {
             0,
             "the owner never wrote the target"
         );
+        // While the rename onto it is undecided, the target's record may
+        // lack the operations of the renamed file's objects: its closer is
+        // not measured, and its writer is the write record's.
         assert_eq!(
             replay.arbitrated(&s, event_ms, Some(RV_T0 + 6_001)),
-            Some((OTHER, true))
+            Some((OTHER, false))
         );
-        assert_eq!(replay.standing(&s, OWNER, event_ms), HolderStanding::Unseen);
-        // The owner's write and close after the request name no file.
+        assert_eq!(
+            replay.standing(&s, OWNER, event_ms),
+            HolderStanding::Forgotten
+        );
+        // The owner's write and close after the request name no file, and
+        // the log's events then are unmeasured.
         assert_eq!(owner_after_request(&replay, &j), 0);
         assert_eq!(replay.arbitrated(&j, event_ms, None), None);
+        assert!(replay.unmeasured(&j, event_ms));
 
         // The monitor's probe of the log, after the request, carries its
-        // key: the rename was refused, and what the owner did through its
-        // object since is the log's.
+        // key: the rename was refused. What the owner did through its
+        // object meanwhile is not taken back; what it does after is the
+        // log's.
         for (at_ms, opcode, payload) in [
             (
                 6_200,
@@ -6555,19 +7623,25 @@ mod tests {
                 FILEIO_QUERY_INFO,
                 rec_info(0xffff_9a01_0001_0050, KJ, 5),
             ),
+            (10_000, FILEIO_WRITE, rec_rw(C, KJ, 0x0006_0a00)),
+            (10_030, FILEIO_CLEANUP, rec_simple(C, KJ)),
         ] {
-            replay.apply(MONITOR, (RV_T0 + at_ms) * 1_000, opcode, &payload);
+            let pid = if opcode == FILEIO_CREATE || opcode == FILEIO_QUERY_INFO {
+                MONITOR
+            } else {
+                OWNER
+            };
+            replay.apply(pid, (RV_T0 + at_ms) * 1_000, opcode, &payload);
         }
+        assert_eq!(replay.arbitrated(&j, event_ms, None), None);
         assert_eq!(
-            replay.arbitrated(&j, event_ms, None),
+            replay.arbitrated(&j, RV_T0 + 10_040, None),
             Some((OWNER, true)),
-            "the owner's close, held until the rename was decided"
+            "the owner's close after the refusal"
         );
+        assert_eq!(replay.writer(&j, RV_T0 + 10_040), Some(OWNER));
+        assert_eq!(owner_after_request(&replay, &s), 0);
         assert_eq!(replay.writer(&s, event_ms), Some(OTHER));
-        assert_eq!(
-            replay.arbitrated(&s, event_ms, Some(RV_T0 + 6_001)),
-            Some((OTHER, true))
-        );
 
         // A rename asked out of the watched trees and refused: the owner's
         // object keeps its file.
@@ -6600,8 +7674,8 @@ mod tests {
                     FILEIO_QUERY_INFO,
                     rec_info(0xffff_9a01_0001_0060, KJ, 5),
                 ),
-                (OWNER, 6_100, FILEIO_WRITE, rec_rw(C, KJ, 0x0006_0a00)),
-                (OWNER, 6_130, FILEIO_CLEANUP, rec_simple(C, KJ)),
+                (OWNER, 8_100, FILEIO_WRITE, rec_rw(C, KJ, 0x0006_0a00)),
+                (OWNER, 8_130, FILEIO_CLEANUP, rec_simple(C, KJ)),
             ],
         );
         assert_eq!(
@@ -6610,9 +7684,12 @@ mod tests {
                 .get(&Replay::key(&j))
                 .and_then(|records| records.latest(|_| true).cloned())
                 .map(|r| (r.at_ms, r.actor)),
-            Some((RV_T0 + 6_100, OWNER))
+            Some((RV_T0 + 8_100, OWNER))
         );
-        assert_eq!(replay.arbitrated(&j, event_ms, None), Some((OWNER, true)));
+        assert_eq!(
+            replay.arbitrated(&j, RV_T0 + 8_140, None),
+            Some((OWNER, true))
+        );
     }
 
     /// An operation made before a rename and read after it (another
@@ -6765,7 +7842,8 @@ mod tests {
     /// later rename of its log to `LOG.old`, then a new `LOG` held by
     /// another process, then the owner's close of the renamed log. The
     /// close is not the new `LOG`'s (no measured closer of `LOG`); it is
-    /// `LOG.old`'s, the owner having asked the rename. In an earlier 2.3.5 development
+    /// `LOG.old`'s, the monitor's probe having shown the rename done. In an
+    /// earlier 2.3.5 development
     /// build the delete marked the file, its key stopped moving, and the
     /// owner was the measured closer of the new `LOG`.
     #[test]
@@ -6777,6 +7855,7 @@ mod tests {
         const D: u64 = 0xffff_9a01_0004_0020;
         const RN: u64 = 0xffff_9a01_0004_0030;
         const N: u64 = 0xffff_9a01_0004_0040;
+        const P: u64 = 0xffff_9a01_0004_0050;
         const K: u64 = 0xffff_cf07_a2e5_d010;
         const K2: u64 = 0xffff_cf07_a2e5_d020;
         let dir = r"\Device\HarddiskVolume3\Users\alice\AppData\Local\Google\Chrome\User Data\Default\VideoDecodeStats";
@@ -6806,6 +7885,16 @@ mod tests {
             ),
             (OWNER, 1_002, FILEIO_CLEANUP, rec_simple(RN, K)),
             (OWNER, 1_003, FILEIO_CLOSE, rec_simple(RN, K)),
+            // The monitor's probe of `LOG.old` shows the rename done.
+            (
+                MONITOR,
+                1_500,
+                FILEIO_CREATE,
+                rec_open(P, RV_OPEN, &log_old),
+            ),
+            (MONITOR, 1_501, FILEIO_QUERY_INFO, rec_info(P, K, 5)),
+            (MONITOR, 1_502, FILEIO_CLEANUP, rec_simple(P, K)),
+            (MONITOR, 1_503, FILEIO_CLOSE, rec_simple(P, K)),
             // A new file at the old name, opened and kept open by another
             // process (a mapped write: no FileIo/Write through its object).
             (
@@ -6815,18 +7904,19 @@ mod tests {
                 rec_open(N, RV_OVERWRITE_IF, &log),
             ),
             (NEWCOMER, 2_001, FILEIO_QUERY_INFO, rec_info(N, K2, 5)),
-            // The owner closes the renamed log.
-            (OWNER, 3_500, FILEIO_CLEANUP, rec_simple(C, K)),
+            // The owner closes the renamed log, past the session's slack
+            // of the rename's undecided span.
+            (OWNER, 5_500, FILEIO_CLEANUP, rec_simple(C, K)),
         ];
         let mut replay = Replay::new();
         rv_run(&mut replay, &events);
-        assert_eq!(replay.arbitrated(&log, RV_T0 + 3_520, None), None);
+        assert_eq!(replay.arbitrated(&log, RV_T0 + 5_520, None), None);
         assert_eq!(
-            replay.arbitrated(&log_old, RV_T0 + 3_520, None),
+            replay.arbitrated(&log_old, RV_T0 + 5_520, None),
             Some((OWNER, true))
         );
         assert_eq!(
-            replay.standing(&log, NEWCOMER, RV_T0 + 3_520),
+            replay.standing(&log, NEWCOMER, RV_T0 + 5_520),
             HolderStanding::OwnObject
         );
     }
@@ -6841,6 +7931,7 @@ mod tests {
         const SAVER: u32 = 3544;
         const O1: u64 = 0xffff_9a01_0005_0010;
         const O2: u64 = 0xffff_9a01_0005_0020;
+        const P: u64 = 0xffff_9a01_0005_0030;
         const K: u64 = 0xffff_cf07_a2e5_e010;
         let dir = r"\Device\HarddiskVolume3\Users\alice\AppData\Local\Google\Chrome\User Data";
         let temp = format!(r"{dir}\Local State.tmp");
@@ -6870,17 +7961,22 @@ mod tests {
                 FILEIO_RENAME_PATH,
                 rec_path_op(O2, K, 10, &store),
             ),
-            (SAVER, 5_003, FILEIO_WRITE, rec_rw(O2, K, 0x0006_0a00)),
-            (SAVER, 5_004, FILEIO_CLEANUP, rec_simple(O2, K)),
+            // The monitor's probe of the store shows the rename done.
+            (MONITOR, 5_003, FILEIO_CREATE, rec_open(P, RV_OPEN, &store)),
+            (MONITOR, 5_003, FILEIO_QUERY_INFO, rec_info(P, K, 5)),
+            // The saver writes and closes the store, past the session's
+            // slack of the rename's undecided span.
+            (SAVER, 9_000, FILEIO_WRITE, rec_rw(O2, K, 0x0006_0a00)),
+            (SAVER, 9_001, FILEIO_CLEANUP, rec_simple(O2, K)),
         ];
         let mut replay = Replay::new();
         rv_run(&mut replay, &events);
         assert_eq!(
-            replay.arbitrated(&store, RV_T0 + 5_010, Some(RV_T0 + 5_003)),
+            replay.arbitrated(&store, RV_T0 + 9_010, Some(RV_T0 + 9_000)),
             Some((SAVER, true))
         );
-        assert_eq!(replay.arbitrated(&temp, RV_T0 + 5_010, None), None);
-        assert_eq!(replay.writer(&store, RV_T0 + 5_010), Some(SAVER));
+        assert_eq!(replay.arbitrated(&temp, RV_T0 + 9_010, None), None);
+        assert_eq!(replay.writer(&store, RV_T0 + 9_010), Some(SAVER));
         // The first file's objects stay with its name.
         let records = replay
             .access_table
@@ -6889,11 +7985,12 @@ mod tests {
         assert!(records.objects.iter().all(|object| object.object == O2));
     }
 
-    /// A rename asked and refused carries the renamer's write to the new
-    /// name when asked, and takes it back once an object opened on the old
-    /// name after it carries the file's key: the target's modify then
-    /// names its own writer again. A rename never carries another
-    /// process's write.
+    /// A rename carries the renamer's write to the new name when asked, and
+    /// takes it back unless the rename is shown done: shown refused (an
+    /// object opened on the old name after it carries the file's key while
+    /// an object of the file from before it is open), or given up (no such
+    /// object left). The target's modify then names its own writer again.
+    /// A rename never carries another process's write.
     #[test]
     fn a_refused_rename_takes_back_the_write_it_carried() {
         const SAVER: u32 = 3544;
@@ -6907,10 +8004,10 @@ mod tests {
         let dir = r"\Device\HarddiskVolume3\Users\alice\AppData\Local\Google\Chrome\User Data";
         let temp = format!(r"{dir}\Local State~1.tmp");
         let store = format!(r"{dir}\Local State");
-        let mut replay = Replay::new();
-        rv_run(
-            &mut replay,
-            &[
+        // The saver's own object of the temp file stays open (refused), or
+        // is freed before the probe (given up).
+        for writer_object_open in [true, false] {
+            let mut events = vec![
                 (
                     OTHER,
                     0,
@@ -6928,7 +8025,11 @@ mod tests {
                 ),
                 (SAVER, 11, FILEIO_WRITE, rec_rw(W, K, 0x0006_0a00)),
                 (SAVER, 12, FILEIO_CLEANUP, rec_simple(W, K)),
-                (SAVER, 13, FILEIO_CLOSE, rec_simple(W, K)),
+            ];
+            if !writer_object_open {
+                events.push((SAVER, 13, FILEIO_CLOSE, rec_simple(W, K)));
+            }
+            events.extend([
                 // MoveFileW over the existing store: refused.
                 (SAVER, 20, FILEIO_CREATE, rec_open(MOVE, RV_OPEN, &temp)),
                 (
@@ -6939,29 +8040,40 @@ mod tests {
                 ),
                 (SAVER, 22, FILEIO_CLEANUP, rec_simple(MOVE, K)),
                 (SAVER, 23, FILEIO_CLOSE, rec_simple(MOVE, K)),
-            ],
-        );
-        assert_eq!(
-            replay.writer(&store, RV_T0 + 25),
-            Some(SAVER),
-            "carried when asked"
-        );
-        // The temp file is opened again under its name: the rename did not
-        // take.
-        rv_run(
-            &mut replay,
-            &[
-                (SAVER, 30, FILEIO_CREATE, rec_open(R, RV_OPEN, &temp)),
-                (SAVER, 31, FILEIO_QUERY_INFO, rec_info(R, K, 5)),
-            ],
-        );
-        assert_eq!(replay.writer(&store, RV_T0 + 40), Some(OTHER));
-        assert_eq!(
-            replay.arbitrated(&store, RV_T0 + 40, None),
-            Some((OTHER, true)),
-            "the renaming object came back with the refusal"
-        );
-        assert_eq!(replay.closer(&temp, RV_T0 + 40), Some(SAVER));
+            ]);
+            let mut replay = Replay::new();
+            rv_run(&mut replay, &events);
+            assert_eq!(
+                replay.writer(&store, RV_T0 + 25),
+                Some(SAVER),
+                "carried when asked"
+            );
+            // The temp file is opened again under its name.
+            rv_run(
+                &mut replay,
+                &[
+                    (SAVER, 30, FILEIO_CREATE, rec_open(R, RV_OPEN, &temp)),
+                    (SAVER, 31, FILEIO_QUERY_INFO, rec_info(R, K, 5)),
+                ],
+            );
+            assert_eq!(replay.writer(&store, RV_T0 + 40), Some(OTHER));
+            // Within the session's slack of the rename's span, the store's
+            // closer is not vouched for.
+            assert_eq!(
+                replay.arbitrated(&store, RV_T0 + 40, None),
+                Some((OTHER, false))
+            );
+            assert_eq!(replay.closer(&temp, RV_T0 + 40), Some(SAVER));
+            // Refused, the temp file is told again; given up, its key
+            // names no file from the rename on.
+            assert_eq!(
+                replay
+                    .accesses
+                    .unsure_names(K, (RV_T0 + 40) * 1_000)
+                    .is_some(),
+                !writer_object_open
+            );
+        }
 
         // Another process's write is never carried.
         let mut replay = Replay::new();
@@ -6987,77 +8099,500 @@ mod tests {
         assert_eq!(replay.writer(&store, RV_T0 + 25), None);
     }
 
-    /// The operations held while a rename is undecided are bounded, and
-    /// filed under the old name once the rename is shown refused.
+    /// An operation through an object of a file whose rename is undecided
+    /// is not taken: it is counted, the object's record says it may lack
+    /// operations from then on, and both names read as unknown around it,
+    /// so that no holder of them is named measured over the gap. Once the
+    /// rename is refused the key's operations are filed again; once a
+    /// rename is given up, they are not taken for as long as its mark lasts.
     #[test]
-    fn the_operations_held_for_an_undecided_rename_are_bounded() {
-        let table = FileAccessTable::new("test_parked");
+    fn an_operation_whose_file_cannot_be_told_is_counted_and_leaves_its_files_unknown() {
+        let table = FileAccessTable::new("test_unsure_drops");
         let mut accesses = FileAccesses::new(64, std::time::Duration::from_secs(120));
         let now = std::time::Instant::now();
-        accesses.observe(
-            Some(5),
-            Some((0x10, ObjectUse::Open)),
-            None,
-            Some("c:/w/a".to_string()),
-            10,
-            now,
-            &table,
-        );
-        accesses.observe(
-            Some(5),
-            Some((0x10, ObjectUse::Use)),
-            Some(9),
-            Some("c:/w/a".to_string()),
-            11,
-            now,
-            &table,
-        );
+        let s = 1_000_000_000u64;
+        let at_ms = |at_us: u64| at_us / 1_000;
+        let standing = |path: &str, pid: u32, at_us: u64| {
+            holder_standing(&table, path, pid, at_ms(at_us), |_| true)
+        };
+        let op = |accesses: &mut FileAccesses, kind: ObjectUse, named: Option<&str>, at_us: u64| {
+            accesses.observe(
+                Some(5),
+                Some((0x10, kind)),
+                (kind != ObjectUse::Open).then_some(9),
+                named.map(str::to_string),
+                at_us,
+                now,
+                &table,
+            )
+        };
+        op(&mut accesses, ObjectUse::Open, Some("c:/w/a"), s);
+        op(&mut accesses, ObjectUse::Use, Some("c:/w/a"), s + 100_000);
         accesses.rename_asked(
             9,
             "c:/w/a".to_string(),
             Some("c:/w/b".to_string()),
-            20,
-            6,
-            Some(0x20),
+            s + 500_000,
             now,
             &table,
         );
-        for i in 0..(PARKED_ACCESSES_MAX as u64 + 10) {
-            accesses.observe(
-                Some(5),
-                Some((0x10, ObjectUse::Use)),
-                Some(9),
+        for i in 0..10u64 {
+            op(
+                &mut accesses,
+                ObjectUse::Use,
                 None,
-                30 + i,
-                now,
-                &table,
+                s + 1_000_000 + i * 1_000,
             );
         }
-        assert_eq!(accesses.parked.len(), PARKED_ACCESSES_MAX);
+        assert_eq!(table.unsure_drops(), 10);
         assert_eq!(
-            holder_standing(&table, "c:/w/b", 5, 0, |_| true),
-            HolderStanding::Unseen,
-            "the owner's object did not go with the rename"
+            standing("c:/w/a", 5, s + 100_000),
+            HolderStanding::OwnObject
         );
+        assert_eq!(
+            standing("c:/w/a", 5, s + 1_000_000),
+            HolderStanding::Forgotten
+        );
+        assert_eq!(
+            standing("c:/w/b", 5, s + 1_000_000),
+            HolderStanding::Forgotten
+        );
+        assert!(forgot_at(&table, "c:/w/a", at_ms(s + 1_000_000)));
+        assert!(forgot_at(&table, "c:/w/b", at_ms(s + 1_000_000)));
+        let outcome = |at_us: u64, decided_us: u64, decision| RenameOutcome {
+            key: 9,
+            from: "c:/w/a".to_string(),
+            to: "c:/w/b".to_string(),
+            at_us,
+            decided_us,
+            requester: 6,
+            carried_ms: None,
+            decision,
+        };
         accesses.rename_resolved(
-            &RenameOutcome {
-                key: 9,
-                from: "c:/w/a".to_string(),
-                to: "c:/w/b".to_string(),
-                at_us: 20,
-                requester: 6,
-                carried_ms: None,
-                done: false,
-            },
+            &outcome(s + 500_000, s + 1_500_000, RenameDecision::Refused),
             now,
             &table,
         );
-        assert!(accesses.parked.is_empty());
-        let records = table.get("c:/w/a").expect("the old name's record");
-        let object = records.object(0x10, 40).expect("the owner's object");
+        // Long after: the names are whole again, but the object whose
+        // operations were lost is never read as the holder's own.
+        assert!(!forgot_at(&table, "c:/w/a", at_ms(s + 5_000_000)));
         assert_eq!(
-            object.users[0].last_at_us,
-            Some(30 + PARKED_ACCESSES_MAX as u64 + 9)
+            standing("c:/w/a", 5, s + 5_000_000),
+            HolderStanding::Forgotten
         );
+        assert_eq!(standing("c:/w/b", 5, s + 5_000_000), HolderStanding::Unseen);
+        // Refused: the key's operations are filed again.
+        op(&mut accesses, ObjectUse::Use, None, s + 6_000_000);
+        assert_eq!(table.unsure_drops(), 10);
+        // A rename given up: its key's operations made after it are not
+        // taken.
+        accesses.rename_asked(
+            9,
+            "c:/w/a".to_string(),
+            Some("c:/w/b".to_string()),
+            s + 7_000_000,
+            now,
+            &table,
+        );
+        accesses.rename_resolved(
+            &outcome(s + 7_000_000, s + 7_500_000, RenameDecision::Forgotten),
+            now,
+            &table,
+        );
+        op(&mut accesses, ObjectUse::Use, None, s + 20_000_000);
+        assert_eq!(table.unsure_drops(), 11);
+        assert!(forgot_at(&table, "c:/w/a", at_ms(s + 20_000_000)));
+        assert!(forgot_at(&table, "c:/w/b", at_ms(s + 20_000_000)));
+        // One read late, made before the rename, is filed.
+        op(&mut accesses, ObjectUse::Use, None, s + 6_500_000);
+        assert_eq!(table.unsure_drops(), 11);
+    }
+
+    /// The holder of a file renamed under it, while the rename is
+    /// undecided: its write and its close name no file, and the access
+    /// record reads the new name as unknown around them, so the renamer's
+    /// close is never the measured closer of the holder's modify. Shown
+    /// done later, the rename moves the holder's object, whose operations
+    /// stay lost: still no measured closer. A flood of operations whose
+    /// file cannot be told changes nothing: each is counted and marks its
+    /// own files.
+    #[test]
+    fn a_holder_s_close_after_an_undecided_rename_never_names_the_renamer() {
+        const PREV: u32 = 5120;
+        const NEXT: u32 = 5121;
+        const H3: u32 = 9393;
+        const R3P: u32 = 9394;
+        const C: u64 = 0xffff_9a01_0102_0010;
+        const RN: u64 = 0xffff_9a01_0102_0020;
+        const N: u64 = 0xffff_9a01_0102_0030;
+        const M: u64 = 0xffff_9a01_0102_0040;
+        const O3: u64 = 0xffff_9a01_0102_0050;
+        const R3: u64 = 0xffff_9a01_0102_0060;
+        const K: u64 = 0xffff_cf07_a2e6_b010;
+        const K2: u64 = 0xffff_cf07_a2e6_b020;
+        const K3: u64 = 0xffff_cf07_a2e6_b030;
+        let dir = r"\Device\HarddiskVolume3\Users\alice\AppData\Local\Google\Chrome\User Data\Default\VideoDecodeStats";
+        let log = format!(r"{dir}\LOG");
+        let log_old = format!(r"{dir}\LOG.old");
+        let other = format!(r"{dir}\other.log");
+        let other_old = format!(r"{dir}\other.log.old");
+        let base = vec![
+            (PREV, 0, FILEIO_CREATE, rec_open(C, RV_OVERWRITE_IF, &log)),
+            (PREV, 1, FILEIO_WRITE, rec_rw(C, K, 0x0006_0a00)),
+            (NEXT, 999, FILEIO_CREATE, rec_open(RN, RV_OPEN, &log)),
+            (NEXT, 1_000, FILEIO_RENAME, rec_info(RN, K, 10)),
+            (
+                NEXT,
+                1_000,
+                FILEIO_RENAME_PATH,
+                rec_path_op(RN, K, 10, &log_old),
+            ),
+            (NEXT, 1_001, FILEIO_CLEANUP, rec_simple(RN, K)),
+            (NEXT, 1_002, FILEIO_CLOSE, rec_simple(RN, K)),
+            (
+                NEXT,
+                1_010,
+                FILEIO_CREATE,
+                rec_open(N, RV_OVERWRITE_IF, &log),
+            ),
+            (NEXT, 1_011, FILEIO_WRITE, rec_rw(N, K2, 0x0006_0a00)),
+            // The previous instance writes its log (renamed) and closes it.
+            (PREV, 1_200, FILEIO_WRITE, rec_rw(C, K, 0x0006_0a00)),
+            (PREV, 1_210, FILEIO_CLEANUP, rec_simple(C, K)),
+        ];
+        let event_ms = RV_T0 + 1_250;
+        let witness = vec![
+            (
+                MONITOR,
+                3_000,
+                FILEIO_CREATE,
+                rec_open(M, RV_OPEN, &log_old),
+            ),
+            (MONITOR, 3_001, FILEIO_QUERY_INFO, rec_info(M, K, 5)),
+            (MONITOR, 3_002, FILEIO_CLEANUP, rec_simple(M, K)),
+            (MONITOR, 3_003, FILEIO_CLOSE, rec_simple(M, K)),
+        ];
+
+        // Undecided.
+        let mut replay = Replay::new();
+        rv_run(&mut replay, &base);
+        assert_eq!(replay.writer(&log_old, event_ms), None);
+        assert_eq!(replay.arbitrated(&log_old, event_ms, None), None);
+        assert_eq!(
+            replay.standing(&log_old, PREV, RV_T0 + 1_205),
+            HolderStanding::Forgotten
+        );
+        assert_eq!(
+            replay.standing(&log_old, NEXT, RV_T0 + 1_205),
+            HolderStanding::Forgotten
+        );
+        assert!(forgot_at(
+            &replay.access_table,
+            &Replay::key(&log_old),
+            event_ms
+        ));
+        assert!(forgot_at(
+            &replay.access_table,
+            &Replay::key(&log),
+            event_ms
+        ));
+
+        // Shown done by the monitor's probe.
+        rv_run(&mut replay, &witness);
+        assert_eq!(replay.arbitrated(&log_old, event_ms, None), None);
+        assert_eq!(
+            replay.standing(&log_old, PREV, RV_T0 + 1_205),
+            HolderStanding::Forgotten
+        );
+        assert!(forgot_at(
+            &replay.access_table,
+            &Replay::key(&log_old),
+            event_ms
+        ));
+
+        // The same with another file's undecided rename flooding the record
+        // before the witness.
+        let mut flooded = Replay::new();
+        rv_run(&mut flooded, &base);
+        let flood = vec![
+            (
+                H3,
+                1_300,
+                FILEIO_CREATE,
+                rec_open(O3, RV_OVERWRITE_IF, &other),
+            ),
+            (H3, 1_301, FILEIO_WRITE, rec_rw(O3, K3, 0x0006_0a00)),
+            (R3P, 1_400, FILEIO_CREATE, rec_open(R3, RV_OPEN, &other)),
+            (R3P, 1_401, FILEIO_RENAME, rec_info(R3, K3, 10)),
+            (
+                R3P,
+                1_401,
+                FILEIO_RENAME_PATH,
+                rec_path_op(R3, K3, 10, &other_old),
+            ),
+            (R3P, 1_402, FILEIO_CLEANUP, rec_simple(R3, K3)),
+            (R3P, 1_403, FILEIO_CLOSE, rec_simple(R3, K3)),
+        ];
+        rv_run(&mut flooded, &flood);
+        let drops = flooded.access_table.unsure_drops();
+        for i in 0..5_000u64 {
+            flooded.apply(
+                H3,
+                (RV_T0 + 1_500) * 1_000 + i,
+                FILEIO_QUERY_INFO,
+                &rec_info(O3, K3, 5),
+            );
+        }
+        assert_eq!(flooded.access_table.unsure_drops(), drops + 5_000);
+        rv_run(&mut flooded, &witness);
+        assert_eq!(flooded.arbitrated(&log_old, event_ms, None), None);
+        assert_eq!(
+            flooded.standing(&log_old, PREV, RV_T0 + 1_205),
+            HolderStanding::Forgotten
+        );
+        assert_eq!(
+            flooded.standing(&other_old, H3, RV_T0 + 1_502),
+            HolderStanding::Forgotten
+        );
+    }
+
+    /// A process operating through the requester's object (an inherited
+    /// handle) is never filed under the target of a rename the requester
+    /// asked, refused or not shown: nothing moves at the request. The
+    /// target reads as unknown while the rename is undecided.
+    #[test]
+    fn a_rename_request_moves_no_object_of_another_process() {
+        const REQ: u32 = 7777;
+        const CHILD: u32 = 8888;
+        const W: u32 = 3000;
+        const O: u64 = 0xffff_9a01_0103_0010;
+        const RN: u64 = 0xffff_9a01_0103_0020;
+        const M: u64 = 0xffff_9a01_0103_0030;
+        const W0: u64 = 0xffff_9a01_0103_0040;
+        const KJ: u64 = 0xffff_cf07_a2e6_c010;
+        const KS: u64 = 0xffff_cf07_a2e6_c020;
+        let dir =
+            r"\Device\HarddiskVolume3\Users\alice\AppData\Local\Google\Chrome\User Data\Default";
+        let j = format!(r"{dir}\Local Storage\leveldb\LOG");
+        let s = format!(r"{dir}\Login Data");
+        let events = vec![
+            (MONITOR, 50, FILEIO_CREATE, rec_open(M, RV_OPEN, &s)),
+            (MONITOR, 51, FILEIO_QUERY_INFO, rec_info(M, KS, 5)),
+            (MONITOR, 52, FILEIO_CLEANUP, rec_simple(M, KS)),
+            (MONITOR, 53, FILEIO_CLOSE, rec_simple(M, KS)),
+            (REQ, 100, FILEIO_CREATE, rec_open(O, RV_OPEN, &j)),
+            (REQ, 101, FILEIO_WRITE, rec_rw(O, KJ, 0x0006_0a00)),
+            (CHILD, 200, FILEIO_WRITE, rec_rw(O, KJ, 0x0006_0a00)),
+            (REQ, 5_000, FILEIO_CREATE, rec_open(RN, RV_OPEN, &j)),
+            (REQ, 5_001, FILEIO_RENAME, rec_info(RN, KJ, 10)),
+            (REQ, 5_001, FILEIO_RENAME_PATH, rec_path_op(RN, KJ, 10, &s)),
+            (REQ, 5_002, FILEIO_CLEANUP, rec_simple(RN, KJ)),
+            (REQ, 5_003, FILEIO_CLOSE, rec_simple(RN, KJ)),
+            (CHILD, 6_050, FILEIO_WRITE, rec_rw(O, KJ, 0x0006_0a00)),
+            (W, 6_100, FILEIO_WRITE, rec_rw(W0, KS, 0x0006_0a00)),
+            (CHILD, 6_130, FILEIO_CLEANUP, rec_simple(O, KJ)),
+        ];
+        let mut replay = Replay::new();
+        rv_run(&mut replay, &events);
+        let event_ms = RV_T0 + 6_140;
+        assert_eq!(
+            replay.standing(&s, CHILD, RV_T0 + 6_120),
+            HolderStanding::Forgotten
+        );
+        assert_eq!(replay.arbitrated(&s, event_ms, None), None);
+        assert_eq!(replay.writer(&s, event_ms), None);
+        assert!(forgot_at(&replay.access_table, &Replay::key(&s), event_ms));
+        // Before the request, the child held the requester's file through
+        // a handle of its own.
+        assert_eq!(
+            replay.standing(&j, CHILD, RV_T0 + 200),
+            HolderStanding::OwnObject
+        );
+    }
+
+    /// An object opened before the session belongs to the first process
+    /// seen using it; that being the requester changes nothing: the
+    /// object's later operations through the real owner are filed under no
+    /// name the rename could have given it while the rename is undecided.
+    #[test]
+    fn a_rename_request_moves_no_object_opened_before_the_session() {
+        const REQ: u32 = 7777;
+        const OWNER: u32 = 6120;
+        const O2: u64 = 0xffff_9a01_0104_0010;
+        const RN: u64 = 0xffff_9a01_0104_0020;
+        const M: u64 = 0xffff_9a01_0104_0030;
+        const M2: u64 = 0xffff_9a01_0104_0040;
+        const KJ: u64 = 0xffff_cf07_a2e6_d010;
+        const KS: u64 = 0xffff_cf07_a2e6_d020;
+        let dir =
+            r"\Device\HarddiskVolume3\Users\alice\AppData\Local\Google\Chrome\User Data\Default";
+        let j = format!(r"{dir}\Local Storage\leveldb\LOG");
+        let s = format!(r"{dir}\Login Data");
+        let events = vec![
+            (MONITOR, 4, FILEIO_CREATE, rec_open(M2, RV_OPEN, &j)),
+            (MONITOR, 5, FILEIO_QUERY_INFO, rec_info(M2, KJ, 5)),
+            (MONITOR, 6, FILEIO_CLEANUP, rec_simple(M2, KJ)),
+            (MONITOR, 7, FILEIO_CLOSE, rec_simple(M2, KJ)),
+            (MONITOR, 50, FILEIO_CREATE, rec_open(M, RV_OPEN, &s)),
+            (MONITOR, 51, FILEIO_QUERY_INFO, rec_info(M, KS, 5)),
+            (MONITOR, 52, FILEIO_CLEANUP, rec_simple(M, KS)),
+            (MONITOR, 53, FILEIO_CLOSE, rec_simple(M, KS)),
+            (REQ, 10, FILEIO_QUERY_INFO, rec_info(O2, KJ, 5)),
+            (OWNER, 20, FILEIO_WRITE, rec_rw(O2, KJ, 0x0006_0a00)),
+            (REQ, 5_000, FILEIO_CREATE, rec_open(RN, RV_OPEN, &j)),
+            (REQ, 5_001, FILEIO_RENAME, rec_info(RN, KJ, 10)),
+            (REQ, 5_001, FILEIO_RENAME_PATH, rec_path_op(RN, KJ, 10, &s)),
+            (REQ, 5_002, FILEIO_CLEANUP, rec_simple(RN, KJ)),
+            (REQ, 5_003, FILEIO_CLOSE, rec_simple(RN, KJ)),
+            (OWNER, 6_050, FILEIO_WRITE, rec_rw(O2, KJ, 0x0006_0a00)),
+            (OWNER, 6_130, FILEIO_CLEANUP, rec_simple(O2, KJ)),
+        ];
+        let mut replay = Replay::new();
+        rv_run(&mut replay, &events);
+        let event_ms = RV_T0 + 6_140;
+        assert_eq!(
+            replay.standing(&s, OWNER, RV_T0 + 6_120),
+            HolderStanding::Forgotten
+        );
+        assert_eq!(replay.arbitrated(&s, event_ms, None), None);
+        assert_eq!(
+            replay.standing(&j, OWNER, RV_T0 + 6_120),
+            HolderStanding::Forgotten,
+            "its operations after the request were not taken"
+        );
+        assert_eq!(replay.arbitrated(&j, event_ms, None), None);
+    }
+
+    /// A refused rename whose file's last object closes before anything
+    /// shows it: the kernel gives the freed key to the next file opened at
+    /// the target, whose operation shows nothing. The rename is given up,
+    /// and the old file's holder is filed under neither name.
+    #[test]
+    fn a_reused_key_never_witnesses_a_rename() {
+        const OWNER: u32 = 6120;
+        const REQ: u32 = 7777;
+        const NEWCOMER: u32 = 2092;
+        const C: u64 = 0xffff_9a01_0105_0010;
+        const RN: u64 = 0xffff_9a01_0105_0020;
+        const N: u64 = 0xffff_9a01_0105_0030;
+        const K: u64 = 0xffff_cf07_a2e6_e010;
+        let dir =
+            r"\Device\HarddiskVolume3\Users\alice\AppData\Local\Google\Chrome\User Data\Default";
+        let j = format!(r"{dir}\Local Storage\leveldb\LOG");
+        let s = format!(r"{dir}\Login Data");
+        let events = vec![
+            (OWNER, 0, FILEIO_CREATE, rec_open(C, RV_OVERWRITE_IF, &j)),
+            (OWNER, 1, FILEIO_WRITE, rec_rw(C, K, 0x0006_0a00)),
+            (REQ, 5_000, FILEIO_CREATE, rec_open(RN, RV_OPEN, &j)),
+            (REQ, 5_001, FILEIO_RENAME, rec_info(RN, K, 10)),
+            (REQ, 5_001, FILEIO_RENAME_PATH, rec_path_op(RN, K, 10, &s)),
+            (REQ, 5_002, FILEIO_CLEANUP, rec_simple(RN, K)),
+            (REQ, 5_003, FILEIO_CLOSE, rec_simple(RN, K)),
+            (OWNER, 6_100, FILEIO_WRITE, rec_rw(C, K, 0x0006_0a00)),
+            (OWNER, 6_130, FILEIO_CLEANUP, rec_simple(C, K)),
+            (OWNER, 6_131, FILEIO_CLOSE, rec_simple(C, K)),
+            (NEWCOMER, 7_000, FILEIO_CREATE, rec_open(N, RV_OPEN, &s)),
+            (NEWCOMER, 7_001, FILEIO_QUERY_INFO, rec_info(N, K, 5)),
+        ];
+        let mut replay = Replay::new();
+        rv_run(&mut replay, &events);
+        let event_ms = RV_T0 + 6_140;
+        assert!(replay.objects.renames.get(&K).is_none(), "given up");
+        assert_eq!(
+            replay.standing(&s, OWNER, RV_T0 + 6_120),
+            HolderStanding::Forgotten
+        );
+        assert_eq!(replay.arbitrated(&s, event_ms, None), None);
+        assert_eq!(
+            replay.standing(&j, OWNER, RV_T0 + 6_120),
+            HolderStanding::Forgotten
+        );
+        assert_eq!(replay.writer(&s, event_ms), None);
+        assert!(forgot_at(&replay.access_table, &Replay::key(&s), event_ms));
+        // The newcomer's own object names the store.
+        assert_eq!(
+            replay.standing(&s, NEWCOMER, RV_T0 + 7_001),
+            HolderStanding::OwnObject
+        );
+    }
+
+    /// The two tables give up an undecided rename at the same moment: the
+    /// file-object table at its TTL, the access record by its outcome. The
+    /// holder's later operations through its object from before the rename
+    /// name no file, never the old name, where the next file now is: the
+    /// holder is never the measured closer of that file's modify.
+    #[test]
+    fn an_undecided_rename_given_up_leaves_the_holder_under_no_name() {
+        const PREV: u32 = 5120;
+        const NEXT: u32 = 5121;
+        const C: u64 = 0xffff_9a01_0106_0010;
+        const RN: u64 = 0xffff_9a01_0106_0020;
+        const N: u64 = 0xffff_9a01_0106_0030;
+        const K: u64 = 0xffff_cf07_a2e6_f010;
+        const K2: u64 = 0xffff_cf07_a2e6_f020;
+        let dir = r"\Device\HarddiskVolume3\Users\alice\AppData\Local\Google\Chrome\User Data\Default\VideoDecodeStats";
+        let log = format!(r"{dir}\LOG");
+        let log_old = format!(r"{dir}\LOG.old");
+        let mut replay = Replay::new();
+        let before = vec![
+            (PREV, 0, FILEIO_CREATE, rec_open(C, RV_OVERWRITE_IF, &log)),
+            (PREV, 1, FILEIO_WRITE, rec_rw(C, K, 0x0006_0a00)),
+            (NEXT, 999, FILEIO_CREATE, rec_open(RN, RV_OPEN, &log)),
+            (NEXT, 1_000, FILEIO_RENAME, rec_info(RN, K, 10)),
+            (
+                NEXT,
+                1_000,
+                FILEIO_RENAME_PATH,
+                rec_path_op(RN, K, 10, &log_old),
+            ),
+            (NEXT, 1_001, FILEIO_CLEANUP, rec_simple(RN, K)),
+            (NEXT, 1_002, FILEIO_CLOSE, rec_simple(RN, K)),
+            (
+                NEXT,
+                1_010,
+                FILEIO_CREATE,
+                rec_open(N, RV_OVERWRITE_IF, &log),
+            ),
+            (NEXT, 1_011, FILEIO_WRITE, rec_rw(N, K2, 0x0006_0a00)),
+        ];
+        rv_run(&mut replay, &before);
+        let early = replay.objects.name_at(C, Some(K), (RV_T0 + 1_100) * 1_000);
+        assert!(matches!(early, ObjectName::Uncertain(_)));
+        // Past the file-object table's TTL (120 s in the replay).
+        replay.skew = std::time::Duration::from_secs(200);
+        let after = vec![
+            (NEXT, 43_000, FILEIO_WRITE, rec_rw(N, K2, 0x0006_0a00)),
+            (PREV, 45_100, FILEIO_WRITE, rec_rw(C, K, 0x0006_0a00)),
+        ];
+        rv_run(&mut replay, &after);
+        assert!(replay.objects.renames.get(&K).is_none(), "given up");
+        assert!(matches!(
+            replay.objects.name_at(C, Some(K), (RV_T0 + 45_100) * 1_000),
+            ObjectName::Uncertain(_)
+        ));
+        rv_run(
+            &mut replay,
+            &[(PREV, 45_110, FILEIO_CLEANUP, rec_simple(C, K))],
+        );
+        let event_ms = RV_T0 + 45_150;
+        assert_eq!(
+            replay.standing(&log, PREV, RV_T0 + 45_105),
+            HolderStanding::Forgotten
+        );
+        assert_eq!(
+            replay.arbitrated(&log, event_ms, Some(RV_T0 + 43_000)),
+            None
+        );
+        assert_eq!(replay.writer(&log, event_ms), Some(NEXT));
+        assert_eq!(
+            replay.standing(&log_old, PREV, RV_T0 + 45_105),
+            HolderStanding::Forgotten
+        );
+        assert!(forgot_at(
+            &replay.access_table,
+            &Replay::key(&log),
+            event_ms
+        ));
     }
 }

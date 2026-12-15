@@ -939,6 +939,15 @@ impl FimWatcher {
                                 &fim_event,
                                 crate::l7_etw::is_available(),
                             );
+                            // Without a writer while the kernel session's
+                            // lookup is under way: unmeasured until it ends
+                            // (`process_work_item_with`), and for good if
+                            // the lookup is dropped.
+                            #[cfg(target_os = "windows")]
+                            if attribution_work.is_some() {
+                                fim_event.writer_unmeasured |=
+                                    process_attribution_missing(&fim_event);
+                            }
                             store_clone.insert(fim_event);
                             #[cfg(target_os = "windows")]
                             if let Some(hash_work) = hash_work {
@@ -2387,9 +2396,9 @@ struct DeferredLookups<'a> {
     /// vouches for its close as the one that raised the event, after the
     /// record of the third argument (`l7_etw::file_closer_before`).
     closer: &'a dyn Fn(&str, u64, Option<u64>) -> Option<(Holder, bool)>,
-    /// Whether the session's access record forgot the path around this
-    /// time: its bound dropped the file's objects
-    /// (`l7_etw::file_access_forgot`).
+    /// Whether the session's access record may lack what it saw of the
+    /// path around this time: its bound dropped the file's objects, or it
+    /// is unsure about the file then (`l7_etw::file_access_forgot`).
     forgot: &'a dyn Fn(&str, u64) -> bool,
     /// Up to when the session has delivered every operation
     /// (`l7_etw::delivered_through_ms`).
@@ -2421,8 +2430,30 @@ const FIM_SETTLE_RECHECK_MS: u64 = 1_000;
 /// with what is there ([`settle_writer`]). A holder named the measured
 /// writer before the last attempt is read again then
 /// ([`revise_settled_holder`]).
+///
+/// An event the lookup leaves without a writer is unmeasured when the
+/// session's access record may lack what it saw of the file around the
+/// event (`lookups.forgot`: a rename of it undecided or given up,
+/// operations whose file it could not tell or that it dropped, its bound),
+/// and measured otherwise ([`FimEventStore::settle_unmeasured`]); until the
+/// lookup ends it is unmeasured.
 #[cfg(any(target_os = "windows", test))]
 fn process_work_item_with(
+    store: &FimEventStore,
+    work: FimAttributionWorkItem,
+    lookups: &DeferredLookups<'_>,
+) -> Option<FimAttributionWorkItem> {
+    let (uid, path, event_ms) = (work.uid.clone(), work.path.clone(), work.event_ms);
+    let next = look_up_work_item(store, work, lookups);
+    if next.is_none() {
+        store.settle_unmeasured(&uid, (lookups.forgot)(&path, event_ms));
+    }
+    next
+}
+
+/// One attempt of [`process_work_item_with`].
+#[cfg(any(target_os = "windows", test))]
+fn look_up_work_item(
     store: &FimEventStore,
     mut work: FimAttributionWorkItem,
     lookups: &DeferredLookups<'_>,
@@ -5391,6 +5422,62 @@ mod tests {
             .into_iter()
             .find(|e| e.uid == event.uid)
             .expect("stored")
+    }
+
+    /// An event without a writer is unmeasured while its lookup is under
+    /// way (the watcher marks it so when it queues the lookup, and a lookup
+    /// dropped leaves it so). When the lookup ends without a writer, it
+    /// stays unmeasured if the session's access record may lack what it saw
+    /// of the file around the event (here: an operation whose file it could
+    /// not tell), and reads as measured otherwise. A writer named clears it.
+    #[test]
+    fn a_lookup_that_ends_without_a_writer_settles_whether_it_was_measured() {
+        let run_out = |injected: &Injected, store: &FimEventStore, event: &FimEvent| {
+            let mut work = work_for(event, NotifyAnswer::default());
+            let mut attempts = 0;
+            while let Some(next) = injected.run(store, work) {
+                assert!(after(store, event).writer_unmeasured, "under way");
+                work = next;
+                attempts += 1;
+                assert!(attempts < 16);
+            }
+            after(store, event)
+        };
+        let unmeasured_event = |store: &FimEventStore| {
+            let mut event = attribution_test_event(STORE_PATH, true, FimEventType::Modify);
+            event.writer_unmeasured = true;
+            store.insert(event.clone());
+            event
+        };
+        // The record is unsure about the file around the event.
+        let store = FimEventStore::new();
+        let event = unmeasured_event(&store);
+        let event_ms = event_time_ms(event.timestamp);
+        let mut file = crate::etw_fileio_payload::PathAccesses::for_file(true);
+        file.mark_unsure(event_ms.saturating_mul(1_000), std::time::Instant::now());
+        let injected = Injected::with_accesses(file);
+        let got = run_out(&injected, &store, &event);
+        assert!(got.process_name.is_none());
+        assert!(got.writer_unmeasured);
+        // The record holds the file whole: nobody the session saw wrote it.
+        let store = FimEventStore::new();
+        let event = unmeasured_event(&store);
+        let injected =
+            Injected::with_accesses(crate::etw_fileio_payload::PathAccesses::for_file(true));
+        let got = run_out(&injected, &store, &event);
+        assert!(got.process_name.is_none());
+        assert!(!got.writer_unmeasured);
+        // A record names the writer.
+        let store = FimEventStore::new();
+        let event = unmeasured_event(&store);
+        let injected = Injected::new();
+        injected.record(event_time_ms(event.timestamp) - 23, 1848, "w.exe");
+        assert!(injected
+            .run(&store, work_for(&event, NotifyAnswer::default()))
+            .is_none());
+        let got = after(&store, &event);
+        assert_eq!(got.process_pid, Some(1848));
+        assert!(!got.writer_unmeasured);
     }
 
     /// A record is the measurement: it replaces a guess, and a record
