@@ -94,7 +94,9 @@ pub struct FimEvent {
     /// lookup under way, dropped, never queued, or that found nothing leaves
     /// it so). Not "nobody wrote it": the measurement was missing, and a
     /// consumer should read it as degraded evidence, never as an absent
-    /// writer. Cleared when a writer is named.
+    /// writer. Cleared only when a measured writer is named: a guess
+    /// (`writer_inferred`) leaves it as it was, and a measured writer the
+    /// monitor demotes to a guess sets it.
     /// `#[serde(default)]`: in a named-field encoding an event without the
     /// field reads as measured, as it was graded before.
     #[serde(default)]
@@ -551,6 +553,39 @@ impl FimEventStore {
             .collect()
     }
 
+    /// The event `uid`, and the other events on its file (paths compared as
+    /// `key` folds them) timestamped from its time to `within` after it,
+    /// oldest first. `None` when the store does not hold `uid`. Only the
+    /// events in that span have their path folded.
+    pub fn events_on_path_after(
+        &self,
+        uid: &str,
+        within: ChronoDuration,
+        key: impl Fn(&str) -> String,
+    ) -> Option<(FimEvent, Vec<FimEvent>)> {
+        let event = self.events.get(uid).map(|e| e.value().clone())?;
+        let until = event.timestamp + within;
+        let path_key = key(&event.path);
+        let mut later: Vec<FimEvent> = self
+            .events
+            .iter()
+            .filter(|e| {
+                let other = e.value();
+                other.uid != event.uid
+                    && other.timestamp >= event.timestamp
+                    && other.timestamp <= until
+                    && key(&other.path) == path_key
+            })
+            .map(|e| e.value().clone())
+            .collect();
+        later.sort_by(|a, b| {
+            a.timestamp
+                .cmp(&b.timestamp)
+                .then_with(|| a.uid.cmp(&b.uid))
+        });
+        Some((event, later))
+    }
+
     pub fn get_recent_events_missing_process_attribution(
         &self,
         max_events: usize,
@@ -623,12 +658,15 @@ impl FimEventStore {
             }
 
             // The writer this call filled in is as measured as its source; a
-            // writer already on the event keeps its own provenance. A writer
-            // named is no longer an unmeasured one.
+            // writer already on the event keeps its own provenance. A
+            // measured writer named is no longer an unmeasured one; a guess
+            // leaves the event as unmeasured as it was.
             if !had_writer && (event.process_name.is_some() || event.process_path.is_some()) {
                 event.writer_inferred = inferred;
-                changed |= event.writer_unmeasured;
-                event.writer_unmeasured = false;
+                if !inferred {
+                    changed |= event.writer_unmeasured;
+                    event.writer_unmeasured = false;
+                }
             }
 
             if changed {
@@ -780,7 +818,9 @@ impl FimEventStore {
         event.process_path = path;
         event.process_pid = pid;
         event.writer_inferred = inferred;
-        event.writer_unmeasured = false;
+        if !inferred {
+            event.writer_unmeasured = false;
+        }
         event.last_modified = Utc::now();
         true
     }
@@ -816,11 +856,16 @@ impl FimEventStore {
         {
             return false;
         }
+        let was_measured = !event.writer_inferred && !process_attribution_missing(&event);
         event.process_name = name;
         event.process_path = path;
         event.process_pid = pid;
         event.writer_inferred = !measured;
-        event.writer_unmeasured = false;
+        if measured {
+            event.writer_unmeasured = false;
+        } else if was_measured {
+            event.writer_unmeasured = true;
+        }
         event.last_modified = Utc::now();
         true
     }
@@ -854,7 +899,8 @@ impl FimEventStore {
         event.process_path = path;
         event.process_pid = Some(process_pid).filter(|pid| *pid > 0);
         event.writer_inferred = inferred;
-        event.writer_unmeasured = false;
+        // The measured holder it replaces was the measurement.
+        event.writer_unmeasured = inferred;
         event.last_modified = Utc::now();
         true
     }
@@ -862,7 +908,8 @@ impl FimEventStore {
     /// Keep the event's actor, as a guess: one read from a record older
     /// than the delivery window (the previous write of the path), when the
     /// kernel session forgot the file around the event, so nothing it saw
-    /// vouches for that process or any other. `true` when the event changed.
+    /// vouches for that process or any other. The event is unmeasured again.
+    /// `true` when the event changed.
     pub fn doubt_actor(&self, uid: &str) -> bool {
         let Some(mut event) = self.events.get_mut(uid) else {
             return false;
@@ -871,12 +918,14 @@ impl FimEventStore {
             return false;
         }
         event.writer_inferred = true;
+        event.writer_unmeasured = true;
         event.last_modified = Utc::now();
         true
     }
 
     /// Name a process as the inferred writer of an event that has no writer
-    /// or an inferred one: a guess never replaces a measurement. `true` when
+    /// or an inferred one: a guess never replaces a measurement, and leaves
+    /// the event as unmeasured as it was (`writer_unmeasured`). `true` when
     /// the event changed.
     pub fn infer_writer(
         &self,
@@ -908,7 +957,6 @@ impl FimEventStore {
         event.process_path = path;
         event.process_pid = pid;
         event.writer_inferred = true;
-        event.writer_unmeasured = false;
         event.last_modified = Utc::now();
         true
     }
@@ -2181,6 +2229,58 @@ mod tests {
         assert!(!got.writer_inferred);
         assert!(!store.infer_writer("no-such-uid", Some("x".to_string()), None, 1));
         assert!(!store.infer_writer(&uid, None, None, 5));
+    }
+
+    /// Only a measured writer clears `writer_unmeasured`: a guess named over
+    /// an unmeasured event leaves it unmeasured, and a measured writer
+    /// demoted to a guess makes it unmeasured again. Until 2026-12-15 every
+    /// writer named cleared it, and a guess a reader then set aside left the
+    /// event with no writer, read as measured.
+    #[test]
+    fn only_a_measured_writer_clears_an_unmeasured_event() {
+        let name = |name: &str| Some(name.to_string());
+        let unmeasured = || {
+            let store = FimEventStore::new();
+            let mut event = plain_event(LOCAL_STATE, Utc::now(), true);
+            event.writer_unmeasured = true;
+            let uid = event.uid.clone();
+            store.insert(event);
+            (store, uid)
+        };
+        let got = |store: &FimEventStore| store.get_all_events().remove(0);
+        // Guesses keep it.
+        let (store, uid) = unmeasured();
+        assert!(store.infer_writer(&uid, name("chrome.exe"), None, 16844));
+        assert!(got(&store).writer_inferred && got(&store).writer_unmeasured);
+        assert!(store.settle_holder(&uid, name("other.exe"), None, 7, true));
+        assert!(got(&store).writer_unmeasured);
+        assert!(store.name_closer(&uid, name("closer.exe"), None, 9, false));
+        assert!(got(&store).writer_unmeasured);
+        let (store, uid) = unmeasured();
+        store.update_process_attribution(&uid, name("holder.exe"), None, Some(5), true);
+        assert!(got(&store).writer_inferred && got(&store).writer_unmeasured);
+        // A measurement clears it.
+        let (store, uid) = unmeasured();
+        store.update_process_attribution(&uid, name("w.exe"), None, Some(5), false);
+        assert!(!got(&store).writer_unmeasured);
+        let (store, uid) = unmeasured();
+        assert!(store.infer_writer(&uid, name("chrome.exe"), None, 16844));
+        assert!(store.settle_holder(&uid, name("chrome.exe"), None, 16844, false));
+        assert!(!got(&store).writer_unmeasured);
+        // A measured writer demoted to a guess makes it unmeasured.
+        let (store, uid) = unmeasured();
+        assert!(store.attribute_measured_actor(&uid, "w.exe".to_string(), String::new(), 1848));
+        assert!(!got(&store).writer_unmeasured);
+        assert!(store.doubt_actor(&uid));
+        assert!(got(&store).writer_inferred && got(&store).writer_unmeasured);
+        let (store, uid) = unmeasured();
+        assert!(store.attribute_measured_actor(&uid, "w.exe".to_string(), String::new(), 1848));
+        assert!(store.name_closer(&uid, name("closer.exe"), None, 9, false));
+        assert!(got(&store).writer_unmeasured);
+        let (store, uid) = unmeasured();
+        assert!(store.attribute_measured_actor(&uid, "h.exe".to_string(), String::new(), 77));
+        assert!(store.revise_holder(&uid, 77, name("other.exe"), None, 8, true));
+        assert!(got(&store).writer_unmeasured);
     }
 
     /// `recent_matching` over a 1,000-event store: the newest N of the

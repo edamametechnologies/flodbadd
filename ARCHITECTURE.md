@@ -157,10 +157,12 @@ Each event carries:
 - The process that wrote, deleted or renamed it, its pid (`process_pid`) so a
   consumer can join it to the process-event stream, and two flags that keep an
   unproven writer from reading as a measured one: `writer_inferred` (a guess,
-  such as a process holding the parent directory open, or a directory's creator
-  on Linux) and `writer_unmeasured` (no writer, and the measurement was
-  missing: on macOS the kernel source was not running yet; on Windows every
-  event without a writer, until one is named, since nothing there shows that
+  such as a process holding the parent directory open, a directory's creator
+  on Linux, or on Windows the remover of a file whose delete the file system
+  notified with a modification of it) and `writer_unmeasured` (no measured
+  writer, and the measurement was missing: on macOS the kernel source was not
+  running yet; on Windows every event without a measured writer, a guessed
+  one included, until a measured one is named, since nothing there shows that
   nobody wrote the file)
 
 Attribution is a ladder, tried in order:
@@ -183,7 +185,14 @@ Attribution is a ladder, tried in order:
    When nobody holds the file through an object of its own, the process that
    closed it last is named as a guess. The event reads the ETW tables again
    once the session has delivered everything up to it: a record replaces a
-   guess, a cached name, or an answer read from an older operation.
+   guess, a cached name, or an answer read from an older operation. A
+   sensitive modification still without a writer then, of a file gone when
+   it was handled, whose delete the monitor handled within 2 ms after it with
+   nothing else on the file between, takes the delete's remover from the
+   namespace table as a guess (`infer_remover_of_deleted_file`), only when
+   that delete is the record nearest before both notifications, at most 5 s
+   of kernel time earlier, and its close is the file's measured closer. A
+   guess never clears `writer_unmeasured`: only a measured writer does.
 
 On Windows the ETW tables keep each operation's kernel time, and a lookup
 takes the operation nearest before the event, never a later one. While the

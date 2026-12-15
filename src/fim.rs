@@ -2379,6 +2379,9 @@ struct DeferredLookups<'a> {
     /// The ETW record behind an event of this kind on this path at this
     /// time.
     record: &'a dyn Fn(&str, AttributionKind, u64) -> Option<crate::l7_etw::EtwActor>,
+    /// The delete or rename of the path nearest before this time, when it
+    /// deleted the file (`l7_etw::file_deletion_at`).
+    deletion: &'a dyn Fn(&str, u64) -> Option<crate::l7_etw::EtwActor>,
     /// The session's view of a holder of the path at this time
     /// (`choose_holder`).
     through_anothers_object: &'a dyn Fn(&str, u32, u64) -> Option<bool>,
@@ -2408,6 +2411,33 @@ struct DeferredLookups<'a> {
 /// session has not delivered past it.
 #[cfg(any(target_os = "windows", test))]
 const FIM_SETTLE_RECHECK_MS: u64 = 1_000;
+
+/// How long after a modification the monitor handles the delete that the
+/// file system notified with it, at most ([`infer_remover_of_deleted_file`]).
+/// Both come from the delete of the file, in one directory-change buffer,
+/// and the monitor handles the entries of a buffer one after the other: the
+/// gap is its own handling of the modification, 70 to 78 µs in the three
+/// cases seen on a Windows 10 host. Twenty-five times that, and well below
+/// a scheduler tick (about 15.6 ms), so a gap that holds a wait or a
+/// preemption of the monitor's thread is never taken. It is the monitor's
+/// clock: it says the two notifications were handled together, not when
+/// the file system raised them.
+#[cfg(any(target_os = "windows", test))]
+const DELETE_NOTIFIED_MODIFY_MAX_GAP_US: i64 = 2_000;
+
+/// How long after the kernel time of a delete the monitor handles the
+/// modification notified with it, at most ([`infer_remover_of_deleted_file`]):
+/// the kernel's clock against the monitor's. Handled within the delivery
+/// window (`etw_fileio_payload::RECORD_DELIVERY_WINDOW_MS`), the delete's
+/// close names the writer, measured, by the closer route; the inference is
+/// for a notification handled later than that, behind a burst of others.
+/// Five seconds: the delete's record and its close are then at most 13 s
+/// old at the deferred lookup's last attempt (8 s after the handling), well
+/// within the tables' TTL (30 s). Nothing measured on a Windows host says
+/// how late such a notification is handled under a burst; a notification
+/// handled later stays unmeasured.
+#[cfg(any(target_os = "windows", test))]
+const DELETE_NOTIFIED_MODIFY_MAX_LAG_MS: u64 = 5_000;
 
 /// Looks the item up: `None` when it is done, the item to try again later
 /// otherwise. A record is a measurement: it fills a missing actor, replaces
@@ -2620,12 +2650,114 @@ fn name_closer(
         (None, Answered::Record(_)) if (lookups.forgot)(&work.path, work.event_ms) => {
             store.doubt_actor(&work.uid);
         }
-        (None, _) => {
-            if let Some(holder) = first {
+        (None, _) => match first {
+            Some(holder) => {
                 store.infer_writer(&work.uid, holder.name, holder.path, holder.pid);
             }
-        }
+            None => infer_remover_of_deleted_file(store, work, lookups),
+        },
     }
+}
+
+/// A modification the file system notified with a delete of the file, that
+/// nothing names a writer of: its remover is named as a guess
+/// (`writer_inferred`, as the Linux sensor names a directory's creator),
+/// never as a measured writer, and the event stays unmeasured. Deleting a
+/// file can raise a modification of it right before its removal, with no
+/// write: a browser deleting a table file of a store it compacted does.
+/// All of these hold, or nothing is named:
+///
+/// - the event is a modification without a writer, unmeasured, of a file
+///   already gone when it was handled (no size). A creation is never raised
+///   by a delete, so it is not taken;
+/// - the next event on the file is its delete (not a rename of it away),
+///   handled at most [`DELETE_NOTIFIED_MODIFY_MAX_GAP_US`] after it, and
+///   nothing else on the file comes before it or within that gap after it
+///   (a name taken again at once, as by a replace);
+/// - the namespace operation nearest before each of the two was handled is
+///   the same delete of the file (`l7_etw::file_deletion_at`): a delete
+///   through an object or by name, or the close of an object opened to
+///   delete its file. A rename request (at either name, refused ones
+///   included) or an open to delete on close is not one. Its process was
+///   known to the session (an image, as the session read it at the
+///   operation), and the delete event names no other measured remover;
+/// - the modification was handled at most
+///   [`DELETE_NOTIFIED_MODIFY_MAX_LAG_MS`] after the delete's kernel time;
+/// - the session's access record holds the file around the modification's
+///   handling and around the delete: it gave up on nothing of it then
+///   (`forgot`). Where it did, it may have dropped another process's
+///   operations on purpose, and a guess would cover them;
+/// - at the delete's kernel time, the close that raised the notifications
+///   is the remover's, vouched for (`closer`, measured): no other process
+///   closed the file within the delivery window before it, and nobody
+///   operated on the file through a handle after it.
+///
+/// The remover did not write the file to anyone's knowledge: a reader takes
+/// the guess only where it explains the event as the file's own
+/// application's access.
+#[cfg(any(target_os = "windows", test))]
+fn infer_remover_of_deleted_file(
+    store: &FimEventStore,
+    work: &FimAttributionWorkItem,
+    lookups: &DeferredLookups<'_>,
+) {
+    if work.kind != AttributionKind::Writer {
+        return;
+    }
+    let gap = chrono::Duration::microseconds(DELETE_NOTIFIED_MODIFY_MAX_GAP_US);
+    let Some((event, later)) = store.events_on_path_after(&work.uid, gap + gap, |path| {
+        crate::win_path_normalize::normalize_win_path(path)
+    }) else {
+        return;
+    };
+    if event.event_type != FimEventType::Modify
+        || !process_attribution_missing(&event)
+        || event.writer_inferred
+        || !event.writer_unmeasured
+        || event.size.is_some()
+    {
+        return;
+    }
+    let [delete] = later.as_slice() else {
+        return;
+    };
+    if delete.event_type != FimEventType::Delete || delete.timestamp - event.timestamp > gap {
+        return;
+    }
+    let Some(deletion) = (lookups.deletion)(&work.path, work.event_ms) else {
+        return;
+    };
+    let delete_ms = event_time_ms(delete.timestamp);
+    let same = (lookups.deletion)(&work.path, delete_ms).is_some_and(|at_delete| {
+        at_delete.pid == deletion.pid && at_delete.at_ms == deletion.at_ms
+    });
+    if !same || deletion.pid == 0 || deletion.process_path.is_empty() {
+        return;
+    }
+    if work.event_ms.saturating_sub(deletion.at_ms) > DELETE_NOTIFIED_MODIFY_MAX_LAG_MS {
+        return;
+    }
+    if (lookups.forgot)(&work.path, work.event_ms) || (lookups.forgot)(&work.path, deletion.at_ms) {
+        return;
+    }
+    if !matches!(
+        (lookups.closer)(&work.path, deletion.at_ms, None),
+        Some((closer, true)) if closer.pid == deletion.pid
+    ) {
+        return;
+    }
+    if !process_attribution_missing(delete)
+        && !delete.writer_inferred
+        && delete.process_pid != Some(deletion.pid)
+    {
+        return;
+    }
+    store.infer_writer(
+        &work.uid,
+        Some(deletion.process_name),
+        Some(deletion.process_path),
+        deletion.pid,
+    );
 }
 
 /// At the last attempt, the holder named the measured writer at an earlier
@@ -2715,6 +2847,7 @@ fn process_fim_attribution_work_item(
         work,
         &DeferredLookups {
             record: &record,
+            deletion: &crate::l7_etw::file_deletion_at,
             through_anothers_object: &through_anothers_object,
             closer: &closer,
             forgot: &forgot,
@@ -5282,6 +5415,9 @@ mod tests {
         removals: std::cell::RefCell<
             crate::etw_fileio_payload::PathActorRecords<crate::l7_etw::EtwActor>,
         >,
+        /// The kernel times of the records in `removals` that are renames,
+        /// not deletes.
+        renamed_at: std::cell::RefCell<Vec<u64>>,
         /// The holders the session saw operate only through another's object.
         through_anothers: std::cell::RefCell<Vec<u32>>,
         /// The closer, and whether the session vouches for it.
@@ -5305,6 +5441,7 @@ mod tests {
             Self {
                 records: std::cell::RefCell::new(Default::default()),
                 removals: std::cell::RefCell::new(Default::default()),
+                renamed_at: std::cell::RefCell::new(Vec::new()),
                 through_anothers: std::cell::RefCell::new(vec![3264]),
                 closer: None,
                 accesses: None,
@@ -5345,6 +5482,11 @@ mod tests {
                     .borrow()
                     .explaining(event_ms, |_| true)
                     .map(|r| r.actor.clone())
+            };
+            let deletion = |_: &str, event_ms: u64| {
+                let removals = self.removals.borrow();
+                let nearest = removals.explaining(event_ms, |_| true)?;
+                (!self.renamed_at.borrow().contains(&nearest.at_ms)).then(|| nearest.actor.clone())
             };
             let through_anothers_object = |_: &str, pid: u32, at_ms: u64| {
                 self.asked_at.borrow_mut().push(at_ms);
@@ -5390,6 +5532,7 @@ mod tests {
                 work,
                 &DeferredLookups {
                     record: &record,
+                    deletion: &deletion,
                     through_anothers_object: &through_anothers_object,
                     closer: &closer,
                     forgot: &forgot,
@@ -5423,13 +5566,17 @@ mod tests {
             .expect("stored")
     }
 
-    /// Runs `event`'s deferred lookup to its end; the event stays
-    /// unmeasured while it is under way.
+    /// Runs `event`'s deferred lookup to its end; while it is under way the
+    /// event is unmeasured unless a writer was named.
     fn run_out(injected: &Injected, store: &FimEventStore, event: &FimEvent) -> FimEvent {
         let mut work = work_for(event, NotifyAnswer::default());
         let mut attempts = 0;
         while let Some(next) = injected.run(store, work) {
-            assert!(after(store, event).writer_unmeasured, "under way");
+            let now = after(store, event);
+            assert!(
+                now.writer_unmeasured || !process_attribution_missing(&now),
+                "under way"
+            );
             work = next;
             attempts += 1;
             assert!(attempts < 16);
@@ -5488,36 +5635,402 @@ mod tests {
         assert!(!got.writer_unmeasured);
     }
 
-    /// A browser deletes a table file of an extension's store it compacted:
-    /// the file system notifies a modification and the delete together
-    /// (about 70 µs apart), on the path the watch root spells with a forward
-    /// slash. The session has the delete's remover and no write of the
-    /// file, no holder (the file is gone), and no closer (the notification
-    /// handled more than the delivery window after the delete's close, or
-    /// a close the record does not hold). The delete names its remover,
-    /// measured; the modification leaves the monitor without a writer and
-    /// unmeasured, never as measured with nobody, which a detector grades as
-    /// an unknown process writing a credential store.
+    const BROWSER: u32 = 12_652;
+    /// A table file of an extension's store in a browser profile, as the
+    /// watch root spells it (a forward slash in `AppData/Local`).
+    const TABLE_FILE: &str = r"C:\Users\alice\AppData/Local\Google\Chrome\User Data\Default\Local Extension Settings\abcdefghijklmnopabcdefghijklmnop\000123.ldb";
+
+    /// An event the Windows watcher inserted without a writer at `at`:
+    /// unmeasured, its size as read when it was handled.
+    fn unmeasured_at(
+        store: &FimEventStore,
+        path: &str,
+        event_type: FimEventType,
+        at: DateTime<Utc>,
+        size: Option<u64>,
+    ) -> FimEvent {
+        let mut event = attribution_test_event(path, true, event_type);
+        event.timestamp = at;
+        event.last_modified = at;
+        event.uid = FimEvent::compute_uid(path, &event_type, &at);
+        event.size = size;
+        event.writer_unmeasured = true;
+        store.insert(event.clone());
+        event
+    }
+
+    /// The compaction shape on a Windows 10 host: a browser deletes a table
+    /// file of a store it compacted, and the file system notifies a
+    /// modification of the file (the file already gone when it is handled)
+    /// and its delete 70 µs later. The session holds the delete (its kernel
+    /// record and the browser's close of the file), and no write of the
+    /// file and no holder. By default the two notifications are handled
+    /// behind a burst, 2.5 s after the delete: past the closer's window, so
+    /// the close does not answer the modification by itself.
+    struct Compaction {
+        store: FimEventStore,
+        injected: Injected,
+        modify: FimEvent,
+        delete: FimEvent,
+        /// The kernel time of the delete (Unix milliseconds).
+        deleted_ms: u64,
+    }
+
+    /// What varies around the compaction shape.
+    struct Shape {
+        /// From the modification's handling to the delete's.
+        gap_us: i64,
+        first: FimEventType,
+        then: FimEventType,
+        /// From the delete's kernel time to the modification's handling.
+        lag_ms: u64,
+        /// The browser's close of the file is in the session's record.
+        closed: bool,
+        /// Another process closed the file this long before the delete.
+        other_close_before_ms: Option<u64>,
+    }
+
+    impl Default for Shape {
+        fn default() -> Self {
+            Self {
+                gap_us: 70,
+                first: FimEventType::Modify,
+                then: FimEventType::Delete,
+                lag_ms: 2_500,
+                closed: true,
+                other_close_before_ms: None,
+            }
+        }
+    }
+
+    /// One object of the file, opened by `pid` and closed at `closed_us`
+    /// (its last handle), for the access record.
+    fn closed_object(
+        file: &mut crate::etw_fileio_payload::PathAccesses,
+        pid: u32,
+        object: u64,
+        closed_us: u64,
+    ) {
+        use crate::etw_fileio_payload::{FileOperation, ObjectUse};
+        for (kind, at_us) in [
+            (ObjectUse::Open, closed_us - 2_000),
+            (ObjectUse::Use, closed_us - 100),
+            (ObjectUse::Cleanup, closed_us),
+        ] {
+            file.note(&FileOperation {
+                pid,
+                object,
+                kind,
+                at_us,
+                recorded_at: std::time::Instant::now(),
+            });
+        }
+    }
+
+    impl Compaction {
+        fn new() -> Self {
+            Self::with(Shape::default())
+        }
+
+        fn with(shape: Shape) -> Self {
+            Self::shaped(shape, |_, _| {})
+        }
+
+        /// `adjust` changes the access record before the lookups read it,
+        /// given the delete's kernel time.
+        fn shaped(
+            shape: Shape,
+            adjust: impl FnOnce(&mut crate::etw_fileio_payload::PathAccesses, u64),
+        ) -> Self {
+            let store = FimEventStore::new();
+            let t0 = Utc::now() - chrono::Duration::seconds(10);
+            let modify = unmeasured_at(&store, TABLE_FILE, shape.first, t0, None);
+            let delete = unmeasured_at(
+                &store,
+                TABLE_FILE,
+                shape.then,
+                t0 + chrono::Duration::microseconds(shape.gap_us),
+                None,
+            );
+            let deleted_ms = event_time_ms(t0) - shape.lag_ms;
+            let deleted_us = deleted_ms * 1_000;
+            let mut file = crate::etw_fileio_payload::PathAccesses::for_file(true);
+            if shape.closed {
+                closed_object(&mut file, BROWSER, 0xd0, deleted_us + 100);
+            }
+            if let Some(before_ms) = shape.other_close_before_ms {
+                closed_object(&mut file, 4_242, 0xa0, deleted_us - before_ms * 1_000);
+            }
+            adjust(&mut file, deleted_ms);
+            let injected = Injected::with_accesses(file);
+            injected
+                .removals
+                .borrow_mut()
+                .push(deleted_ms, actor(BROWSER, "chrome.exe", deleted_ms));
+            Self {
+                store,
+                injected,
+                modify,
+                delete,
+                deleted_ms,
+            }
+        }
+
+        fn modify_after_lookup(&self) -> FimEvent {
+            run_out(&self.injected, &self.store, &self.modify)
+        }
+    }
+
+    fn assert_unmeasured(event: &FimEvent, case: &str) {
+        assert!(process_attribution_missing(event), "{case}: no writer");
+        assert!(!event.writer_inferred, "{case}: no guess");
+        assert!(event.writer_unmeasured, "{case}: unmeasured");
+    }
+
+    /// The modification is named after the delete's remover, as a guess
+    /// (`writer_inferred`), whichever lookup runs first, and stays
+    /// unmeasured: a guess is no measurement. The delete keeps its measured
+    /// remover. The remover is named whoever it is: a reader keeps the guess
+    /// only where it explains the write as the file's own application's.
     #[test]
-    fn a_modification_notified_with_a_delete_leaves_its_writer_unmeasured() {
-        const BROWSER: u32 = 12_652;
-        let path = r"C:\Users\alice\AppData/Local\Google\Chrome\User Data\Default\Local Extension Settings\abcdefghijklmnopabcdefghijklmnop\000123.ldb";
-        let store = FimEventStore::new();
-        let modify = unmeasured_event(&store, path, FimEventType::Modify);
-        let delete = unmeasured_event(&store, path, FimEventType::Delete);
-        let injected = Injected::new();
-        injected.removals.borrow_mut().push(
-            event_time_ms(delete.timestamp),
-            actor(BROWSER, "chrome.exe", event_time_ms(delete.timestamp)),
-        );
-        let got = run_out(&injected, &store, &delete);
+    fn a_modification_notified_with_a_delete_names_its_remover_as_a_guess() {
+        // The delete's lookup first.
+        let case = Compaction::new();
+        let delete = run_out(&case.injected, &case.store, &case.delete);
+        assert_eq!(delete.process_pid, Some(BROWSER));
+        assert!(!delete.writer_inferred);
+        assert!(!delete.writer_unmeasured);
+        let got = case.modify_after_lookup();
+        assert_eq!(got.process_pid, Some(BROWSER));
+        assert_eq!(got.process_name.as_deref(), Some("chrome.exe"));
+        assert!(got.writer_inferred);
+        assert!(got.writer_unmeasured);
+        // The modification's first: the kernel record answers, not the
+        // delete event.
+        let case = Compaction::new();
+        let got = case.modify_after_lookup();
+        assert_eq!(got.process_pid, Some(BROWSER));
+        assert!(got.writer_inferred);
+        assert!(got.writer_unmeasured);
+        // At the bounds: the notifications' gap, and how late the
+        // modification is handled after the delete.
+        for shape in [
+            Shape {
+                gap_us: DELETE_NOTIFIED_MODIFY_MAX_GAP_US,
+                ..Shape::default()
+            },
+            Shape {
+                lag_ms: DELETE_NOTIFIED_MODIFY_MAX_LAG_MS,
+                ..Shape::default()
+            },
+        ] {
+            assert!(
+                Compaction::with(shape)
+                    .modify_after_lookup()
+                    .writer_inferred
+            );
+        }
+    }
+
+    /// Handled within the delivery window, the modification is answered by
+    /// the close of the file nearest before it: the remover's, measured, by
+    /// the closer route. The inference is not reached.
+    #[test]
+    fn a_modification_handled_with_its_delete_in_time_is_its_closers() {
+        let case = Compaction::with(Shape {
+            lag_ms: 3,
+            ..Shape::default()
+        });
+        let got = case.modify_after_lookup();
         assert_eq!(got.process_pid, Some(BROWSER));
         assert!(!got.writer_inferred);
         assert!(!got.writer_unmeasured);
-        let got = run_out(&injected, &store, &modify);
-        assert!(process_attribution_missing(&got));
+    }
+
+    /// Outside that shape nothing is named and the modification stays
+    /// unmeasured.
+    #[test]
+    fn no_remover_is_named_outside_the_delete_shape() {
+        let unmeasured = |shape: Shape, case: &str| {
+            assert_unmeasured(&Compaction::with(shape).modify_after_lookup(), case);
+        };
+        // The file renamed away, not deleted.
+        unmeasured(
+            Shape {
+                then: FimEventType::Rename,
+                ..Shape::default()
+            },
+            "renamed away",
+        );
+        // The delete handled more than the bound after the modification.
+        unmeasured(
+            Shape {
+                gap_us: DELETE_NOTIFIED_MODIFY_MAX_GAP_US + 500,
+                ..Shape::default()
+            },
+            "past the gap",
+        );
+        // The modification handled more than the bound after the delete's
+        // kernel time.
+        unmeasured(
+            Shape {
+                lag_ms: DELETE_NOTIFIED_MODIFY_MAX_LAG_MS + 1,
+                ..Shape::default()
+            },
+            "past the lag",
+        );
+        // A creation is not raised by a delete.
+        unmeasured(
+            Shape {
+                first: FimEventType::Create,
+                ..Shape::default()
+            },
+            "a creation",
+        );
+        // The remover's close is not in the session's record.
+        unmeasured(
+            Shape {
+                closed: false,
+                ..Shape::default()
+            },
+            "no close",
+        );
+        // Another process closed the file within the second before the
+        // delete: whose close raised the modification is not told.
+        unmeasured(
+            Shape {
+                other_close_before_ms: Some(300),
+                ..Shape::default()
+            },
+            "another closer",
+        );
+        // The remover's close is not in the record and another process's
+        // is, alone: the measured closer at the delete is not the remover.
+        unmeasured(
+            Shape {
+                closed: false,
+                other_close_before_ms: Some(300),
+                ..Shape::default()
+            },
+            "another process's close is the one at the delete",
+        );
+        // Another event of the file between them.
+        let case = Compaction::new();
+        unmeasured_at(
+            &case.store,
+            TABLE_FILE,
+            FimEventType::Modify,
+            case.modify.timestamp + chrono::Duration::microseconds(30),
+            None,
+        );
+        assert_unmeasured(&case.modify_after_lookup(), "an event between");
+        // The name taken again right after the delete (a replace).
+        let case = Compaction::new();
+        unmeasured_at(
+            &case.store,
+            TABLE_FILE,
+            FimEventType::Rename,
+            case.delete.timestamp + chrono::Duration::microseconds(40),
+            None,
+        );
+        assert_unmeasured(&case.modify_after_lookup(), "a replace");
+        // The file still there when the modification was handled.
+        let case = Compaction::new();
+        let mut sized = case.modify.clone();
+        sized.size = Some(4_096);
+        case.store.insert(sized);
+        assert_unmeasured(&case.modify_after_lookup(), "still there");
+        // The access record unsure about the file around the
+        // modification's handling, or around the delete.
+        let case = Compaction::shaped(Shape::default(), |file, deleted_ms| {
+            let handled_ms = deleted_ms + Shape::default().lag_ms;
+            file.mark_unsure(handled_ms * 1_000, std::time::Instant::now());
+        });
+        assert_unmeasured(&case.modify_after_lookup(), "unsure at the handling");
+        let case = Compaction::shaped(Shape::default(), |file, deleted_ms| {
+            file.mark_unsure(deleted_ms * 1_000 - 200_000, std::time::Instant::now());
+        });
+        assert_unmeasured(&case.modify_after_lookup(), "unsure at the delete");
+        // A rename of the path is the namespace operation nearest before
+        // the notifications: a request, at either name, refused ones
+        // included.
+        let case = Compaction::new();
+        let renamed_ms = case.deleted_ms + 1;
+        case.injected
+            .removals
+            .borrow_mut()
+            .push(renamed_ms, actor(BROWSER, "chrome.exe", renamed_ms));
+        case.injected.renamed_at.borrow_mut().push(renamed_ms);
+        assert_unmeasured(&case.modify_after_lookup(), "a rename nearer");
+        // Only a rename, no delete, in the namespace table.
+        let case = Compaction::new();
+        case.injected.renamed_at.borrow_mut().push(case.deleted_ms);
+        assert_unmeasured(&case.modify_after_lookup(), "a rename only");
+        // Another delete of the path, read for the delete's handling and not
+        // for the modification's (a lookup takes a record up to the session's
+        // slack after the event): the two notifications are not explained by
+        // the same delete.
+        let case = Compaction::with(Shape {
+            gap_us: 1_500,
+            ..Shape::default()
+        });
+        let between_ms = event_time_ms(case.modify.timestamp)
+            + crate::etw_fileio_payload::EVENT_TIME_SLACK_MS
+            + 1;
+        case.injected
+            .removals
+            .borrow_mut()
+            .push(between_ms, actor(4_242, "other.exe", between_ms));
+        assert_unmeasured(
+            &case.modify_after_lookup(),
+            "another delete between the two",
+        );
+        // A remover the session did not know (no image).
+        let case = Compaction::new();
+        let unknown_ms = case.deleted_ms + 1;
+        case.injected.removals.borrow_mut().push(
+            unknown_ms,
+            crate::l7_etw::EtwActor {
+                pid: 7_777,
+                process_name: "pid-7777".to_string(),
+                process_path: String::new(),
+                at_ms: unknown_ms,
+            },
+        );
+        assert_unmeasured(&case.modify_after_lookup(), "an unknown remover");
+        // The delete measured to another process.
+        let case = Compaction::new();
+        let mut named = case.delete.clone();
+        named.process_name = Some("other.exe".to_string());
+        named.process_pid = Some(999);
+        named.writer_unmeasured = false;
+        case.store.insert(named);
+        assert_unmeasured(&case.modify_after_lookup(), "another remover");
+        // No delete in the kernel record.
+        let store = FimEventStore::new();
+        let t0 = Utc::now() - chrono::Duration::seconds(10);
+        let modify = unmeasured_at(&store, TABLE_FILE, FimEventType::Modify, t0, None);
+        unmeasured_at(
+            &store,
+            TABLE_FILE,
+            FimEventType::Delete,
+            t0 + chrono::Duration::microseconds(70),
+            None,
+        );
+        assert_unmeasured(&run_out(&Injected::new(), &store, &modify), "no record");
+    }
+
+    /// A measured writer of the modification is never replaced by the
+    /// remover.
+    #[test]
+    fn a_measured_writer_is_never_replaced_by_the_remover() {
+        let case = Compaction::new();
+        case.injected
+            .record(event_time_ms(case.modify.timestamp) - 23, 1_848, "w.exe");
+        let got = case.modify_after_lookup();
+        assert_eq!(got.process_pid, Some(1_848));
         assert!(!got.writer_inferred);
-        assert!(got.writer_unmeasured);
+        assert!(!got.writer_unmeasured);
     }
 
     /// The Windows watcher inserts an event without a writer as unmeasured.

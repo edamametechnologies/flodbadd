@@ -396,8 +396,14 @@ is written under the temp name only, and the modify reported on its own name
 right after the rename names the process that wrote it. A later write to
 that name is nearer to its own event than the carried write, so it answers
 for that event once delivered. Another process's write is not carried, and
-a carried write goes back once the rename is shown refused
-(`withdraw_carried_write`).
+a carried write goes back once the rename is shown refused or is given up
+(`withdraw_carried_write`). Until then it is a record like any other: the
+nearest write before an event on the new name, for as long as the write
+table keeps it (its TTL), not only within the delivery window. An event on
+a file that is not sensitive takes it at once, as its measured writer, while
+the rename may still be refused; an event on a sensitive file is settled
+past the window, where the rename's unsure span leaves no closer measured
+and a forgotten span makes the writer a guess.
 
 The drain-time backfill (`fim::backfill_missing_process_attribution`, run when
 a consumer reads the events) looks each event's operation up at the event's
@@ -1504,19 +1510,21 @@ The path keys are not the cause: the watch root's forward slash
 (`AppData/Local`) and the kernel's spelling meet in every table
 (`win_path_normalize::normalize_win_path`), and the delete in the same
 batch was found by the same path. So the file monitor no longer reads a
-missing writer as measured on Windows at all (below). The rules:
+missing writer as measured on Windows at all (below), and names the
+delete's remover as a guess for such a modification, under the bounds
+below. The rules:
 
 | Event | Effect |
 |---|---|
 | `FileIo/RenamePath` through an object the table names, carrying the file's key | The rename is kept undecided by the key (`FileObjectPaths::renamed`, at most `RENAMES_PER_KEY` per key, a sixteenth of the table's bound in keys, the table's TTL). Nothing moves: the object it went through, like the file's other objects opened before it, names no file for its operations after it (`ObjectName::Uncertain`). In the access record both names are unsure from the request until the rename is decided or given up (`FileAccesses::rename_asked`) |
-| `FileIo/RenamePath` the table cannot keep: through an object whose file it cannot tell, whose open the session did not see (a handle older than the session), opened out of the watched roots onto a watched name, or named without the file's key | Nothing is kept, and nothing moves: the object names no file from the request on (`FileObjectPaths::renamed_unkept`), the file being its old name if known, the new one if watched, or a file its key named; the access record is unsure of them around its operations. Until this change such an object named the new path from the request on, and a refused rename filed the renamer's later close under a file it never touched, as its measured closer |
+| `FileIo/RenamePath` the table cannot keep: through an object whose file it cannot tell, whose open the session did not see (a handle older than the session), opened out of the watched roots onto a watched name, or named without the file's key | Nothing is kept, and nothing moves: the object names no file from the request on (`FileObjectPaths::renamed_unkept`), the file being its old name if known, the new one if watched, or a file its key named; the access record is unsure of them around its operations. Until this change such an object named the new path from the request on, and a refused rename filed the renamer's later close under a file it never touched, as its measured closer. When the request carried the file's key, the rename is the file's, not the object's: the file's other objects named before it name no file for their operations after it either (`FileObjectPaths::name_at`, by a mark on the key, at most as many keys as the table holds objects; a mark pushed out leaves those objects unnamed for as long as they live: those that carried the key, and those that carried none yet opened on a name the request gave the file), and the access record gives the key up (`FileAccesses::rename_unkept`). Until 2026-12-15 those objects kept the old name, and a rename that took filed another process's write of the renamed file under the old name, where a new file may stand, as that file's measured writer and closer |
 | `FileIo/RenamePath` between two spellings of one name, or out of the watched roots through an object opened out of them | The object names the new path from then on; nothing else moves |
 | An operation carrying the key, through an object opened after the rename on its new name (a new name out of the watched roots: an object opened elsewhere on that path, compared as Windows compares names), while the access record holds an object of the file from before the rename still open | The rename is shown done (`FileObjectPaths::witness`, `holds_file_from_before`): the file's objects name the new path for their operations after it (out of the watched roots, they are kept as opened elsewhere), and their records go to it (`FileAccesses::rename_resolved`, `PathAccesses::take_file`). The monitor's own probe or hash of the renamed file is such an operation |
 | The same, through an object opened after it on the old name | The rename is shown refused: it is dropped, and a write it carried goes |
 | Either, with no object of the file from before the rename open in the access record | Nothing is shown: the kernel may have given the key to another file. The rename is given up |
-| A rename given up: its age (the TTL), the table's bound in keys or per key, or no object left to show it | The objects that followed the file name no file from the rename on, for as long as they live (`FileObjectPaths::fold`); a write it carried goes. The access record drops it at the same moment, from the same outcome: the key's file cannot be told from the rename on (`max_keys` keys at most, the oldest mark out) |
+| A rename given up: its age (the TTL), the table's bound in keys or per key, or no object left to show it | The objects that followed the file name no file from the rename on, for as long as they live (`FileObjectPaths::fold`); a write it carried goes. The access record drops it at the same moment, from the same outcome: the key's file cannot be told from the rename on (`max_keys` keys at most, the oldest mark out), and the records of the file's objects seen before the rename, under its names and those the key named, may lack operations from it on (`PathAccesses::lose_file`): a process holding one is never read as holding the file on its own after it, whatever name the file took. A key whose mark goes out loses its name with it: its operations wait for the key to be named again (`FileAccesses::give_up`). The named keys have their own bound, which keeps a sensitive file's key and a recently used one longest, so until 2026-12-15 a key could outlive its mark and its operations went to the old name again |
 | An operation whose file cannot be told (a rename of it asked before it is undecided or was given up) | Not taken. Counted (`FileAccessTable::unsure_drops`); the record of its object may lack operations from then on (`PathAccesses::lose`); the names the file could have are unsure around it (`PathAccesses::mark_unsure`) |
-| An operation of a key not named yet, pushed out of the waiting queue (`UNRESOLVED_ACCESSES_MAX`) | The file the key is first named for is unsure up to the latest operation dropped (`PathAccesses::mark_lost`) |
+| An operation of a key not named yet, pushed out of the waiting queue (`UNRESOLVED_ACCESSES_MAX`) | The file the key is first named for is unsure up to the latest operation dropped (`PathAccesses::mark_lost`). The marks waiting for their key's name are bounded by the same number, with no age limit: a mark goes before its key is named only when more than that many other keys lost operations in between, and the file is then read as whole |
 | An operation read late (another processor's buffer) | Names the file its object named when it was made (`FileObjectPaths::name_at`), and does not rename the key in the access record. An operation older than the open the table holds for its address names nothing |
 | A key naming another path | Moves nothing (`FileAccesses::learn`) |
 | `FileIo/Close` read after a later open of its address | Ends nothing, a mark of an object opened elsewhere included (`FileObjectPaths::freed`) |
@@ -1534,8 +1542,10 @@ rename shown done leaves its file's closer unmeasured for the session's
 delivery slack: the operations it did not take may be those that raised the
 notification. The file monitor inserts every event without a writer as
 unmeasured (`FimEvent::writer_unmeasured`, `fim::unnamed_writer_unmeasured`),
-and only a writer named clears it (a record, a holder, a closer, the
-backfill): no table can show that nobody wrote a file. A lookup that finds
+and only a measured writer named clears it (a record, a holder, a closer,
+the backfill); a guess leaves it set, and a measured writer the monitor
+later demotes to a guess sets it again: no table can show that nobody wrote
+a file. A lookup that finds
 no record, no holder and no closer shows what the session could file under
 the path; a change the file system notifies by itself (a modification
 notified with a delete of the file), a write through a mapped view or
@@ -1543,6 +1553,42 @@ through a handle whose file the tables cannot name, and every give-up above
 leave the same nothing. Until this change such an event read as measured
 with nobody named once its lookup ended on a record that looked whole, the
 shape a detector grades as an unknown process writing the file.
+
+One shape gets a guess instead (`fim::infer_remover_of_deleted_file`): a
+modification the file system notified with a delete of the file. Its
+remover is named as the modification's inferred writer (`writer_inferred`,
+as the Linux sensor names a directory's creator), never as a measured one,
+and the event stays unmeasured: only a measured writer clears the flag.
+All of these hold, or nothing is named: the modification has no writer
+once its lookup settled, and the file was already gone when it was handled
+(no size); the next event on the file is its delete (not a rename of it
+away), handled at most 2 ms after it (`DELETE_NOTIFIED_MODIFY_MAX_GAP_US`),
+with nothing else on the file between them or within that gap after the
+delete; the namespace record nearest before each of the two was handled is
+the same delete of the file (`l7_etw::file_deletion_at`: a delete through
+an object or by name, or the close of an object opened to delete its file;
+never a rename request, which the table records at both names, refused
+ones included), by a process the session knew, and the delete event names
+no other measured remover; the modification was handled at most 5 s after
+that delete's kernel time (`DELETE_NOTIFIED_MODIFY_MAX_LAG_MS`); the access
+record gave up on nothing of the file at the modification's handling or at
+the delete (`forgot_at`: where it did, it may have dropped another
+process's operations); and at the delete's kernel time the close that
+raised the notifications is the remover's, vouched for as a measured
+closer (no other process closed the file within the delivery window
+before it, nobody used it after). Both notifications come from the
+delete, in one directory-change buffer, so the 2 ms gap is the monitor's
+own handling of the first (70 to 78 µs in the three cases seen on that
+host); it says the two were handled together, not when the file system
+raised them. The lag bound is the one on the kernel's clock: from the
+delete's kernel time to the modification's handling. A
+modification handled within the delivery window of its delete gets the
+remover by the closer route, measured; the guess is for one handled later,
+behind a burst of notifications. The remover did not write the file to
+anyone's knowledge: a reader keeps the guess only where it explains the
+event as the file's own application's access, and a reader that sets it
+aside is left with an unmeasured writer. A creation is never inferred: a
+delete does not raise one.
 
 The fixtures replay each shape through the handler's rules on every host
 (`a_renamed_files_objects_follow_it_and_a_reused_key_moves_nothing`,
@@ -1572,9 +1618,13 @@ new name (`a_rename_the_table_cannot_keep_files_nothing_under_the_new_name`).
 A file its owner deletes names its remover and no writer, under the watch
 root's spelling as under the kernel's
 (`a_deleted_file_names_its_remover_and_no_writer`), and the modification
-the file system notifies with the delete leaves the monitor without a writer
-and unmeasured (`fim::tests::a_modification_notified_with_a_delete_leaves_its_writer_unmeasured`,
-`a_lookup_that_ends_without_a_writer_leaves_the_event_unmeasured`). Not
+the file system notifies with the delete is named after the remover as a
+guess (`fim::tests::a_modification_notified_with_a_delete_names_its_remover_as_a_guess`);
+outside that shape, and over a writer measured, nothing is named
+(`no_remover_is_named_outside_the_delete_shape`,
+`a_measured_writer_is_never_replaced_by_the_remover`), and a lookup that
+ends without a writer leaves the event unmeasured
+(`a_lookup_that_ends_without_a_writer_leaves_the_event_unmeasured`). Not
 measured on a host yet.
 
 ### 2026-11-29 -- a reported check is taken over on its identity; each removal measured again

@@ -353,6 +353,10 @@ mod win {
         pub process_name: String,
         pub process_path: String,
         pub recorded_at: Instant,
+        /// In the namespace table: the operation deleted the file (a delete
+        /// through an object or by name, or the close of an object opened
+        /// to delete its file), not a rename or an open to delete on close.
+        pub deletes: bool,
     }
 
     /// An attribution table: per canonical path, the operations the session
@@ -1166,6 +1170,17 @@ mod win {
             Self::lookup_at(&self.file_namespace_table, path, event_ms)
         }
 
+        /// The namespace operation nearest before an event on `path`
+        /// handled at `event_ms`, when it deleted the file.
+        pub fn file_deletion_at(&self, path: &str, event_ms: u64) -> Option<EtwActor> {
+            let entry = self.file_namespace_table.get(&normalize_win_path(path))?;
+            entry
+                .value()
+                .explaining(event_ms, record_is_fresh)
+                .filter(|record| record.actor.deletes)
+                .map(etw_actor)
+        }
+
         /// Whether `pid`, holding the file at `path` at `at_ms`, operated
         /// on it only through another process's file object, after that
         /// object's last handle closed: `None` while no session runs.
@@ -1326,6 +1341,7 @@ mod win {
             path: String,
             pid: u32,
             at: Option<i64>,
+            deletes: bool,
         ) {
             let (process_name, process_path) = match process_table.get(&pid) {
                 Some(info) if !super::file_event_predates_process(at, info.started_at) => {
@@ -1341,11 +1357,14 @@ mod win {
                 process_name,
                 process_path,
                 at,
+                deletes,
             );
         }
 
         /// One operation of `pid`, known as `process_name` at
-        /// `process_path`, at `at`, in an attribution table.
+        /// `process_path`, at `at`, in an attribution table; `deletes` for
+        /// a delete in the namespace table.
+        #[allow(clippy::too_many_arguments)]
         fn push_file_attribution(
             file_table: &ActorTable,
             file_counter: &AtomicU64,
@@ -1354,6 +1373,7 @@ mod win {
             process_name: String,
             process_path: String,
             at: Option<i64>,
+            deletes: bool,
         ) {
             // Store the canonical form so lookups from any path shape
             // (NT object manager, Win32, long-path-prefixed) collide on
@@ -1373,6 +1393,7 @@ mod win {
                     process_name,
                     process_path,
                     recorded_at: Instant::now(),
+                    deletes,
                 },
             );
 
@@ -3083,8 +3104,13 @@ mod win {
     enum FileActorTable {
         /// Who created, truncated or wrote a path.
         Write,
-        /// Who deleted or renamed it.
+        /// Who renamed it (either name), or opened it to delete it on
+        /// close: the namespace table.
         Namespace,
+        /// Who deleted it: a delete through an object or by name, or the
+        /// close of an object opened to delete its file. The namespace
+        /// table, marked as a delete (`file_deletion_at`).
+        Delete,
     }
 
     /// FileIo initiation events run in the calling process's context, so the
@@ -3285,7 +3311,7 @@ mod win {
                 // (once it exited, another process can hold the pid).
                 if let (Some(remover), ObjectName::Known(path)) = (remover, name) {
                     if remover.holds_pid(process_started_at(remover.pid)) {
-                        record_file_actor_as(FileActorTable::Namespace, path, &remover, at);
+                        record_file_actor_as(FileActorTable::Delete, path, &remover, at);
                     }
                 }
                 free_file_object(opcode, file_object, at_us);
@@ -3299,7 +3325,7 @@ mod win {
                 if let ObjectName::Known(path) = name {
                     store_record(store_ops::REMOVE, &path, pid, at);
                     store_tree_changed(&path, at);
-                    record_file_actor(FileActorTable::Namespace, path, pid, at);
+                    record_file_actor(FileActorTable::Delete, path, pid, at);
                 }
             }
             FileIoAction::Rename { file_object } => {
@@ -3314,7 +3340,7 @@ mod win {
             FileIoAction::DeletePath { path, .. } => {
                 store_record(store_ops::REMOVE, &path, pid, at);
                 store_tree_changed(&path, at);
-                record_file_actor(FileActorTable::Namespace, path, pid, at);
+                record_file_actor(FileActorTable::Delete, path, pid, at);
             }
             FileIoAction::RenamePath {
                 file_object,
@@ -3386,21 +3412,40 @@ mod win {
                     // A rename the table cannot keep (an object whose file
                     // it cannot name, no key, or the same file name): the
                     // object names no file from the request on, unless
-                    // both names are the same file name
-                    // (`FileObjectPaths::renamed_unkept`).
+                    // both names are the same file name, and neither does
+                    // any other object of the file named before it when the
+                    // request carried the file's key; the access record
+                    // gives the key up (`FileObjectPaths::renamed_unkept`,
+                    // `FileAccesses::rename_unkept`).
                     request = if kept {
                         old
                     } else {
-                        THREAD_FILE_OBJECTS.with(|objects| {
+                        let request = THREAD_FILE_OBJECTS.with(|objects| {
                             objects.borrow_mut().renamed_unkept(
                                 file_object,
                                 old,
                                 new_path.clone(),
                                 attributable,
+                                file_key,
                                 at_us,
                                 Instant::now(),
                             )
-                        })
+                        });
+                        if let (Some(key), ObjectName::Uncertain(names)) = (file_key, &request) {
+                            THREAD_FILE_ACCESS_TABLE.with(|t| {
+                                if let Some(table) = t.borrow().as_ref() {
+                                    THREAD_FILE_ACCESSES.with(|accesses| {
+                                        accesses.borrow_mut().rename_unkept(
+                                            key,
+                                            names.clone(),
+                                            at_us,
+                                            table,
+                                        )
+                                    });
+                                }
+                            });
+                        }
+                        request
                     };
                 }
                 note(&request);
@@ -3531,6 +3576,7 @@ mod win {
         if !crate::fim_attribution::is_attributable(&path) {
             return;
         }
+        let deletes = matches!(table, FileActorTable::Delete);
         let push = |file_table: &ActorTable, counter: &AtomicU64| {
             FlodbaddL7Etw::push_file_attribution(
                 file_table,
@@ -3540,6 +3586,7 @@ mod win {
                 actor.process_name.clone(),
                 actor.process_path.clone(),
                 at,
+                deletes,
             );
         };
         match table {
@@ -3552,11 +3599,13 @@ mod win {
                     }
                 })
             }),
-            FileActorTable::Namespace => THREAD_NAMESPACE_TABLE.with(|nt| {
-                if let Some(namespace_table) = nt.borrow().as_ref() {
-                    push(namespace_table, &NAMESPACE_INSERTS);
-                }
-            }),
+            FileActorTable::Namespace | FileActorTable::Delete => {
+                THREAD_NAMESPACE_TABLE.with(|nt| {
+                    if let Some(namespace_table) = nt.borrow().as_ref() {
+                        push(namespace_table, &NAMESPACE_INSERTS);
+                    }
+                })
+            }
         }
     }
 
@@ -3587,22 +3636,26 @@ mod win {
                                 path,
                                 pid,
                                 at,
+                                false,
                             );
                         }
                     })
                 }),
-                FileActorTable::Namespace => THREAD_NAMESPACE_TABLE.with(|nt| {
-                    if let Some(namespace_table) = nt.borrow().as_ref() {
-                        FlodbaddL7Etw::record_file_attribution(
-                            namespace_table,
-                            &NAMESPACE_INSERTS,
-                            proc_table,
-                            path,
-                            pid,
-                            at,
-                        );
-                    }
-                }),
+                FileActorTable::Namespace | FileActorTable::Delete => {
+                    THREAD_NAMESPACE_TABLE.with(|nt| {
+                        if let Some(namespace_table) = nt.borrow().as_ref() {
+                            FlodbaddL7Etw::record_file_attribution(
+                                namespace_table,
+                                &NAMESPACE_INSERTS,
+                                proc_table,
+                                path,
+                                pid,
+                                at,
+                                matches!(table, FileActorTable::Delete),
+                            );
+                        }
+                    })
+                }
             }
         });
     }
@@ -3853,6 +3906,10 @@ mod win {
             None
         }
 
+        pub fn file_deletion_at(&self, _path: &str, _event_ms: u64) -> Option<EtwActor> {
+            None
+        }
+
         pub fn holder_through_anothers_object(
             &self,
             _path: &str,
@@ -4033,6 +4090,16 @@ pub fn file_writer_at(path: &str, event_ms: u64) -> Option<EtwActor> {
 /// `event_ms`, within the table's TTL.
 pub fn file_namespace_actor_at(path: &str, event_ms: u64) -> Option<EtwActor> {
     win::global().file_namespace_actor_at(path, event_ms)
+}
+
+/// The delete or rename of `path` nearest before an event on it handled at
+/// `event_ms`, within the table's TTL, when it deleted the file: a delete
+/// through an object or by name, or the close of an object opened to delete
+/// its file. A rename (either name, refused ones included: the session
+/// reads the request) and an open to delete on close are not deletes, and
+/// answer `None`.
+pub fn file_deletion_at(path: &str, event_ms: u64) -> Option<EtwActor> {
+    win::global().file_deletion_at(path, event_ms)
 }
 
 /// Whether `pid`, holding the file at `path` at `at_ms` (Unix

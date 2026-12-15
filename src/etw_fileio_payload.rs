@@ -399,6 +399,13 @@ pub struct FileObjectPaths {
     /// bound in keys; each kept the table's TTL after it was asked, or after
     /// it was shown done).
     renames: std::collections::HashMap<u64, Vec<FileRename>>,
+    /// The renames the table could not keep, of the files whose key their
+    /// request carried ([`Self::renamed_unkept`]): no object of the file
+    /// named before such a rename names a file for an operation after it
+    /// ([`Self::name_at`]). The table's bound in keys at most; an object
+    /// that carries the key of a mark pushed out stays unsure from it
+    /// ([`Self::fold_unkept`]).
+    unkept: KeyMarks<UnkeptRename>,
     /// The addresses freed lately, with the kernel time of the close: an
     /// open older than its address's close was read late, and its object
     /// is gone. The table's bound at most, the oldest close first out.
@@ -533,6 +540,16 @@ impl DeleteOnCloseOpener {
     pub fn holds_pid(&self, started_at: Option<i64>) -> bool {
         self.started_at.is_some() && self.started_at == started_at
     }
+}
+
+/// The renames of one file the file-object table could not keep: the
+/// kernel times of the first and the last request (Unix microseconds), and
+/// the names (canonical) the requests gave the file.
+#[derive(Debug, Clone)]
+struct UnkeptRename {
+    first_us: u64,
+    last_us: u64,
+    names: Vec<String>,
 }
 
 /// One rename of a file, as asked through one of its objects.
@@ -710,6 +727,7 @@ impl FileObjectPaths {
             elsewhere: std::collections::HashMap::new(),
             roots: 0,
             renames: std::collections::HashMap::new(),
+            unkept: KeyMarks::new(max_entries),
             freed: std::collections::HashMap::new(),
             freed_order: std::collections::VecDeque::new(),
             read_order: 0,
@@ -996,12 +1014,23 @@ impl FileObjectPaths {
     ///   the new path from the request on, and a refused rename filed the
     ///   renamer's later operations, its close among them, under a file it
     ///   never touched.
+    ///
+    /// In the last case the rename is a rename of the file, not of the
+    /// object: when the request carried the file's key, every other object
+    /// of the file named before it names no file either for an operation
+    /// after it ([`Self::name_at`]), and the access record gives the key up
+    /// ([`FileAccesses::rename_unkept`]). Until 2026-12-15 those objects
+    /// kept the old name: a rename that took left another process's write
+    /// of the renamed file filed under the old name, where a new file may
+    /// stand, as that file's measured writer and closer.
+    #[allow(clippy::too_many_arguments)]
     pub fn renamed_unkept(
         &mut self,
         file_object: u64,
         old: ObjectName,
         path: String,
         attributable: bool,
+        file_key: Option<u64>,
         at_us: u64,
         now: std::time::Instant,
     ) -> ObjectName {
@@ -1033,6 +1062,9 @@ impl FileObjectPaths {
             names.push(new_key);
         }
         self.latest_us = self.latest_us.max(at_us);
+        if let Some(key) = file_key {
+            self.mark_unkept(key, at_us, &names);
+        }
         // From the request on, the request's own moment included.
         let since_us = at_us.saturating_sub(1);
         let held = self
@@ -1067,6 +1099,83 @@ impl FileObjectPaths {
             }
         }
         ObjectName::Uncertain(names)
+    }
+
+    /// A rename of the file whose key is `key`, giving it `names`, was asked
+    /// at `at_us` and not kept ([`Self::renamed_unkept`]).
+    fn mark_unkept(&mut self, key: u64, at_us: u64, names: &[String]) {
+        let pushed_out = self.unkept.mark(
+            key,
+            || UnkeptRename {
+                first_us: at_us,
+                last_us: at_us,
+                names: names.to_vec(),
+            },
+            |mark| {
+                mark.first_us = mark.first_us.min(at_us);
+                mark.last_us = mark.last_us.max(at_us);
+                for name in names {
+                    if !mark.names.contains(name) {
+                        mark.names.push(name.clone());
+                    }
+                }
+            },
+        );
+        for (key, mark) in pushed_out {
+            self.fold_unkept(key, &mark);
+        }
+    }
+
+    /// The bound pushed out the mark of `key`: the objects named before its
+    /// last rename that carry the key, or carry none yet and were named
+    /// for one of the names the file could have, name no file from its
+    /// first on, for as long as they live.
+    fn fold_unkept(&mut self, key: u64, mark: &UnkeptRename) {
+        let since_us = mark.first_us.saturating_sub(1);
+        for entry in self.objects.values_mut() {
+            if entry.named_us > mark.last_us || entry.key.is_some_and(|own| own != key) {
+                continue;
+            }
+            let own = entry
+                .canonical
+                .get_or_insert_with(|| crate::win_path_normalize::normalize_win_path(&entry.path))
+                .clone();
+            if entry.key.is_none() && !mark.names.contains(&own) {
+                continue;
+            }
+            let (since, names) = entry.unsure.get_or_insert_with(|| (since_us, Vec::new()));
+            *since = (*since).min(since_us);
+            for name in std::iter::once(&own).chain(&mark.names) {
+                if !names.contains(name) {
+                    names.push(name.clone());
+                }
+            }
+        }
+    }
+
+    /// The names the file could have for an operation at `at_us`, carrying
+    /// `key`, through an object whose name `name` was taken at `named_us`,
+    /// when a rename the table could not keep was asked between the two (or
+    /// may have been: a file renamed so more than once is read from its
+    /// first such rename to its last).
+    fn unkept_names(
+        unkept: &KeyMarks<UnkeptRename>,
+        key: Option<u64>,
+        name: &str,
+        named_us: u64,
+        at_us: u64,
+    ) -> Option<Vec<String>> {
+        let mark = unkept.get(key?)?;
+        if named_us > mark.last_us || at_us < mark.first_us {
+            return None;
+        }
+        let mut names = vec![crate::win_path_normalize::normalize_win_path(name)];
+        for other in &mark.names {
+            if !names.contains(other) {
+                names.push(other.clone());
+            }
+        }
+        Some(names)
     }
 
     /// The renames older than the TTL go, at most every
@@ -1367,6 +1476,11 @@ impl FileObjectPaths {
             if at_us > *since_us {
                 return ObjectName::Uncertain(names.clone());
             }
+        }
+        if let Some(names) =
+            Self::unkept_names(&self.unkept, file_key.or(entry.key), name, since.0, at_us)
+        {
+            return ObjectName::Uncertain(names);
         }
         let renames = match file_key.and_then(|key| self.renames.get(&key)) {
             Some(renames) => renames,
@@ -2119,6 +2233,20 @@ impl PathAccesses {
         true
     }
 
+    /// The file of the objects whose operations carried `key` cannot be told
+    /// from `since_us` (a rename of it given up): the records of those seen
+    /// before then and not closed by then may lack operations from then on,
+    /// as for an operation [`Self::lose`] did not take.
+    pub fn lose_file(&mut self, key: u64, since_us: u64) {
+        for record in self.objects.iter_mut().filter(|o| {
+            o.key == Some(key)
+                && o.first_at_us <= since_us
+                && o.closed_at_us.is_none_or(|closed| since_us <= closed)
+        }) {
+            record.unsure_since = Some(record.unsure_since.map_or(since_us, |u| u.min(since_us)));
+        }
+    }
+
     /// Drop the objects last used more than `ttl` before `now`, and the
     /// marks of a drop or of a span closed longer ago than that (a span still
     /// open stays); `true` when nothing is left.
@@ -2696,13 +2824,17 @@ pub struct FileAccesses {
     unresolved: std::collections::VecDeque<(u64, FileOperation, bool)>,
     /// The keys whose waiting operations the queue dropped before the key
     /// was named, with the kernel time of the latest dropped
-    /// ([`UNRESOLVED_ACCESSES_MAX`] keys at most, the oldest mark out).
+    /// ([`UNRESOLVED_ACCESSES_MAX`] keys at most, the oldest mark out, with
+    /// no age limit: a mark goes before its key is named only when more
+    /// than that many other keys lost operations in between, and the file
+    /// is then read as whole).
     lost: KeyMarks<u64>,
     /// The renames the file-object table holds undecided, by key, as the
     /// caller told them; each goes with its outcome.
     pending: std::collections::HashMap<u64, Vec<PendingRename>>,
     /// The keys whose file cannot be told from a moment on: a rename of it
-    /// was given up undecided (`max_keys` at most, the oldest mark out).
+    /// was given up undecided, or could not be kept (`max_keys` at most, the
+    /// oldest mark out, its name in `key_paths` with it: [`Self::give_up`]).
     unknown: KeyMarks<UnknownKey>,
     max_keys: usize,
     ttl: std::time::Duration,
@@ -2788,21 +2920,30 @@ impl<V> KeyMarks<V> {
         self.marks.get(&key).map(|(value, _)| value)
     }
 
-    /// `update` the mark of `key`, or give it `make()`.
-    fn mark(&mut self, key: u64, make: impl FnOnce() -> V, update: impl FnOnce(&mut V)) {
+    /// `update` the mark of `key`, or give it `make()`. The marks pushed
+    /// out to make room, with their keys.
+    fn mark(
+        &mut self,
+        key: u64,
+        make: impl FnOnce() -> V,
+        update: impl FnOnce(&mut V),
+    ) -> Vec<(u64, V)> {
         if let Some((value, _)) = self.marks.get_mut(&key) {
             update(value);
-            return;
+            return Vec::new();
         }
         self.next += 1;
         self.marks.insert(key, (make(), self.next));
         self.order.push_back((key, self.next));
+        let mut out = Vec::new();
         while self.marks.len() > self.max {
             let Some((key, seq)) = self.order.pop_front() else {
                 break;
             };
             if self.marks.get(&key).is_some_and(|(_, at)| *at == seq) {
-                self.marks.remove(&key);
+                if let Some((value, _)) = self.marks.remove(&key) {
+                    out.push((key, value));
+                }
             }
         }
         // The order keeps the keys whose mark was taken since: dropped once
@@ -2812,6 +2953,7 @@ impl<V> KeyMarks<V> {
             self.order
                 .retain(|(key, seq)| marks.get(key).is_some_and(|(_, at)| at == seq));
         }
+        out
     }
 
     fn remove(&mut self, key: u64) -> Option<V> {
@@ -3282,23 +3424,67 @@ impl FileAccesses {
                 let names: Vec<String> = std::iter::once(rename.from.clone())
                     .chain(rename.to.clone())
                     .collect();
-                let since_us = rename.at_us;
-                self.unknown.mark(
-                    key,
-                    || UnknownKey {
-                        since_us,
-                        names: names.clone(),
-                    },
-                    |unknown| {
-                        unknown.since_us = unknown.since_us.min(since_us);
-                        for name in &names {
-                            if !unknown.names.contains(name) {
-                                unknown.names.push(name.clone());
-                            }
-                        }
-                    },
-                );
+                self.give_up(key, names, rename.at_us, table);
             }
+        }
+    }
+
+    /// A rename of the file whose key is `key` was asked at kernel time
+    /// `at_us` through an object the file-object table could not keep it
+    /// for ([`FileObjectPaths::renamed_unkept`]): nothing will show whether
+    /// it took, so it is given up at once. The file the key names cannot be
+    /// told from the request on, as for a rename given up undecided
+    /// ([`Self::rename_resolved`]): an operation carrying the key is not
+    /// taken while the mark lasts, and `names` (canonical), with the files
+    /// the key named, are unsure around it.
+    pub fn rename_unkept(
+        &mut self,
+        key: u64,
+        names: Vec<String>,
+        at_us: u64,
+        table: &FileAccessTable,
+    ) {
+        self.give_up(key, names, at_us, table);
+    }
+
+    /// The file whose key is `key` cannot be told from `since_us`: it could
+    /// be any of `names`. The records of its objects seen before then, under
+    /// those names and the files the key named, may lack operations from
+    /// then on ([`PathAccesses::lose_file`]): an object of the file held
+    /// from before is never read as held on its own after it, whatever name
+    /// the file took. A key whose mark the bound pushes out loses its name
+    /// as well, so that its operations wait for the key to be named again
+    /// instead of going to the file it named before.
+    fn give_up(&mut self, key: u64, names: Vec<String>, since_us: u64, table: &FileAccessTable) {
+        let mut places = names.clone();
+        if let Some(named) = self.key_paths.get(&key) {
+            places.push(named.path.clone());
+            places.extend(named.earlier.iter().cloned());
+        }
+        places.sort_unstable();
+        places.dedup();
+        for path in &places {
+            if let Some(mut records) = table.get_mut(path) {
+                records.lose_file(key, since_us);
+            }
+        }
+        let pushed_out = self.unknown.mark(
+            key,
+            || UnknownKey {
+                since_us,
+                names: names.clone(),
+            },
+            |unknown| {
+                unknown.since_us = unknown.since_us.min(since_us);
+                for name in &names {
+                    if !unknown.names.contains(name) {
+                        unknown.names.push(name.clone());
+                    }
+                }
+            },
+        );
+        for (key, _) in pushed_out {
+            self.key_paths.remove(&key);
         }
     }
 
@@ -4127,14 +4313,25 @@ mod tests {
                         request = if kept {
                             old
                         } else {
-                            self.objects.renamed_unkept(
+                            let request = self.objects.renamed_unkept(
                                 fo,
                                 old,
                                 new_path.clone(),
                                 attributable,
+                                file_key,
                                 at_us,
                                 now,
-                            )
+                            );
+                            if let (Some(key), ObjectName::Uncertain(names)) = (file_key, &request)
+                            {
+                                self.accesses.rename_unkept(
+                                    key,
+                                    names.clone(),
+                                    at_us,
+                                    &self.access_table,
+                                );
+                            }
+                            request
                         };
                     }
                     self.note(Some(pid), reading.object, file_key, &request, at_us);
@@ -8172,6 +8369,310 @@ mod tests {
                 "{label}"
             );
         }
+    }
+
+    /// A rename the file-object table cannot keep (the renaming object's
+    /// open was not seen, or was read after the rename) is a rename of the
+    /// file, not of that object: another process's object of the file,
+    /// opened during the session before the rename, names no file for an
+    /// operation after it either, and the access record gives the file's
+    /// key up. Here the rename took and a new file stands at the old name:
+    /// the other process's write and close of the renamed file are not the
+    /// new file's. Until 2026-12-15 they were filed under the old name, as
+    /// the new file's measured writer (and, when the other object carried
+    /// no key before the rename, its measured closer).
+    #[test]
+    fn a_rename_the_table_cannot_keep_leaves_the_files_other_objects_unnamed() {
+        const H: u32 = 4100;
+        const R: u32 = 4200;
+        const NEW: u32 = 4300;
+        const C: u64 = 0xffff_9a01_0307_0010;
+        const RN: u64 = 0xffff_9a01_0307_0020;
+        const N: u64 = 0xffff_9a01_0307_0030;
+        const K: u64 = 0xffff_cf07_a2f7_a010;
+        const K2: u64 = 0xffff_cf07_a2f7_a020;
+        let dir =
+            r"\Device\HarddiskVolume3\Users\alice\AppData\Local\Google\Chrome\User Data\Default";
+        let log = format!(r"{dir}\Login Data");
+        let log_old = format!(r"{dir}\Login Data.old");
+        // The other object named the key before the rename, or carried none
+        // (its open only); the renaming object's open was never read, or
+        // was read after the rename.
+        for (keyed, open_read_late) in [(true, false), (true, true), (false, false)] {
+            let mut events = vec![(H, 0, FILEIO_CREATE, rec_open(C, RV_OPEN, &log))];
+            if keyed {
+                events.push((H, 1, FILEIO_QUERY_INFO, rec_info(C, K, 5)));
+            }
+            events.extend([
+                (R, 1_000, FILEIO_RENAME, rec_info(RN, K, 10)),
+                (
+                    R,
+                    1_000,
+                    FILEIO_RENAME_PATH,
+                    rec_path_op(RN, K, 10, &log_old),
+                ),
+            ]);
+            if open_read_late {
+                events.push((R, 999, FILEIO_CREATE, rec_open(RN, RV_OPEN, &log)));
+            }
+            events.extend([
+                (R, 1_001, FILEIO_CLEANUP, rec_simple(RN, K)),
+                (R, 1_002, FILEIO_CLOSE, rec_simple(RN, K)),
+                // A new file at the old name; its writer keeps its handle (a
+                // mapped view) when the other object carried no key.
+                (
+                    NEW,
+                    1_010,
+                    FILEIO_CREATE,
+                    rec_open(N, RV_OVERWRITE_IF, &log),
+                ),
+                (NEW, 1_011, FILEIO_WRITE, rec_rw(N, K2, 0x0006_0a00)),
+            ]);
+            if keyed {
+                events.extend([
+                    (NEW, 1_020, FILEIO_CLEANUP, rec_simple(N, K2)),
+                    (NEW, 1_021, FILEIO_CLOSE, rec_simple(N, K2)),
+                ]);
+            }
+            events.extend([
+                // H writes the renamed file through its object, and closes.
+                (H, 1_200, FILEIO_WRITE, rec_rw(C, K, 0x0006_0a00)),
+                (H, 1_210, FILEIO_CLEANUP, rec_simple(C, K)),
+            ]);
+            let mut replay = Replay::new();
+            rv_run(&mut replay, &events);
+            let case = format!("keyed {keyed}, open read late {open_read_late}");
+            // A modify of the new file notified at 1_250: H's write went to
+            // no file.
+            let event_ms = RV_T0 + 1_250;
+            assert_eq!(replay.writer(&log, event_ms), Some(NEW), "{case}");
+            assert_eq!(replay.writer(&log_old, event_ms), None, "{case}");
+            for after_ms in [None, Some(RV_T0 + 1_011)] {
+                assert!(
+                    !matches!(replay.arbitrated(&log, event_ms, after_ms), Some((H, _))),
+                    "{case}"
+                );
+            }
+            assert!(replay.unmeasured(&log, event_ms), "{case}");
+            assert_ne!(
+                replay.standing(&log, H, RV_T0 + 1_205),
+                HolderStanding::OwnObject,
+                "{case}"
+            );
+        }
+    }
+
+    /// The same rename while the other object is older than the session:
+    /// its operations go by key only, and the key, given up at the rename,
+    /// files none of them under the old name.
+    #[test]
+    fn a_rename_the_table_cannot_keep_gives_its_key_up() {
+        const H: u32 = 4100;
+        const R: u32 = 4200;
+        const NEW: u32 = 4300;
+        const C: u64 = 0xffff_9a01_0309_0010;
+        const RN: u64 = 0xffff_9a01_0309_0020;
+        const N: u64 = 0xffff_9a01_0309_0030;
+        const M: u64 = 0xffff_9a01_0309_0040;
+        const K: u64 = 0xffff_cf07_a2f7_d010;
+        const K2: u64 = 0xffff_cf07_a2f7_d020;
+        let dir =
+            r"\Device\HarddiskVolume3\Users\alice\AppData\Local\Google\Chrome\User Data\Default";
+        let log = format!(r"{dir}\Login Data");
+        let log_old = format!(r"{dir}\Login Data.old");
+        let events = vec![
+            (MONITOR, 0, FILEIO_CREATE, rec_open(M, RV_OPEN, &log)),
+            (MONITOR, 1, FILEIO_QUERY_INFO, rec_info(M, K, 5)),
+            (MONITOR, 2, FILEIO_CLEANUP, rec_simple(M, K)),
+            (MONITOR, 3, FILEIO_CLOSE, rec_simple(M, K)),
+            (R, 1_000, FILEIO_RENAME, rec_info(RN, K, 10)),
+            (
+                R,
+                1_000,
+                FILEIO_RENAME_PATH,
+                rec_path_op(RN, K, 10, &log_old),
+            ),
+            (R, 1_001, FILEIO_CLEANUP, rec_simple(RN, K)),
+            (R, 1_002, FILEIO_CLOSE, rec_simple(RN, K)),
+            (
+                NEW,
+                1_010,
+                FILEIO_CREATE,
+                rec_open(N, RV_OVERWRITE_IF, &log),
+            ),
+            (NEW, 1_011, FILEIO_WRITE, rec_rw(N, K2, 0x0006_0a00)),
+            (H, 1_200, FILEIO_WRITE, rec_rw(C, K, 0x0006_0a00)),
+            (H, 1_210, FILEIO_CLEANUP, rec_simple(C, K)),
+        ];
+        let mut replay = Replay::new();
+        rv_run(&mut replay, &events);
+        let event_ms = RV_T0 + 1_250;
+        assert_eq!(replay.writer(&log, event_ms), Some(NEW));
+        assert!(!matches!(
+            replay.arbitrated(&log, event_ms, None),
+            Some((H, true))
+        ));
+        assert!(replay.unmeasured(&log, event_ms));
+        assert_eq!(
+            replay.standing(&log, H, RV_T0 + 1_205),
+            HolderStanding::Forgotten
+        );
+    }
+
+    /// A rename the table cannot keep, asked with the file's key, marks the
+    /// key; when the table's bound pushes the mark out, the file's objects
+    /// named before the rename keep naming no file for an operation after
+    /// it: those that carried the key, and those that carried none yet,
+    /// opened on a name the file could have. An object opened after the
+    /// rename, or on another name, is not touched.
+    #[test]
+    fn a_pushed_out_unkept_rename_leaves_the_files_objects_unnamed() {
+        const K: u64 = 0xC1;
+        const C: u64 = 0x10;
+        const D: u64 = 0x20;
+        const E: u64 = 0x30;
+        const RN: u64 = 0x40;
+        let now = std::time::Instant::now();
+        let mut objects = FileObjectPaths::new(4, std::time::Duration::from_secs(120));
+        let log = r"C:\Users\alice\AppData\Local\App\LOG".to_string();
+        let other = r"C:\Users\alice\AppData\Local\App\OTHER".to_string();
+        let t0 = RV_T0 * 1_000;
+        // C carries no key yet; D is another file.
+        objects.opened(C, log.clone(), true, t0, now);
+        objects.opened(D, other.clone(), true, t0 + 1, now);
+        // LOG renamed to LOG.old through an object the table cannot keep
+        // the rename for, then four more such renames of other keys push
+        // its mark out.
+        let renamed = objects.renamed_unkept(
+            RN,
+            ObjectName::Known(log.clone()),
+            format!("{log}.old"),
+            true,
+            Some(K),
+            t0 + 1_000,
+            now,
+        );
+        assert!(matches!(renamed, ObjectName::Uncertain(_)));
+        for i in 0..4u64 {
+            objects.renamed_unkept(
+                RN,
+                ObjectName::Unknown,
+                format!(r"C:\Users\alice\AppData\Local\App\x{i}"),
+                true,
+                Some(0xD0 + i),
+                t0 + 2_000 + i,
+                now,
+            );
+        }
+        // E opened on LOG after the rename: a new file may stand there.
+        objects.opened(E, log.clone(), true, t0 + 3_000, now);
+        let at = t0 + 4_000;
+        assert!(matches!(
+            objects.name_at(C, Some(K), at),
+            ObjectName::Uncertain(_)
+        ));
+        assert_eq!(objects.name_at(D, Some(0xE1), at), ObjectName::Known(other));
+        assert_eq!(objects.name_at(E, Some(0xE2), at), ObjectName::Known(log));
+    }
+
+    /// A key given up loses its name when its mark is pushed out of the
+    /// record's bound: an operation carrying it then waits for the key to
+    /// be named again instead of going to the file it named before the
+    /// rename, where a new file may stand. Until 2026-12-15 it went there,
+    /// and a process holding the renamed file through a handle older than
+    /// the session was the new file's measured closer.
+    #[test]
+    fn a_key_given_up_and_pushed_out_files_nothing_under_its_old_name() {
+        const H: u32 = 4100;
+        const NEW: u32 = 4300;
+        const K: u64 = 0xA1;
+        const K2: u64 = 0xA2;
+        let table = FileAccessTable::new("given_up_pushed_out");
+        let mut accesses = FileAccesses::new(2, std::time::Duration::from_secs(120));
+        let now = std::time::Instant::now();
+        let log = r"c:\users\alice\appdata\local\app\log".to_string();
+        let log_old = r"c:\users\alice\appdata\local\app\log.old".to_string();
+        let t0 = RV_T0 * 1_000;
+        // The monitor names the key at LOG; H operates through a handle
+        // older than the session (by key).
+        accesses.observe(None, None, Some(K), Some(log.clone()), t0, now, &table);
+        accesses.observe(
+            Some(H),
+            Some((0x10, ObjectUse::Use)),
+            Some(K),
+            None,
+            t0 + 10,
+            now,
+            &table,
+        );
+        // LOG to LOG.old, given up at once (a rename the file-object table
+        // could not keep), then two other keys given up push the mark out.
+        accesses.rename_unkept(
+            K,
+            vec![log.clone(), log_old.clone()],
+            t0 + 1_000_000,
+            &table,
+        );
+        for (i, key) in [0xB1u64, 0xB2].into_iter().enumerate() {
+            let name = format!(r"c:\users\alice\appdata\local\app\x{i}");
+            accesses.rename_unkept(key, vec![name], t0 + 4_000_000 + i as u64, &table);
+        }
+        assert_eq!(accesses.path_of(K), None);
+        // 100 s later: a new file at LOG, written once, closed; then H
+        // writes and closes its handle to the renamed file.
+        let later = t0 + 100_000_000;
+        accesses.observe(
+            Some(NEW),
+            Some((0x20, ObjectUse::Open)),
+            None,
+            Some(log.clone()),
+            later,
+            now,
+            &table,
+        );
+        accesses.observe(
+            Some(NEW),
+            Some((0x20, ObjectUse::Use)),
+            Some(K2),
+            Some(log.clone()),
+            later + 1_000,
+            now,
+            &table,
+        );
+        accesses.observe(
+            Some(NEW),
+            Some((0x20, ObjectUse::Cleanup)),
+            Some(K2),
+            Some(log.clone()),
+            later + 2_000,
+            now,
+            &table,
+        );
+        accesses.observe(
+            Some(H),
+            Some((0x10, ObjectUse::Use)),
+            Some(K),
+            None,
+            later + 1_400_000,
+            now,
+            &table,
+        );
+        accesses.observe(
+            Some(H),
+            Some((0x10, ObjectUse::Cleanup)),
+            Some(K),
+            None,
+            later + 1_500_000,
+            now,
+            &table,
+        );
+        let event_ms = (later + 1_600_000) / 1_000;
+        let closer = closer_at(&table, &log, event_ms, Some(later / 1_000 + 1), |_| true);
+        assert!(!closer.is_some_and(|closer| closer.pid == H));
+        assert_ne!(
+            holder_standing(&table, &log, H, event_ms - 50, |_| true),
+            HolderStanding::OwnObject
+        );
     }
 
     /// A rename carries the renamer's write to the new name when asked, and
