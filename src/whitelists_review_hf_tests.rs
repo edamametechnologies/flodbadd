@@ -1,4 +1,4 @@
-//! Review tests of the learned host families: the matcher's two forms, the
+//! Tests of the learned host families: the matcher's two forms, the
 //! ownership policy, what the fold may rewrite, its determinism and cost, and
 //! a replay of a learning lifecycle read from its artifact.
 
@@ -665,7 +665,7 @@ fn review_hf_growth_is_reported_and_covered_members_are_not_learned() {
 }
 
 //------------------------------------------------------------------------
-// What the review's surviving mutants changed
+// What surviving mutants changed
 //------------------------------------------------------------------------
 
 /// Every name the fold took in still conforms to the folded list: the span
@@ -811,7 +811,7 @@ fn review_hf_compare_needs_every_name_and_the_same_process() {
 }
 
 //------------------------------------------------------------------------
-// The drop of a learned family (review 2)
+// The drop of a learned family
 //------------------------------------------------------------------------
 
 /// Every egress session augment learns from conforms to the whitelist it

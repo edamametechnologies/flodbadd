@@ -3,7 +3,7 @@
 // `previous_endpoint_matches_fields` are `match_endpoints` and
 // `endpoint_matches_fields` as they were before the basis (with the
 // reverse-lookup name source), copied verbatim from `whitelists.rs` at
-// flodbadd 1489755 (unit NL; unchanged at 3ff06f5), and every decision and
+// flodbadd 1489755 (unchanged at 3ff06f5), and every decision and
 // reason is compared with them, over sessions named from each source. The
 // basis is checked against the entry that matched, its name read as that
 // matcher reads it. A change to the matcher in `whitelists.rs` is copied

@@ -190,8 +190,7 @@ impl CaptureOpenSettings {
         // Npcap's default is the performance counter, synchronized with the
         // system clock once per capture, when the capture starts. Its stamps
         // then drift from the system clock, in either direction, by more the
-        // longer the capture stays open (measured 15.6 s ahead on a Windows
-        // 10 host whose capture had been open for up to about five days),
+        // longer the capture stays open (by several seconds over days),
         // and miss the clock's adjustments, until a capture opened again
         // starts in step.
         // Npcap 1.20 and later offer the system clock per capture:

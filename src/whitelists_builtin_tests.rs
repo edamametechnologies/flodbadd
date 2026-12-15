@@ -499,9 +499,8 @@ fn former_any_tenant_names_of_another_tenant_do_not_conform() {
             Some("Runner.Worker"),
         )
     ));
-    // An Azure storage account whose name starts with umsa (seen on the
-    // hosted Ubuntu runners): the pattern admits every account so named,
-    // whoever holds it, and only the Ubuntu list carries it.
+    // An Azure storage account whose name starts with umsa (the hosted
+    // Ubuntu runners reach such accounts): only the Ubuntu list carries it.
     let umsa_account = session(
         Some("umsa1cgfn35wzdf3p1m4.blob.core.windows.net"),
         "20.60.10.10",
@@ -544,8 +543,8 @@ fn former_any_tenant_names_of_another_tenant_do_not_conform() {
 /// No list holds a wildcard over a suffix under which any customer of the
 /// provider can name a host, except the one `builder` keeps (a known wide
 /// entry) and, on the Ubuntu list, the Azure storage accounts whose names
-/// start with umsa (seen on the hosted Ubuntu runners; the pattern admits
-/// any account so named, not one owner's). A pattern that ends in a
+/// start with umsa (the hosted Ubuntu runners reach such accounts; a known
+/// wide entry). A pattern that ends in a
 /// wildcard covers every suffix. Host-family forms are not published:
 /// releases before them read one as a literal name.
 #[test]
