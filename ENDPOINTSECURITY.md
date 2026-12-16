@@ -311,8 +311,9 @@ and only then retires FSEvents (the `notify` callback drops its events from that
 the switch can duplicate an event but never lose one (`2412358`).
 
 FSEvents events carry no writer. While the client is expected but not up, an event that the
-attribution cascade found no writer for is flagged `writer_unmeasured` on the `FimEvent`:
-the measurement was missing, which is not the same as nobody having written the file.
+attribution cascade found no measured writer for (none, or only a guess such as a process
+holding the parent directory) is flagged `writer_unmeasured` on the `FimEvent`: the
+measurement was missing, which is not the same as nobody having written the file.
 
 ### One sink, released on stop
 
@@ -729,7 +730,7 @@ needs a `#[cfg]`.
 |---|---|---|
 | L7 | ES eager path, then libproc, then netstat | libproc + sysinfo, then netstat |
 | FIM events | ES source: kernel-time events, writer attached in the callback | FSEvents (`notify`) watcher, which hands over to ES if the client comes up later |
-| FIM attribution | Tier 1 kernel table hits | Tier 2 lsof cache, Tier 3 live lsof + sysinfo. An event left without a writer while the client is expected is flagged `writer_unmeasured` |
+| FIM attribution | Tier 1 kernel table hits | Tier 2 lsof cache, Tier 3 live lsof + sysinfo. An event left without a measured writer (none, or a guess) while the client is expected is flagged `writer_unmeasured` |
 | Process events | `Exec` / `Fork` / `Exit` / `TaskAccess` / `Running` in the ring | Nothing is pushed |
 | Store-writer record | Operations recorded per store file | Nothing recorded. `store_writers::sensor()` reports `active: false` and `store_coverage` reports each store as a gap |
 | Credential opens | Opens under the cold prefixes recorded | Nothing recorded; readers see no open |

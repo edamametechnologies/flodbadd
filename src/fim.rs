@@ -1736,8 +1736,11 @@ fn translate_notify_event_with_attribution(
             ),
             _ => best_effort_process_attribution(path, sensitive, event_type),
         };
-        let writer_unmeasured =
-            process_name.is_none() && process_path.is_none() && unnamed_writer_unmeasured();
+        let writer_unmeasured = unmeasured_at_insertion(
+            process_name.is_some() || process_path.is_some(),
+            writer_inferred,
+            unnamed_writer_unmeasured(),
+        );
 
         let ts = Utc::now();
         let uid = FimEvent::compute_uid(&path_str, &event_type, &ts);
@@ -2455,11 +2458,14 @@ const DELETE_NOTIFIED_MODIFY_MAX_LAG_MS: u64 = 5_000;
 /// writer before the last attempt is read again then
 /// ([`revise_settled_holder`]).
 ///
-/// An event the lookup leaves without a writer keeps the
-/// `writer_unmeasured` it was inserted with (always, on Windows:
-/// `unnamed_writer_unmeasured`): finding no record, no holder and no closer
-/// shows what the session could file under the path, not that nobody wrote
-/// the file. Every writer the lookup names clears it.
+/// An event the lookup leaves without a measured writer keeps the
+/// `writer_unmeasured` it was inserted with (always, on Windows, an event
+/// inserted with a guess included: `unmeasured_at_insertion`): finding no
+/// record, no holder and no closer shows what the session could file under
+/// the path, not that nobody wrote the file. Only a measured writer the
+/// lookup names clears it: a guess it names (a holder or a closer the
+/// session does not vouch for, the remover of a deleted file) leaves it
+/// set, and a measured writer it demotes to a guess sets it again.
 #[cfg(any(target_os = "windows", test))]
 fn process_work_item_with(
     store: &FimEventStore,
@@ -2670,9 +2676,11 @@ fn name_closer(
 /// write: a browser deleting a table file of a store it compacted does.
 /// All of these hold, or nothing is named:
 ///
-/// - the event is a modification without a writer, unmeasured, of a file
-///   already gone when it was handled (no size). A creation is never raised
-///   by a delete, so it is not taken;
+/// - the event is a modification without a measured writer, unmeasured, of
+///   a file already gone when it was handled (no size). A guess it carries
+///   (a process holding the file's directory, a cached guess) is not read
+///   from any operation on the file, and the remover's guess replaces it. A
+///   creation is never raised by a delete, so it is not taken;
 /// - the next event on the file is its delete (not a rename of it away),
 ///   handled at most [`DELETE_NOTIFIED_MODIFY_MAX_GAP_US`] after it, and
 ///   nothing else on the file comes before it or within that gap after it
@@ -2713,11 +2721,11 @@ fn infer_remover_of_deleted_file(
     }) else {
         return;
     };
-    if event.event_type != FimEventType::Modify
-        || !process_attribution_missing(&event)
-        || event.writer_inferred
-        || !event.writer_unmeasured
-        || event.size.is_some()
+    // Unmeasured: no writer, or a guess (a process holding the file's
+    // directory, a cached guess), which the remover's guess replaces. A
+    // measured writer clears the flag, and `infer_writer` never replaces
+    // one.
+    if event.event_type != FimEventType::Modify || !event.writer_unmeasured || event.size.is_some()
     {
         return;
     }
@@ -3181,13 +3189,14 @@ fn read_file_for_fim_hash(path: &Path) -> std::io::Result<Vec<u8>> {
     std::fs::read(path)
 }
 
-/// Whether an event the monitor holds without a writer is unmeasured rather
-/// than unattributed (`FimEvent::writer_unmeasured`).
+/// Whether an event the monitor holds without a measured writer (none, or a
+/// guess: `writer_inferred`) is unmeasured rather than unattributed
+/// (`FimEvent::writer_unmeasured`).
 ///
 /// - macOS: while the kernel source that names writers is expected but not
 ///   running yet. The Endpoint Security client can take minutes to subscribe
 ///   after an install (its Full Disk Access check, a macOS host,
-///   2026-10-16), and FSEvents events in that span carry no writer.
+///   2026-10-16), and FSEvents events in that span carry no measured writer.
 /// - Windows: always. Nothing there shows that nobody wrote a file: the
 ///   directory notification names no process, and the kernel session's
 ///   tables hold only the operations they could file under the path. A
@@ -3195,10 +3204,13 @@ fn read_file_for_fim_hash(path: &Path) -> std::io::Result<Vec<u8>> {
 ///   name, a change the file system notifies by itself (a modification
 ///   notified with a delete or a rename of the file), an operation they
 ///   dropped or a lookup that was never queued (no session, a path the
-///   monitor does not attribute) leave none. An event without a writer
-///   stays so until a writer is named (the deferred lookup, the backfill).
+///   monitor does not attribute) leave none, and a process holding the file
+///   or its directory is only a guess. An event without a measured writer
+///   stays so until a measured writer is named (the deferred lookup, the
+///   backfill).
 /// - Linux: never, as before: fanotify starts with the monitor, and an
-///   event there with no writer stays graded as it was.
+///   event there with no writer, or a directory's creator as a guess, stays
+///   graded as it was.
 fn unnamed_writer_unmeasured() -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -3212,6 +3224,21 @@ fn unnamed_writer_unmeasured() -> bool {
     {
         false
     }
+}
+
+/// The `writer_unmeasured` an event is inserted with: where the platform
+/// cannot show that nobody wrote a file (`unmeasured_here`,
+/// [`unnamed_writer_unmeasured`]), set unless the writer named at insertion
+/// is measured. A guess (`writer_inferred`: the first holder of the file
+/// while the kernel session settles which holder wrote it, a cached guess,
+/// a process holding the file's directory) leaves it set, as every later
+/// step does: only a measured writer clears it.
+fn unmeasured_at_insertion(
+    writer_named: bool,
+    writer_inferred: bool,
+    unmeasured_here: bool,
+) -> bool {
+    unmeasured_here && (!writer_named || writer_inferred)
 }
 
 fn should_attempt_process_attribution(
@@ -6036,7 +6063,80 @@ mod tests {
         assert!(!got.writer_unmeasured);
     }
 
-    /// The Windows watcher inserts an event without a writer as unmeasured.
+    /// A guess the modification was inserted with (a process holding the
+    /// file's directory, named without a pid, the event unmeasured) is read
+    /// from no operation on the file: the remover's guess replaces it, and
+    /// the event stays unmeasured.
+    #[test]
+    fn the_removers_guess_replaces_a_guess_the_event_was_inserted_with() {
+        let case = Compaction::new();
+        assert!(case.store.infer_writer(
+            &case.modify.uid,
+            Some("indexer.exe".to_string()),
+            Some(r"C:\Program Files\Indexer\indexer.exe".to_string()),
+            0,
+        ));
+        let got = case.modify_after_lookup();
+        assert_eq!(got.process_pid, Some(BROWSER));
+        assert_eq!(got.process_name.as_deref(), Some("chrome.exe"));
+        assert!(got.writer_inferred);
+        assert!(got.writer_unmeasured);
+    }
+
+    /// Where the platform cannot show that nobody wrote a file, an event is
+    /// inserted unmeasured unless the writer named then is measured: a guess
+    /// (the first holder while the session settles which holder wrote, a
+    /// cached guess, a holder of the directory) leaves it so, as no writer
+    /// does. Where the platform can (Linux), never.
+    #[test]
+    fn an_event_inserted_with_a_guess_is_unmeasured() {
+        assert!(unmeasured_at_insertion(false, false, true), "no writer");
+        assert!(unmeasured_at_insertion(true, true, true), "a guess");
+        assert!(
+            !unmeasured_at_insertion(true, false, true),
+            "a measured writer"
+        );
+        for (named, inferred) in [(false, false), (true, true), (true, false)] {
+            assert!(!unmeasured_at_insertion(named, inferred, false));
+        }
+    }
+
+    /// A guess an event was inserted with, unmeasured, stays unmeasured
+    /// through a lookup that names no measured writer; a record names the
+    /// measured writer and clears it.
+    #[test]
+    fn a_guess_inserted_unmeasured_stays_so_until_a_measured_writer_is_named() {
+        let guessed = |store: &FimEventStore| {
+            let mut event = attribution_test_event(STORE_PATH, true, FimEventType::Modify);
+            event.process_name = Some("indexer.exe".to_string());
+            event.writer_inferred = true;
+            event.writer_unmeasured = true;
+            store.insert(event.clone());
+            event
+        };
+        // The record holds the file whole, and nobody the session saw wrote
+        // it.
+        let store = FimEventStore::new();
+        let event = guessed(&store);
+        let injected =
+            Injected::with_accesses(crate::etw_fileio_payload::PathAccesses::for_file(true));
+        let got = run_out(&injected, &store, &event);
+        assert_eq!(got.process_name.as_deref(), Some("indexer.exe"));
+        assert!(got.writer_inferred);
+        assert!(got.writer_unmeasured);
+        // A record names the writer.
+        let store = FimEventStore::new();
+        let event = guessed(&store);
+        let injected = Injected::new();
+        injected.record(event_time_ms(event.timestamp) - 23, 1_848, "w.exe");
+        let got = run_out(&injected, &store, &event);
+        assert_eq!(got.process_pid, Some(1_848));
+        assert!(!got.writer_inferred);
+        assert!(!got.writer_unmeasured);
+    }
+
+    /// The Windows watcher inserts an event without a measured writer as
+    /// unmeasured.
     #[cfg(target_os = "windows")]
     #[test]
     fn an_event_without_a_writer_is_unmeasured_on_windows() {

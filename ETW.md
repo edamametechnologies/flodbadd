@@ -1540,12 +1540,14 @@ waiting queue dropped; the bound's drop), no closer is measured
 the record holds whole stands `HolderStanding::Forgotten`, a guess. A
 rename shown done leaves its file's closer unmeasured for the session's
 delivery slack: the operations it did not take may be those that raised the
-notification. The file monitor inserts every event without a writer as
-unmeasured (`FimEvent::writer_unmeasured`, `fim::unnamed_writer_unmeasured`),
-and only a measured writer named clears it (a record, a holder, a closer,
-the backfill); a guess leaves it set, and a measured writer the monitor
-later demotes to a guess sets it again: no table can show that nobody wrote
-a file. A lookup that finds
+notification. The file monitor inserts every event without a measured
+writer as unmeasured, one it inserts with a guess included (the first
+holder while the session settles which holder wrote, a cached guess, a
+holder of the file's directory: `FimEvent::writer_unmeasured`,
+`fim::unnamed_writer_unmeasured`), and only a measured writer named clears
+it (a record, a holder, a closer, the backfill); a guess leaves it set, and
+a measured writer the monitor later demotes to a guess sets it again: no
+table can show that nobody wrote a file. A lookup that finds
 no record, no holder and no closer shows what the session could file under
 the path; a change the file system notifies by itself (a modification
 notified with a delete of the file), a write through a mapped view or
@@ -1558,30 +1560,31 @@ One shape gets a guess instead (`fim::infer_remover_of_deleted_file`): a
 modification the file system notified with a delete of the file. Its
 remover is named as the modification's inferred writer (`writer_inferred`,
 as the Linux sensor names a directory's creator), never as a measured one,
-and the event stays unmeasured: only a measured writer clears the flag.
-All of these hold, or nothing is named: the modification has no writer
-once its lookup settled, and the file was already gone when it was handled
-(no size); the next event on the file is its delete (not a rename of it
-away), handled at most 2 ms after it (`DELETE_NOTIFIED_MODIFY_MAX_GAP_US`),
-with nothing else on the file between them or within that gap after the
-delete; the namespace record nearest before each of the two was handled is
-the same delete of the file (`l7_etw::file_deletion_at`: a delete through
-an object or by name, or the close of an object opened to delete its file;
-never a rename request, which the table records at both names, refused
-ones included), by a process the session knew, and the delete event names
-no other measured remover; the modification was handled at most 5 s after
-that delete's kernel time (`DELETE_NOTIFIED_MODIFY_MAX_LAG_MS`); the access
-record gave up on nothing of the file at the modification's handling or at
-the delete (`forgot_at`: where it did, it may have dropped another
-process's operations); and at the delete's kernel time the close that
-raised the notifications is the remover's, vouched for as a measured
-closer (no other process closed the file within the delivery window
-before it, nobody used it after). Both notifications come from the
-delete, in one directory-change buffer, so the 2 ms gap is the monitor's
-own handling of the first (70 to 78 µs in the three cases seen on that
-host); it says the two were handled together, not when the file system
-raised them. The lag bound is the one on the kernel's clock: from the
-delete's kernel time to the modification's handling. A
+and the event stays unmeasured: only a measured writer clears the flag. All
+of these hold, or nothing is named: the modification has no measured writer
+once its lookup settled (none, or a guess such as a holder of the file's
+directory, which the remover's guess replaces), and the file was already
+gone when it was handled (no size); the next event on the file is its
+delete (not a rename of it away), handled at most 2 ms after it
+(`DELETE_NOTIFIED_MODIFY_MAX_GAP_US`), with nothing else on the file
+between them or within that gap after the delete; the namespace record
+nearest before each of the two was handled is the same delete of the file
+(`l7_etw::file_deletion_at`: a delete through an object or by name, or the
+close of an object opened to delete its file; never a rename request, which
+the table records at both names, refused ones included), by a process the
+session knew, and the delete event names no other measured remover; the
+modification was handled at most 5 s after that delete's kernel time
+(`DELETE_NOTIFIED_MODIFY_MAX_LAG_MS`); the access record gave up on nothing
+of the file at the modification's handling or at the delete (`forgot_at`:
+where it did, it may have dropped another process's operations); and at the
+delete's kernel time the close that raised the notifications is the
+remover's, vouched for as a measured closer (no other process closed the
+file within the delivery window before it, nobody used it after). Both
+notifications come from the delete, in one directory-change buffer, so the
+2 ms gap is the monitor's own handling of the first (70 to 78 µs in the
+three cases seen on that host); it says the two were handled together, not
+when the file system raised them. The lag bound is the one on the kernel's
+clock: from the delete's kernel time to the modification's handling. A
 modification handled within the delivery window of its delete gets the
 remover by the closer route, measured; the guess is for one handled later,
 behind a burst of notifications. The remover did not write the file to
@@ -1622,7 +1625,10 @@ the file system notifies with the delete is named after the remover as a
 guess (`fim::tests::a_modification_notified_with_a_delete_names_its_remover_as_a_guess`);
 outside that shape, and over a writer measured, nothing is named
 (`no_remover_is_named_outside_the_delete_shape`,
-`a_measured_writer_is_never_replaced_by_the_remover`), and a lookup that
+`a_measured_writer_is_never_replaced_by_the_remover`), the remover's guess
+replaces a guess the event was inserted with
+(`the_removers_guess_replaces_a_guess_the_event_was_inserted_with`), and a
+lookup that
 ends without a writer leaves the event unmeasured
 (`a_lookup_that_ends_without_a_writer_leaves_the_event_unmeasured`). Not
 measured on a host yet.

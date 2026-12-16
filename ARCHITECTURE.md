@@ -186,16 +186,18 @@ Attribution is a ladder, tried in order:
    closed it last is named as a guess. The event reads the ETW tables again
    once the session has delivered everything up to it: a record replaces a
    guess, a cached name, or an answer read from an older operation. A
-   sensitive modification still without a writer then, of a file gone when
-   it was handled, whose delete the monitor handled within 2 ms after it with
+   sensitive modification still without a measured writer then (none, or a
+   guess such as a holder of its directory), of a file gone when it was
+   handled, whose delete the monitor handled within 2 ms after it with
    nothing else on the file between, takes the delete's remover from the
    namespace table as a guess (`infer_remover_of_deleted_file`), only when
    that delete is the record nearest before both notifications, at most 5 s
    of kernel time earlier, and its close is the file's measured closer. A
-   guess never clears `writer_unmeasured`: only a measured writer does. The
-   monitor's own lookups are over `fim_attribution::WRITER_SETTLE_MS` (10 s)
-   after the notification: a reader may hold a write without a writer that
-   long before it takes the missing writer as final.
+   guess never clears `writer_unmeasured`, at insertion or later: only a
+   measured writer does. The monitor's own lookups are over
+   `fim_attribution::WRITER_SETTLE_MS` (10 s) after the notification: a
+   reader may hold a write without a measured writer that long before it
+   takes the missing or guessed writer as final.
 
 On Windows the ETW tables keep each operation's kernel time, and a lookup
 takes the operation nearest before the event, never a later one. While the

@@ -85,16 +85,19 @@ pub struct FimEvent {
     /// field reads as measured, which is what every event claimed before.
     #[serde(default)]
     pub writer_inferred: bool,
-    /// No writer was attributed and the monitor cannot show that nobody
-    /// wrote the file: on macOS while the kernel source that names writers
-    /// was not running yet (the Endpoint Security client still in its Full
-    /// Disk Access check after an install, a macOS host, 2026-10-16); on
-    /// Windows for every event without a writer (the kernel session's
+    /// No measured writer was attributed (none, or a guess:
+    /// `writer_inferred`) and the monitor cannot show that nobody wrote the
+    /// file: on macOS while the kernel source that names writers was not
+    /// running yet (the Endpoint Security client still in its Full Disk
+    /// Access check after an install, a macOS host, 2026-10-16); on Windows
+    /// for every event without a measured writer (the kernel session's
     /// tables hold only the operations they could file under the path: a
     /// lookup under way, dropped, never queued, or that found nothing leaves
-    /// it so). Not "nobody wrote it": the measurement was missing, and a
-    /// consumer should read it as degraded evidence, never as an absent
-    /// writer. Cleared only when a measured writer is named: a guess
+    /// it so, and a holder of the file the session does not vouch for, or of
+    /// its directory, is a guess). Not "nobody wrote it": the measurement
+    /// was missing, and a consumer should read it as degraded evidence,
+    /// never as an absent writer. Set at insertion with or without a guess,
+    /// and cleared only when a measured writer is named: a guess
     /// (`writer_inferred`) leaves it as it was, and a measured writer the
     /// monitor demotes to a guess sets it.
     /// `#[serde(default)]`: in a named-field encoding an event without the
