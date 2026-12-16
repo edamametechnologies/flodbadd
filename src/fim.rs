@@ -8578,6 +8578,7 @@ mod layout_hash_tests {
     /// hashed nor marked as measured when it is handled.
     #[cfg(not(target_os = "windows"))]
     #[test]
+    #[serial_test::serial(store_writers)]
     fn nothing_of_the_layout_scope_is_hashed_off_windows() {
         let layout = layout_on_disk();
         let scope = burn_scope(1 << 20);
