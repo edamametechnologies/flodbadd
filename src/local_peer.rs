@@ -3228,9 +3228,11 @@ while True:
         break
     if msg.startswith(b'PARK'):
         held.extend(fds)
+        s.send(b'HELD')
     elif msg.startswith(b'BACK'):
         fd = held.pop()
         socket.send_fds(s, [b'FD'], [fd])
+        s.recv(4)
         os.close(fd)
 time.sleep(1)
 "#;
@@ -3238,6 +3240,9 @@ time.sleep(1)
         /// The parked writer: connects without blocking, parks the socket
         /// and closes its copy before the server can read the connection,
         /// takes it back for the handshake and its call, parks it again.
+        /// Each side closes its copy once the other has the socket: one in
+        /// flight is in no process's descriptors, and macOS can shut it
+        /// down when its last copy is closed meanwhile.
         #[cfg(unix)]
         const PARKED_WRITER: &str = r#"
 import socket, sys, subprocess, os
@@ -3250,16 +3255,19 @@ c.setblocking(False)
 c.connect_ex(('127.0.0.1', port))
 local = c.getsockname()[1]
 socket.send_fds(a, [b'PARK'], [c.fileno()])
+a.recv(4)
 c.close()
 print('PARKED', local, os.getpid(), p.pid, flush=True)
 sys.stdin.readline()
 socket.send_fds(a, [b'BACK'], [])
 msg, fds, _, _ = socket.recv_fds(a, 16, 1)
+a.send(b'TOOK')
 c = socket.socket(fileno=fds[0])
 c.setblocking(True)
 c.recv(1)
 c.sendall(b'CALL')
 socket.send_fds(a, [b'PARK'], [c.fileno()])
+a.recv(4)
 c.close()
 print('WROTE', flush=True)
 sys.stdin.readline()

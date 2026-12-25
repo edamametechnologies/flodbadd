@@ -5047,7 +5047,10 @@ mod tests {
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         let mut status = watcher.delivery_status();
-        while status.probes_seen == 0 && std::time::Instant::now() < deadline {
+        // The event can come back before the write is counted.
+        while (status.probes_seen == 0 || status.probes_written == 0)
+            && std::time::Instant::now() < deadline
+        {
             std::thread::sleep(std::time::Duration::from_millis(200));
             status = watcher.delivery_status();
         }
