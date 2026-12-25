@@ -1563,15 +1563,34 @@ pub(crate) fn opened_to_read(flags: u32) -> bool {
 /// A final symbolic link is followed; the content scan opens no path through
 /// a link. The walk can wait on the file system: it runs only through
 /// `path_resolution`, which bounds it.
+///
+/// The C library's `open` is called itself: musl counts `O_PATH` among the
+/// access mode bits, which `OpenOptions::custom_flags` leaves out, so there
+/// it would open the file to read.
 #[cfg(target_os = "linux")]
 pub(crate) fn open_path(path: &str) -> std::io::Result<Option<std::fs::File>> {
-    use std::io::ErrorKind;
-    use std::os::unix::fs::OpenOptionsExt;
-    match std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(LINUX_O_PATH as i32)
-        .open(path)
-    {
+    use std::ffi::{c_char, c_int, CString};
+    use std::io::{Error, ErrorKind};
+    use std::os::fd::FromRawFd;
+    extern "C" {
+        fn open(path: *const c_char, flags: c_int, ...) -> c_int;
+    }
+    const LINUX_O_CLOEXEC: u32 = 0o2000000;
+    let path = CString::new(path)?;
+    let flags = (LINUX_O_PATH | LINUX_O_CLOEXEC) as c_int;
+    let opened = loop {
+        // SAFETY: `path` ends with a nul byte and outlives the call.
+        let fd = unsafe { open(path.as_ptr(), flags) };
+        if fd >= 0 {
+            // SAFETY: a descriptor just opened, which nothing else owns.
+            break Ok(unsafe { std::fs::File::from_raw_fd(fd) });
+        }
+        let error = Error::last_os_error();
+        if error.kind() != ErrorKind::Interrupted {
+            break Err(error);
+        }
+    };
+    match opened {
         Ok(opened) => Ok(Some(opened)),
         Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             Ok(None)
@@ -4436,6 +4455,41 @@ mod tests {
             .is_empty());
     }
 
+    /// A path opened only by name reads nothing of it, whatever the C
+    /// library: its record carries the flag, a read is refused, a pipe
+    /// nobody writes to does not hold the open, and the descriptor is not
+    /// handed to a child.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_path_opened_by_name_reads_nothing() {
+        use std::io::Read;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        std::fs::write(&path, b"held").unwrap();
+        let mut opened = open_path(path.to_str().unwrap()).unwrap().unwrap();
+        let flags = own_record(&opened).unwrap().flags;
+        assert_eq!(flags & LINUX_O_PATH, LINUX_O_PATH, "{flags:o}");
+        assert_eq!(flags & 0o2000000, 0o2000000, "{flags:o}");
+        assert!(!opened_to_read(flags), "{flags:o}");
+        assert!(opened.read(&mut [0u8; 4]).is_err());
+
+        let pipe = dir.path().join("pipe");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.expect("mkfifo runs").success());
+        let (done, answer) = std::sync::mpsc::channel();
+        let name = pipe.to_str().unwrap().to_string();
+        std::thread::spawn(move || done.send(open_path(&name).unwrap().is_some()));
+        assert_eq!(
+            answer.recv_timeout(std::time::Duration::from_secs(20)),
+            Ok(true),
+            "the open waits for a writer"
+        );
+
+        let none = dir.path().join("none");
+        assert!(open_path(none.to_str().unwrap()).unwrap().is_none());
+        assert!(open_path("/a\0b").is_err());
+    }
+
     /// This process's own descriptors, read as the live scan
     /// reads another process's. Every file is named; those held only
     /// through a descriptor opened `O_PATH` (Linux), write-only or
@@ -4448,7 +4502,6 @@ mod tests {
     #[serial_test::serial(open_files_os_state)]
     fn descriptors_not_opened_for_reading_are_held_without_read() {
         use std::fs::OpenOptions;
-        use std::os::unix::fs::OpenOptionsExt;
         let dir = tempfile::tempdir().unwrap();
         let file = |name: &str| {
             let path = dir.path().join(name);
@@ -4470,14 +4523,11 @@ mod tests {
         let mut unread = vec![write_only];
         #[cfg(target_os = "linux")]
         {
-            const O_PATH: i32 = 0o10000000;
             let path_only = file("path_only");
             let by_path = |path: &std::path::Path| {
-                OpenOptions::new()
-                    .read(true)
-                    .custom_flags(O_PATH)
-                    .open(path)
+                open_path(path.to_str().unwrap())
                     .unwrap()
+                    .expect("the file")
             };
             held.push(by_path(&path_only));
             held.push(by_path(&read_only));
@@ -4485,7 +4535,7 @@ mod tests {
         }
         #[cfg(target_os = "macos")]
         {
-            use std::os::unix::fs::PermissionsExt;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
             const O_EXEC: i32 = 0x4000_0000;
             let exec_only = file("exec_only");
             std::fs::set_permissions(&exec_only, std::fs::Permissions::from_mode(0o700)).unwrap();

@@ -1051,18 +1051,16 @@ not a mount\n\
     mod live {
         use super::super::system::{credentials, facts_of, has_access_list, holding_with};
         use super::super::*;
-        use crate::open_files::own_record;
+        use crate::open_files::{open_path, own_record};
         use std::io::{BufRead, Write};
         use std::os::fd::AsRawFd;
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         use std::process::{Child, Command, Stdio};
 
         fn path_only(path: &Path) -> std::fs::File {
-            std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(super::O_PATH as i32)
-                .open(path)
+            open_path(path.to_str().unwrap())
                 .unwrap()
+                .expect("the path names a file")
         }
 
         /// The output of a command, `None` when it does not run or fails.
@@ -1101,7 +1099,14 @@ not a mount\n\
                 let since = born.duration_since(std::time::UNIX_EPOCH).unwrap();
                 (since.as_secs() as i64, since.subsec_nanos())
             });
-            assert_eq!(facts.identity.born, born);
+            if cfg!(target_env = "gnu") {
+                assert_eq!(facts.identity.born, born);
+            } else if let Some((seconds, _)) = facts.identity.born {
+                // The standard library reads no creation time with another C
+                // library: the file was made just before it was last written.
+                let written = known.mtime();
+                assert!((written - 60..=written).contains(&seconds), "{seconds}");
+            }
             let text = path.to_string_lossy().to_string();
             let kind = output("df", &["--output=fstype", &text]).unwrap_or_default();
             let subvolume = facts.identity.subvolume;

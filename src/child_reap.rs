@@ -166,12 +166,24 @@ pub fn reap_later(mut child: Child) {
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// The state letter of `pid` (`Z` for a zombie), or `None` once no
+    /// process has that id. Read from `/proc`: BusyBox's `ps` takes no pid.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn process_state(pid: u32) -> Option<String> {
+        let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+        let stat = String::from_utf8_lossy(&stat);
+        // The state follows the name, which is in brackets and may hold any.
+        let (_, fields) = stat.rsplit_once(')')?;
+        fields.split_whitespace().next().map(str::to_string)
+    }
 
     /// What `ps` says of `pid`: its state letters (`Z` for a zombie), or
     /// `None` once no process has that id.
-    fn process_state(pid: u32) -> Option<String> {
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn process_state(pid: u32) -> Option<String> {
         let output = Command::new("ps")
             .args(["-o", "stat=", "-p", &pid.to_string()])
             .output()

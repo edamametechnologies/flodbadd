@@ -268,7 +268,7 @@ mod tests {
     }
 
     /// A live Node process that sets its title: the reader returns the title,
-    /// not the environment it was started with.
+    /// not the environment it was started with, before and after it does.
     #[cfg(target_os = "macos")]
     #[test]
     fn a_live_retitled_node_process_keeps_its_environment_out() {
@@ -282,20 +282,35 @@ mod tests {
         let mut child = std::process::Command::new(node)
             .args([
                 "-e",
-                "process.title = 'flodbadd-retitled'; setTimeout(() => {}, 5000)",
+                "process.title = 'flodbadd-retitled'; setTimeout(() => {}, 60000)",
                 "a",
                 "b",
             ])
             .env("FLODBADD_PROCARGS_TEST", "not-a-real-secret")
             .spawn()
             .expect("spawn node");
-        std::thread::sleep(std::time::Duration::from_millis(1500));
-        let args = macos_command_line(child.id());
+        // Node takes seconds to start on a busy host.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let environment_out = |args: &[String]| {
+            args.iter()
+                .all(|a| !a.contains("FLODBADD_PROCARGS_TEST") && !a.contains("not-a-real-secret"))
+        };
+        let args = loop {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let args = macos_command_line(child.id());
+            let retitled = args
+                .as_ref()
+                .is_some_and(|args| args.first().is_some_and(|a| a == "flodbadd-retitled"));
+            let leaked = args.as_ref().is_some_and(|args| !environment_out(args));
+            if retitled || leaked || std::time::Instant::now() >= deadline {
+                break args;
+            }
+        };
         let _ = child.kill();
         let _ = child.wait();
         let args = args.expect("own child's arguments are readable");
         assert!(
-            args.iter().all(|a| !a.contains("FLODBADD_PROCARGS_TEST")),
+            environment_out(&args),
             "environment read as arguments: {args:?}"
         );
         assert_eq!(

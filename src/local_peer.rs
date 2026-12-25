@@ -3335,7 +3335,15 @@ p.wait()
                 // No kernel record of another process's socket to read
                 // here: never settled by the park.
                 assert!(connection.unresolved().is_some());
-                assert!(connection.kernel_record_missing_reads > 0);
+                // In a nested pid namespace (a container) the record is read
+                // and names a pid of the host's namespace: no process here.
+                let foreign = matches!(
+                    &connection.kernel_at_accept,
+                    KernelRecord::Named { processes } if processes.iter().all(|named| {
+                        crate::process_events::process_start_ms(named.pid).is_none()
+                    })
+                );
+                assert!(connection.kernel_record_missing_reads > 0 || foreign);
                 println!("the kernel record of another process's socket is not readable here: unresolved");
                 return;
             }

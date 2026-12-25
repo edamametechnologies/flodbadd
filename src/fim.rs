@@ -8434,17 +8434,13 @@ mod tests {
         let pid = match lsof_holder(&mut stuck, std::time::Duration::from_millis(300), || {
             noted = true
         }) {
-            Err(LsofOverran { pid }) => pid.to_string(),
+            Err(LsofOverran { pid }) => pid,
             other => panic!("sleep 30 answered: {other:?}"),
         };
         assert!(noted, "the overrun was not noted");
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
-        let state = Command::new("ps")
-            .args(["-o", "stat=", "-p", &pid])
-            .output()
-            .expect("ps runs");
-        let state = String::from_utf8_lossy(&state.stdout).trim().to_string();
-        assert!(state.is_empty(), "child {pid} left behind in state {state}");
+        let state = crate::child_reap::tests::process_state(pid);
+        assert_eq!(state, None, "child {pid} left behind");
     }
 
     /// An `lsof` that answers in time is read as before.
