@@ -80,7 +80,7 @@ src/
 ├── fim.rs                # Watcher, event-source selection, writer attribution, backfill
 ├── fim_events.rs         # FimEvent and the bounded event store
 ├── fim_es.rs             # macOS: Endpoint Security as the event source
-├── fim_fanotify.rs       # Linux: kernel-time writer and creator tables (needs ebpf too)
+├── fim_fanotify.rs       # Linux: kernel-time writer, creator and removal tables (needs ebpf too)
 ├── fim_attribution.rs    # Watch roots published to the sensors, the writer settle time; always compiled
 ├── fim_delivery.rs       # Delivery probe: do events still reach the watcher
 ├── sensitive_paths.rs    # The sensitive-path catalog (labels, watch roots, credential set)
@@ -126,7 +126,7 @@ depends on the platform:
 | Platform | Event source | Writer attached by |
 |---|---|---|
 | macOS | Endpoint Security (`fim_es.rs`) when its client is up; FSEvents through `notify` otherwise, handing over to Endpoint Security if the client comes up later | The ES message itself |
-| Linux | inotify through `notify` | The fanotify writer and creator tables (`fim_fanotify.rs`) |
+| Linux | inotify through `notify` | The fanotify writer, creator and removal tables (`fim_fanotify.rs`) |
 | Windows | `ReadDirectoryChangesW` through `notify` | The ETW FileIo tables (`l7_etw.rs`), with a deferred worker that asks again at 2 s and 8 s, and settles a sensitive write's holders and closer once the session has delivered past it |
 
 The roots come in three classes (`FimWatchRoots`). Every event under an
@@ -173,7 +173,8 @@ Attribution is a ladder, tried in order:
 
 1. The kernel table of the platform's sensor, answered at event time. On
    Linux, a file no fanotify mark caught can still take the creator of the
-   new directory it landed in, as an inferred writer.
+   new directory it landed in, as an inferred writer; so can the delete of one,
+   in the pass before a read.
 2. A path-keyed cache of earlier answers (5,000 entries, 10 s, 60 s for a
    negative answer).
 3. A live probe of who holds the path open: `lsof` plus `sysinfo` on macOS and
@@ -212,8 +213,11 @@ had.
 
 A delete or rename is attributed to its actor only where the kernel names
 that actor: the Endpoint Security event itself on macOS, the ETW namespace
-table on Windows. fanotify reports writers only, so on Linux a delete is not
-looked up. Attribution is limited to sensitive, temp-staging and labelled paths
+table on Windows, and on Linux a third fanotify group, which reports the deletes
+and renames of files in every marked directory. That group has a queue of its
+own, so a large tree removed at once can only cost names of removers, not
+creations or store operations. A delete is never answered by the path's writer.
+Attribution is limited to sensitive, temp-staging and labelled paths
 so the watcher stays cheap on the common path. A path kept for its catalog label
 alone is looked up in the kernel tables only, never with `lsof` or an
 open-handle scan.
@@ -610,12 +614,12 @@ What each sensor feeds:
 | Evidence | Linux | macOS | Windows |
 |---|---|---|---|
 | Session to process | `tcp_v4_connect` / `tcp_v6_connect` / `tcp_set_state` kprobes into the `l7_connections` map | libproc names the pid; the ES process table adds identity and lineage | TcpIp events (netstat2 resolves first in practice) |
-| File writer | fanotify writer group, plus a creation group in FID mode | The ES file events themselves | FileIo initiation events |
+| File writer | fanotify writer group, plus a creation group and a removal group in FID mode | The ES file events themselves | FileIo initiation events |
 | Process events | `sched_process_exec` / `fork` / `exit` tracepoints, a `/proc` rundown of running processes at attach | `NOTIFY_EXEC` / `FORK` / `EXIT`, a rundown of running processes at subscribe time | Process Start / End (with the creating process), and the DCStart rundown |
 | Cross-process memory access | `ptrace_may_access` kprobe (`lsm/ptrace_access_check` as fallback) | `NOTIFY_GET_TASK`, `NOTIFY_GET_TASK_READ` | `PsOpenProcess` from the Kernel-Audit-API-Calls provider |
 | Egress intent | cgroup `connect4/6`, `sendmsg4/6` hooks | -- | -- |
 | Credential opens | fanotify open marks on the credential directories | A second ES client with target-path muting | FileIo opens, filtered |
-| Store writers | Both fanotify groups | ES file events | FileIo events, with the directory notification |
+| Store writers | The fanotify writer and creation groups | ES file events | FileIo events, with the directory notification |
 
 Every sensor is observe-only and fail-open. None takes an authorization or
 permission event, and the hooks that could deny (the LSM fallback, the cgroup

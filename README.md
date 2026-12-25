@@ -37,7 +37,7 @@ What each sensor adds:
 | | macOS | Windows | Linux |
 |---|---|---|---|
 | Session to process | libproc names the pid; the process table adds identity and lineage at kernel time | TcpIp events, consulted before netstat2 (which already resolves instant-close sessions) | kprobes on `tcp_v4_connect` / `tcp_v6_connect` / `tcp_set_state` |
-| File writer attribution | The Endpoint Security file events are the FIM event source | FileIo events: writers, and who deleted or renamed | fanotify writer group, plus a creation group for new directories |
+| File writer attribution | The Endpoint Security file events are the FIM event source | FileIo events: writers, and who deleted or renamed | fanotify writer group, a creation group for new directories, and a removal group: who deleted or renamed |
 | Process events | exec / fork / exit, plus a rundown of running processes | Process start / end, plus the DCStart rundown | `sched_process_*` tracepoints |
 | Cross-process memory access | `GET_TASK`, `GET_TASK_READ` | `PsOpenProcess` (Kernel-Audit-API-Calls) | `ptrace_may_access` kprobe |
 | Credential-file opens | A second client with target-path muting | FileIo opens | fanotify open marks |

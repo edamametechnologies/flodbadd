@@ -19,7 +19,7 @@ feature set (its `nix` dependency):
 
 | Sensor | Mechanism | Consumer |
 |---|---|---|
-| FIM writer and creator attribution | Two fanotify groups, `fim_fanotify.rs` (needs `fim` as well) | `fim.rs` tiered attribution, `store_writers.rs` record |
+| FIM writer, creator and remover attribution | Three fanotify groups, `fim_fanotify.rs` (needs `fim` as well) | `fim.rs` tiered attribution, `store_writers.rs` record |
 | Credential-open memory | fanotify `FAN_OPEN` marks plus an inotify creation watch, `credential_opens.rs` | `credential_opens::recent_for_pid` |
 
 The first also joins the BPF exec stream, to name a writer that has already
@@ -459,7 +459,7 @@ new name, which the module parses by hand from the `fanotify_event_info_fid`
 record and resolves with `open_by_handle_at` against an open handle it keeps
 per watch root. Then, for each creation:
 
-- **A directory** is marked at once in both groups, with up to 64
+- **A directory** is marked at once in every group, with up to 64
   subdirectories that already exist in it (`CREATED_SUBTREE_MARKS`: the ones
   made in the race before the mark), under the reserve rules above. Its
   creator goes into the creator table.
@@ -485,9 +485,39 @@ The group fails open in three ways, and its counters say which:
 In every case the writer table works as it did before the group existed: new
 directories are marked from the notify watcher only.
 
+### Removal group
+
+A third group, also in FID mode, reports who deletes and who renames a file
+(`FAN_DELETE | FAN_MOVED_FROM | FAN_MOVED_TO`) on every directory the writer
+group marks. `get_file_remover_attribution(path, event_ms)` answers from its
+table, for the old name and the new name of a rename.
+
+- **Its own queue and reader.** A large tree removed at once can overflow the
+  queue. The same events in the creation group would then have dropped
+  creations and store operations; here an overflow costs the names of some
+  removers (`removed_total()` counts both).
+- **Its marks** are bounded by ours (`MAX_DIRECTORY_MARKS`) and opened with
+  `FAN_UNLIMITED_MARKS`, so they take nothing from the user's limit, which two
+  groups can already fill on a kernel before 5.13.
+- **A directory removed with its files** (`rm -r`) no longer opens by its
+  handle when the records are read. Each marked directory's handle is kept with
+  its path (`name_to_handle_at`), and the record is resolved from that. The same
+  copy answers where `open_by_handle_at` is refused.
+- **Which removal explains an event.** fanotify gives no time, so a record
+  carries the time it was read. The nearest one before the event is taken, then
+  the first one after it, both within `REMOVAL_LAG` (5 s); an older one only
+  once the reader had that long to deliver a newer one. Up to four records are
+  kept per path, for 120 s.
+
+A delete is never answered by the path's writer, its cache or its holders. A
+rename is only where no removal mark covers its directory
+(`removals_watched`). In a directory made just before the event, whose first
+changes no mark saw, the pass before a read names the directory's creator, as an
+inferred actor. Without the group a delete is not looked up, as before 2.4.0.
+
 ### Store-writer record
 
-Both groups also feed `src/store_writers.rs` (3f348ac, 9adb115). A store is a
+The writer group and the creation group also feed `src/store_writers.rs` (3f348ac, 9adb115). A store is a
 set of directories an application keeps one file per unit of work in; the
 file monitor publishes the stores when it starts, replaces them in place while
 it runs (`FimWatcher::replace_stores`) and withdraws them when it stops. While they are published the record keeps, per store file and within

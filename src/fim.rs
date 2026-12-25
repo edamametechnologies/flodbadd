@@ -3639,13 +3639,28 @@ impl AttributionKind {
 
 /// Whether the kernel measures who deleted or renamed a path, apart from who
 /// wrote it: on Windows while the ETW session runs (its namespace table,
-/// `l7_etw::get_file_namespace_attribution`). `l7_etw` reports unavailable on
-/// every other platform, where a delete is not looked up at all (Endpoint
-/// Security's events carry their actor; fanotify knows writers only) and a
-/// rename is answered by the platform's file table as before.
+/// `l7_etw::get_file_namespace_attribution`), on Linux while the fanotify
+/// removal group runs (`fim_fanotify::get_file_remover_attribution`).
+/// Otherwise a delete is not looked up at all (on macOS Endpoint Security's
+/// events carry their actor) and a rename is answered by the platform's file
+/// table.
 fn removal_actor_measured() -> bool {
+    #[cfg(all(target_os = "linux", feature = "ebpf"))]
+    return crate::fim_fanotify::removal_group_active();
+    #[cfg(not(all(target_os = "linux", feature = "ebpf")))]
     crate::l7_etw::is_available()
 }
+
+/// How long the pass before a read asks for the actor of a delete where it
+/// has no bound of its own (`backfill_max_event_age`): as long as the Linux
+/// removal table keeps a record (`fim_fanotify::REMOVAL_KEPT`). A temp tree
+/// removed from directories no mark covers would otherwise be asked for at
+/// every read.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+const DELETE_BACKFILL_MAX_AGE_SECS: i64 = 120;
+#[cfg(all(target_os = "linux", feature = "ebpf"))]
+const _: () =
+    assert!(DELETE_BACKFILL_MAX_AGE_SECS as u64 == crate::fim_fanotify::REMOVAL_KEPT.as_secs());
 
 /// Whether the kernel tables are asked for the actor of `event_type` on
 /// `path`. With the remover measured, a delete or rename is attributed on
@@ -3665,32 +3680,49 @@ fn kernel_lookup_eligible(
     should_attempt_process_attribution(path, is_sensitive, labelled, event_type)
 }
 
-/// The kernel-time actor of an event of `kind` on `path`. On Windows a
+/// The kernel-time actor of an event of `event_type` on `path`. On Windows a
 /// delete or a rename is answered by the ETW namespace table and never by
 /// the writers: the writer table would name whoever wrote the file, a
 /// different process whenever one tool lays a tree down and another removes
 /// it (`git worktree add` / `git worktree remove`),
 /// and a write looked up after its file was removed would name the remover.
-/// Elsewhere the platform's table answers both, as before: Endpoint Security
-/// records unlinks and both names of a rename with their actor; fanotify
-/// knows writers only, so a delete is never asked of it and a rename gets
-/// the path's writer (residue).
+/// The same on Linux with the fanotify removal group, except that a rename
+/// in a directory no mark covers still gets the path's writer, as before
+/// 2.4.0; a delete never does. On macOS one table answers
+/// both: Endpoint Security records unlinks and both names of a rename with
+/// their actor.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn kernel_table_attribution_for(
     path: &str,
-    kind: AttributionKind,
+    event_type: FimEventType,
     event_ms: u64,
 ) -> Option<(u32, String, String)> {
     #[cfg(target_os = "windows")]
     {
-        etw_table_actor(path, kind, event_ms)
+        etw_table_actor(path, AttributionKind::of(event_type), event_ms)
             .map(|actor| (actor.pid, actor.process_name, actor.process_path))
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (kind, event_ms);
+        #[cfg(all(target_os = "linux", feature = "ebpf"))]
+        if AttributionKind::of(event_type) == AttributionKind::Remover {
+            let remover = crate::fim_fanotify::get_file_remover_attribution(path, event_ms);
+            if remover.is_some() || !rename_takes_the_writer(path, event_type) {
+                return remover;
+            }
+        }
+        let _ = event_type;
         kernel_table_attribution(path, event_ms)
     }
+}
+
+/// Whether a delete or a rename the removal table does not answer is still
+/// asked of the path's writers and holders (Linux): a rename in a directory
+/// the removal group does not watch. In one it watches, the record is on its
+/// way, and the writer is another process.
+#[cfg(all(target_os = "linux", feature = "ebpf"))]
+fn rename_takes_the_writer(path: &str, event_type: FimEventType) -> bool {
+    event_type == FimEventType::Rename && !crate::fim_fanotify::removals_watched(path)
 }
 
 /// The ETW operation behind an event of `kind` on `path` handled at
@@ -3775,34 +3807,34 @@ fn backfill_temp_events_from_kernel_tables(store: &FimEventStore, max_events: us
         return 0;
     }
     let mut updated = 0;
-    for (kind, class) in split_by_attribution_kind(&candidates) {
+    for event in &candidates {
         // Each event asks for the operation behind it, at its own time.
-        for event in &class {
-            let event_ms = event_time_ms(event.timestamp);
-            let measured = kernel_table_attribution_for(&event.path, kind, event_ms);
-            let inferred = measured.is_none();
-            let actor = measured.or_else(|| match kind {
-                AttributionKind::Writer => inferred_creator(&event.path, event_ms),
-                AttributionKind::Remover => None,
-            });
-            if let Some((pid, name, proc_path)) = actor {
-                store.update_process_attribution(
-                    &event.uid,
-                    Some(name),
-                    Some(proc_path),
-                    Some(pid),
-                    inferred,
-                );
-                updated += 1;
-            }
+        let event_ms = event_time_ms(event.timestamp);
+        let measured = kernel_table_attribution_for(&event.path, event.event_type, event_ms);
+        let inferred = measured.is_none();
+        // Linux: nothing in a directory just made is recorded before its
+        // mark, neither the first files' writes nor their deletes (a
+        // database's journal).
+        let actor = measured.or_else(|| inferred_creator(&event.path, event_ms));
+        if let Some((pid, name, proc_path)) = actor {
+            store.update_process_attribution(
+                &event.uid,
+                Some(name),
+                Some(proc_path),
+                Some(pid),
+                inferred,
+            );
+            updated += 1;
         }
     }
     updated
 }
 
 /// Whether the kernel-table backfill looks `event` up at `now`: a temp or
-/// labelled (not sensitive) event still missing its actor, young enough for the bound
-/// (`backfill_max_event_age`), on a path the tables record.
+/// labelled event still missing its actor, young enough for the bound
+/// (`backfill_max_event_age`), on a path the tables record. Of the sensitive
+/// events, a delete or a rename while the kernel measures who made it: the
+/// sensitive events' own pass asks for writers.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn temp_backfill_candidate(
     event: &FimEvent,
@@ -3810,12 +3842,20 @@ fn temp_backfill_candidate(
     max_age: Option<chrono::Duration>,
     removal_measured: bool,
 ) -> bool {
+    let removal = AttributionKind::of(event.event_type) == AttributionKind::Remover;
+    let max_age = if event.event_type == FimEventType::Delete {
+        max_age.or(Some(chrono::Duration::seconds(
+            DELETE_BACKFILL_MAX_AGE_SECS,
+        )))
+    } else {
+        max_age
+    };
     process_attribution_missing(event)
-        && !event.is_sensitive
+        && (!event.is_sensitive || (removal && removal_measured))
         && backfill_admits(event.timestamp, now, max_age)
         && kernel_lookup_eligible(
             Path::new(&event.path),
-            false,
+            event.is_sensitive,
             !event.labels.is_empty(),
             event.event_type,
             removal_measured,
@@ -3825,7 +3865,7 @@ fn temp_backfill_candidate(
 /// Candidates split by the actor their lookup asks for. One path can carry
 /// both a write and a delete or rename, and on Windows those are different
 /// facts in different tables, so they are grouped and looked up apart.
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+#[cfg(any(target_os = "windows", test))]
 fn split_by_attribution_kind(candidates: &[FimEvent]) -> Vec<(AttributionKind, Vec<FimEvent>)> {
     [AttributionKind::Writer, AttributionKind::Remover]
         .into_iter()
@@ -3848,11 +3888,35 @@ fn best_effort_process_attribution(
     labelled: bool,
     event_type: FimEventType,
 ) -> (Option<String>, Option<String>, Option<u32>, bool) {
+    let path_str = path.to_string_lossy();
+
+    // A delete or a rename on Linux, while the removal group runs: the
+    // process the kernel saw do it. The record can still be on its way; the
+    // pass before a read asks again. A delete never falls through to the
+    // writers, the cache or the path's holders, nor does a rename the group
+    // watches.
+    #[cfg(all(target_os = "linux", feature = "ebpf"))]
+    if AttributionKind::of(event_type) == AttributionKind::Remover && removal_actor_measured() {
+        let remover = kernel_lookup_eligible(path, is_sensitive, labelled, event_type, true)
+            .then(|| {
+                let now_ms = event_time_ms(Utc::now());
+                crate::fim_fanotify::get_file_remover_attribution(&path_str, now_ms)
+            })
+            .flatten();
+        match remover {
+            Some((pid, name, proc_path)) => {
+                return (Some(name), Some(proc_path), Some(pid), false);
+            }
+            None if !rename_takes_the_writer(&path_str, event_type) => {
+                return (None, None, None, false);
+            }
+            None => {}
+        }
+    }
+
     if !should_attempt_process_attribution(path, is_sensitive, labelled, event_type) {
         return (None, None, None, false);
     }
-
-    let path_str = path.to_string_lossy();
 
     // Tier 1: ES file attribution table (macOS only, zero-cost on other platforms)
     if let Some((pid, name, proc_path)) = crate::l7_es::get_file_attribution(&path_str) {
@@ -4412,6 +4476,18 @@ pub fn backfill_missing_process_attribution(store: &FimEventStore, max_events: u
         .get_recent_sensitive_events_missing_process_attribution(max_events)
         .into_iter()
         .filter(should_backfill_process_attribution)
+        // Linux: a rename the removal group watches was asked for above, and
+        // everything below names a writer or a holder.
+        .filter(|event| {
+            #[cfg(all(target_os = "linux", feature = "ebpf"))]
+            return AttributionKind::of(event.event_type) == AttributionKind::Writer
+                || rename_takes_the_writer(&event.path, event.event_type);
+            #[cfg(not(all(target_os = "linux", feature = "ebpf")))]
+            {
+                let _ = event;
+                true
+            }
+        })
         .collect();
     if candidates.is_empty() {
         return updated_temp;
@@ -4979,10 +5055,10 @@ mod tests {
     /// Root only (`make` runs `--ignored fanotify`). A process makes a
     /// directory and fills it at once, as NSS does with `pki/nssdb`: a key
     /// database and a journal written and removed twice within
-    /// milliseconds. Every create and write the watcher reported carries a
-    /// writer once the drain-time pass ran: the measured one, or the
-    /// directory's creator, as a guess. Skips where the creation group
-    /// cannot run (`fim_fanotify`).
+    /// milliseconds. Every create, write and delete the watcher reported
+    /// carries its process once the drain-time pass ran: the measured one,
+    /// or the directory's creator, as a guess. Skips where the creation
+    /// group cannot run (`fim_fanotify`).
     #[cfg(all(target_os = "linux", feature = "ebpf"))]
     #[test]
     #[ignore = "needs CAP_SYS_ADMIN (root)"]
@@ -5048,9 +5124,7 @@ time.sleep(60)
         .unwrap();
         assert_eq!(line.trim(), "done");
         std::thread::sleep(std::time::Duration::from_secs(2));
-        let written = |event: &FimEvent| {
-            event.path.contains("/pki/nssdb/key4.db") && event.event_type != FimEventType::Delete
-        };
+        let written = |event: &FimEvent| event.path.contains("/pki/nssdb/key4.db");
         let missing = |store: &FimEventStore| {
             store
                 .recent_matching(usize::MAX, |event| {
@@ -5075,10 +5149,15 @@ time.sleep(60)
             .filter(|event| process_attribution_missing(event))
             .collect();
         eprintln!(
-            "{} events, {at_arrival} without a writer at arrival, {} after the drain-time pass, {} inferred (writes {}, creations {}, marks {}, refused {:?}, unresolved {:?})",
+            "{} events, {} of them deletes, {at_arrival} without a process at arrival, {} after the drain-time pass, {} inferred (removals {:?}, writes {}, creations {}, marks {}, refused {:?}, unresolved {:?})",
             events.len(),
+            events
+                .iter()
+                .filter(|event| event.event_type == FimEventType::Delete)
+                .count(),
             left.len(),
             events.iter().filter(|event| event.writer_inferred).count(),
+            fan::removed_total(),
             fan::events_total(),
             fan::created_total(),
             fan::creation_marks_total(),
@@ -5088,7 +5167,7 @@ time.sleep(60)
         assert!(!events.is_empty(), "the watcher reported the writes");
         assert!(
             left.is_empty(),
-            "a write into a new directory kept no writer: {:?}",
+            "an event in a new directory kept no process: {:?}",
             left.iter()
                 .take(3)
                 .map(|event| (&event.path, event.event_type))
@@ -5103,6 +5182,130 @@ time.sleep(60)
                 event.process_path
             );
         }
+        watcher.stop();
+    }
+
+    /// Root only (`make` runs `--ignored fanotify`). Who deletes and who
+    /// renames a credential file is the process that did it, never the one
+    /// that wrote it: a file deleted on its own, one renamed, and a whole
+    /// directory removed with its files, whose handle no longer opens when
+    /// the records are read. Measured, not a guess: the files and their
+    /// directories are there, marked, before the processes run.
+    #[cfg(all(target_os = "linux", feature = "ebpf"))]
+    #[test]
+    #[ignore = "needs CAP_SYS_ADMIN (root)"]
+    fn fanotify_names_who_deletes_and_who_renames() {
+        use crate::fim_fanotify as fan;
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+                fan::forget_directory(&self.0);
+            }
+        }
+        const FILES: usize = 12;
+        let base = PathBuf::from(format!("/var/lib/flodbadd-removal-{}", std::process::id()));
+        let _cleanup = Cleanup(base.clone());
+        let (single, tree) = (base.join("single/.ssh"), base.join("tree/.ssh"));
+        for dir in [&single, &tree] {
+            std::fs::create_dir_all(dir).unwrap();
+            for i in 0..FILES {
+                std::fs::write(dir.join(format!("id_rsa_{i}")), b"k").unwrap();
+            }
+        }
+        let roots = FimWatchRoots::defaults(vec![base.clone()]);
+        let watcher = FimWatcher::start_with_roots(roots, FimConfig::default()).unwrap();
+        assert!(fan::is_active(), "fanotify init failed (are we root?)");
+        if !fan::removal_group_active() || fan::creation_marks_total() == 0 {
+            eprintln!("the removal group cannot run here; nothing to measure");
+            return;
+        }
+        // Every process stays alive until the events are read: the exec ring
+        // that names one already gone is fed by the process sensor, which
+        // does not run here.
+        let mut children = Vec::new();
+        let mut python = |script: &str, args: &[&Path]| -> Option<u32> {
+            let mut child = std::process::Command::new("python3")
+                .arg("-c")
+                .arg(format!(
+                    "import os, shutil, sys, time\na = sys.argv[1:]\n{script}\nprint('done', flush=True)\ntime.sleep(60)"
+                ))
+                .args(args)
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .ok()?;
+            let mut line = String::new();
+            let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+            std::io::BufRead::read_line(&mut out, &mut line).unwrap();
+            assert_eq!(line.trim(), "done", "{script}");
+            let pid = child.id();
+            children.push(child);
+            Some(pid)
+        };
+        // One process writes every file first: the writer table then names a
+        // process that is not the one that removes them.
+        let written = python(
+            "for d in a:\n  for f in os.listdir(d):\n    open(os.path.join(d, f), 'w').write('w')",
+            &[&single, &tree],
+        );
+        if written.is_none() {
+            eprintln!("python3 is not installed here (Alpine's container legs)");
+            return;
+        }
+        let text = |path: &Path| path.to_string_lossy().to_string();
+        let mut expected: Vec<(String, FimEventType, u32)> = Vec::new();
+        for i in 0..FILES {
+            let old = single.join(format!("id_rsa_{i}"));
+            if i % 2 == 0 {
+                let pid = python("os.unlink(a[0])", &[&old]).unwrap();
+                expected.push((text(&old), FimEventType::Delete, pid));
+            } else {
+                let new = single.join(format!("id_rsa_moved_{i}"));
+                let pid = python("os.rename(a[0], a[1])", &[&old, &new]).unwrap();
+                expected.push((text(&old), FimEventType::Rename, pid));
+                expected.push((text(&new), FimEventType::Rename, pid));
+            }
+        }
+        let tree_pid = python("shutil.rmtree(a[0])", &[&base.join("tree")]).unwrap();
+        for i in 0..FILES {
+            let path = tree.join(format!("id_rsa_{i}"));
+            expected.push((text(&path), FimEventType::Delete, tree_pid));
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        for _ in 0..4 {
+            backfill_missing_process_attribution(watcher.store(), usize::MAX);
+        }
+        for mut child in children {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let mut wrong = Vec::new();
+        let mut seen = 0usize;
+        for (path, event_type, pid) in &expected {
+            let events = watcher.store().recent_matching(usize::MAX, |event| {
+                &event.path == path && event.event_type == *event_type
+            });
+            seen += usize::from(!events.is_empty());
+            for event in events {
+                if event.process_pid != Some(*pid) || event.writer_inferred {
+                    wrong.push((
+                        event.path.clone(),
+                        event.event_type,
+                        event.process_name.clone(),
+                        event.process_pid,
+                        *pid,
+                    ));
+                }
+            }
+        }
+        eprintln!(
+            "{} events expected, {seen} seen, {} not named to their process (removals {:?})",
+            expected.len(),
+            wrong.len(),
+            fan::removed_total()
+        );
+        assert_eq!(seen, expected.len(), "the watcher reported every change");
+        assert!(wrong.is_empty(), "{:?}", &wrong[..wrong.len().min(5)]);
         watcher.stop();
     }
 
@@ -8498,8 +8701,9 @@ time.sleep(60)
         assert!(may_probe_for_actor(Path::new("/tmp/x/key4.db"), false));
     }
 
-    /// Without a measured remover (macOS outside Endpoint Security, Linux, a
-    /// Windows host without the ETW session) a non-sensitive delete is not
+    /// Without a measured remover (macOS outside Endpoint Security, Linux
+    /// without the fanotify removal group, a Windows host without the ETW
+    /// session) a non-sensitive delete is not
     /// looked up: every table left would name its writer. With it, a delete
     /// or a rename is looked up on the paths a write is.
     #[test]
@@ -8615,6 +8819,39 @@ time.sleep(60)
         assert!(split_by_attribution_kind(&candidates[1..3])
             .iter()
             .all(|(kind, _)| *kind == AttributionKind::Writer));
+    }
+
+    /// The kernel-table pass asks for the actor of a sensitive delete or
+    /// rename while removers are measured, never for a sensitive write (that
+    /// event has its own pass), and for a delete only as long as a removal
+    /// record is kept.
+    #[test]
+    fn the_kernel_pass_asks_who_deleted_a_sensitive_file() {
+        let secret = "/home/test/.ssh/id_rsa";
+        let now = Utc::now();
+        let candidate = |event_type, sensitive, age_secs, bound, measured| {
+            let mut event = attribution_test_event(secret, sensitive, event_type);
+            event.timestamp = now - chrono::Duration::seconds(age_secs);
+            temp_backfill_candidate(&event, now, bound, measured)
+        };
+        for event_type in [FimEventType::Delete, FimEventType::Rename] {
+            assert!(candidate(event_type, true, 1, None, true));
+            assert!(!candidate(event_type, true, 1, None, false));
+        }
+        for event_type in [FimEventType::Create, FimEventType::Modify] {
+            assert!(!candidate(event_type, true, 1, None, true));
+        }
+        let kept = DELETE_BACKFILL_MAX_AGE_SECS;
+        assert!(candidate(FimEventType::Delete, true, kept, None, true));
+        assert!(!candidate(FimEventType::Delete, true, kept + 1, None, true));
+        assert!(candidate(FimEventType::Rename, true, kept + 1, None, true));
+        // A platform's own bound stands (Windows).
+        let bound = Some(chrono::Duration::seconds(10));
+        assert!(!candidate(FimEventType::Delete, true, 11, bound, true));
+        // An actor already named is not asked for again.
+        let mut named = attribution_test_event(secret, true, FimEventType::Delete);
+        named.process_name = Some("rm".to_string());
+        assert!(!temp_backfill_candidate(&named, now, None, true));
     }
 
     #[test]
