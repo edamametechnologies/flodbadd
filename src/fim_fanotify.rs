@@ -1056,9 +1056,18 @@ fn handle_key(handle_type: i32, handle: &[u8]) -> Vec<u8> {
     key
 }
 
-/// The file handle of an open directory, `None` on a filesystem without
-/// them.
+/// The file handle of an open directory as a record carries it, `None` on a
+/// filesystem without them. Asked for as an identifier first
+/// (`AT_HANDLE_FID`, Linux 6.5): that is what the FID groups encode, and all
+/// an overlayfs gives (a container's root), whose handles cannot be opened.
 fn directory_handle(dir: &std::fs::File) -> Option<Vec<u8>> {
+    const AT_HANDLE_FID: libc::c_int = 0x200;
+    [AT_HANDLE_FID, 0]
+        .into_iter()
+        .find_map(|flags| encoded_directory_handle(dir, flags))
+}
+
+fn encoded_directory_handle(dir: &std::fs::File, flags: libc::c_int) -> Option<Vec<u8>> {
     // MAX_HANDLE_SZ of the kernel; a libc::file_handle, then its bytes.
     const MAX_HANDLE_BYTES: usize = 128;
     #[repr(C, align(8))]
@@ -1074,7 +1083,7 @@ fn directory_handle(dir: &std::fs::File) -> Option<Vec<u8>> {
             c".".as_ptr(),
             raw.0.as_mut_ptr().cast::<libc::file_handle>(),
             &mut mount_id,
-            0,
+            flags,
         )
     };
     if status != 0 {
@@ -2244,7 +2253,7 @@ mod tests {
         assert_eq!(keys[0], handle_key(1, &[1, 2, 3]));
         assert_ne!(keys[0], keys[1]);
         // The same directory gives the same handle, another one another;
-        // none at all where the filesystem has none (overlayfs).
+        // none at all where the filesystem has none.
         let base = std::env::temp_dir().join(format!("fan-handle-{}", std::process::id()));
         let (a, b) = (base.join("a"), base.join("b"));
         std::fs::create_dir_all(&a).unwrap();

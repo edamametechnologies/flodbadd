@@ -5216,7 +5216,8 @@ time.sleep(60)
         let roots = FimWatchRoots::defaults(vec![base.clone()]);
         let watcher = FimWatcher::start_with_roots(roots, FimConfig::default()).unwrap();
         assert!(fan::is_active(), "fanotify init failed (are we root?)");
-        if !fan::removal_group_active() || fan::creation_marks_total() == 0 {
+        let watched = |dir: &Path| fan::removals_watched(&dir.join("f").to_string_lossy());
+        if !fan::removal_group_active() || !watched(&single) || !watched(&tree) {
             eprintln!("the removal group cannot run here; nothing to measure");
             return;
         }

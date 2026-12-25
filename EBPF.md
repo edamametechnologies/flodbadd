@@ -502,7 +502,9 @@ table, for the old name and the new name of a rename.
 - **A directory removed with its files** (`rm -r`) no longer opens by its
   handle when the records are read. Each marked directory's handle is kept with
   its path (`name_to_handle_at`), and the record is resolved from that. The same
-  copy answers where `open_by_handle_at` is refused.
+  copy answers where `open_by_handle_at` is refused, and on an overlayfs (a
+  container's root), which only gives handles that cannot be opened
+  (`AT_HANDLE_FID`, Linux 6.5).
 - **Which removal explains an event.** fanotify gives no time, so a record
   carries the time it was read. The nearest one before the event is taken, then
   the first one after it, both within `REMOVAL_LAG` (5 s); an older one only
