@@ -1933,7 +1933,8 @@ fn translate_notify_event_with_attribution(
 
         let labels = classify_sensitive_path_labels_sync(&[path_str.clone()]);
         // Attribution is expensive and platform-dependent, so only attempt it for
-        // sensitive or temp-ish paths that are likely to matter for vuln correlation.
+        // sensitive or temp-ish paths that are likely to matter for vuln correlation;
+        // a path only the catalog labels gets the kernel tables, never a probe.
         let (process_name, process_path, process_pid, writer_inferred) = match attribution {
             Some((pid, name, proc_path)) if !name.is_empty() || !proc_path.is_empty() => (
                 Some(name.to_string()).filter(|n| !n.is_empty()),
@@ -1941,7 +1942,7 @@ fn translate_notify_event_with_attribution(
                 Some(pid).filter(|pid| *pid > 0),
                 false,
             ),
-            _ => best_effort_process_attribution(path, sensitive, event_type),
+            _ => best_effort_process_attribution(path, sensitive, !labels.is_empty(), event_type),
         };
         let writer_unmeasured = unmeasured_at_insertion(
             process_name.is_some() || process_path.is_some(),
@@ -2416,8 +2417,8 @@ struct FimAttributionWorkItem {
 /// Which ETW table an event asks once the session has delivered everything
 /// up to it: `None` when no session runs or when no table records its kind.
 ///
-/// - A write under a temp root or to a sensitive file whose writer is
-///   missing or only guessed (`writer_inferred`: a holder of the file or of
+/// - A write under a temp root, to a sensitive file or to a labelled one
+///   whose writer is missing or only guessed (`writer_inferred`: a holder of the file or of
 ///   a parent) asks the writers. The notification is usually handled before
 ///   the write's record arrives, and the record replaces the guess
 ///   (`FimEventStore::attribute_measured_actor`). Until 2.3.4 a sensitive
@@ -2449,13 +2450,18 @@ fn deferred_lookup_kind(
         return None;
     }
     let path = Path::new(&event.path);
+    let labelled = !event.labels.is_empty();
     let kind = AttributionKind::of(event.event_type);
     let queue = match kind {
-        AttributionKind::Remover => {
-            kernel_lookup_eligible(path, event.is_sensitive, event.event_type, etw_available)
-        }
+        AttributionKind::Remover => kernel_lookup_eligible(
+            path,
+            event.is_sensitive,
+            labelled,
+            event.event_type,
+            etw_available,
+        ),
         AttributionKind::Writer => {
-            should_attempt_process_attribution(path, event.is_sensitive, event.event_type)
+            should_attempt_process_attribution(path, event.is_sensitive, labelled, event.event_type)
         }
     };
     queue.then_some(kind)
@@ -3559,6 +3565,7 @@ fn unmeasured_at_insertion(
 fn should_attempt_process_attribution(
     path: &Path,
     is_sensitive: bool,
+    labelled: bool,
     event_type: FimEventType,
 ) -> bool {
     if is_sensitive {
@@ -3569,7 +3576,18 @@ fn should_attempt_process_attribution(
         return false;
     }
 
-    is_temp_attribution_path(path)
+    labelled || is_temp_attribution_path(path)
+}
+
+/// Whether the actor of an event on `path` may be probed for (who holds the
+/// file open now: `lsof`, the open handles) where no kernel table names it.
+/// Not for an event kept for its catalog label alone ([`should_keep_fim_event`],
+/// rule 4: `~/.claude/`, `~/.kube/`, `key4.db`): the consumers read such a
+/// file as sensitive, so its writer matters, but an agent writes under its
+/// own directory all day, and a probe per write costs more than the write.
+/// The kernel tables answer for it, at arrival and at drain time.
+fn may_probe_for_actor(path: &Path, is_sensitive: bool) -> bool {
+    is_sensitive || is_temp_attribution_path(path)
 }
 
 /// The temp staging roots whose non-sensitive events are attributed.
@@ -3631,18 +3649,20 @@ fn removal_actor_measured() -> bool {
 
 /// Whether the kernel tables are asked for the actor of `event_type` on
 /// `path`. With the remover measured, a delete or rename is attributed on
-/// the same paths as a write (sensitive, or a temp staging root); otherwise
+/// the same paths as a write (sensitive, labelled, or a temp staging root);
+/// otherwise
 /// [`should_attempt_process_attribution`] decides, as before.
 fn kernel_lookup_eligible(
     path: &Path,
     is_sensitive: bool,
+    labelled: bool,
     event_type: FimEventType,
     removal_measured: bool,
 ) -> bool {
     if removal_measured && AttributionKind::of(event_type) == AttributionKind::Remover {
-        return is_sensitive || is_temp_attribution_path(path);
+        return is_sensitive || labelled || is_temp_attribution_path(path);
     }
-    should_attempt_process_attribution(path, is_sensitive, event_type)
+    should_attempt_process_attribution(path, is_sensitive, labelled, event_type)
 }
 
 /// The kernel-time actor of an event of `kind` on `path`. On Windows a
@@ -3715,8 +3735,25 @@ fn kernel_table_attribution(path: &str, event_ms: u64) -> Option<(u32, String, S
     None
 }
 
-/// Kernel-table-only backfill for temp-staging events still missing a
-/// writer. The notify event for a fresh drop can be handled before the
+/// The creator of the directory `path` was made in, when that directory was
+/// itself just made at the event's time, as a guess at the writer (Linux,
+/// tier 1b of [`best_effort_process_attribution`]; no other sensor records
+/// it). Asked again at drain time: the notification of the first file of a
+/// new store is often handled before the sensor thread has recorded the
+/// directory's creation.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn inferred_creator(path: &str, event_ms: u64) -> Option<(u32, String, String)> {
+    #[cfg(all(target_os = "linux", feature = "ebpf"))]
+    return crate::fim_fanotify::get_inferred_creator_attribution(path, event_ms);
+    #[cfg(not(all(target_os = "linux", feature = "ebpf")))]
+    {
+        let _ = (path, event_ms);
+        None
+    }
+}
+
+/// Kernel-table-only backfill for temp-staging and labelled events still
+/// missing a writer. The notify event for a fresh drop can be handled before the
 /// kernel table has the entry (FSEvents fired on the write; the ES WRITE
 /// message is still in flight), and a single-write drop never gets a second
 /// event to retry on -- so the security gate's macOS `temp_modify` finding
@@ -3742,15 +3779,19 @@ fn backfill_temp_events_from_kernel_tables(store: &FimEventStore, max_events: us
         // Each event asks for the operation behind it, at its own time.
         for event in &class {
             let event_ms = event_time_ms(event.timestamp);
-            if let Some((pid, name, proc_path)) =
-                kernel_table_attribution_for(&event.path, kind, event_ms)
-            {
+            let measured = kernel_table_attribution_for(&event.path, kind, event_ms);
+            let inferred = measured.is_none();
+            let actor = measured.or_else(|| match kind {
+                AttributionKind::Writer => inferred_creator(&event.path, event_ms),
+                AttributionKind::Remover => None,
+            });
+            if let Some((pid, name, proc_path)) = actor {
                 store.update_process_attribution(
                     &event.uid,
                     Some(name),
                     Some(proc_path),
                     Some(pid),
-                    false,
+                    inferred,
                 );
                 updated += 1;
             }
@@ -3759,8 +3800,8 @@ fn backfill_temp_events_from_kernel_tables(store: &FimEventStore, max_events: us
     updated
 }
 
-/// Whether the kernel-table backfill looks `event` up at `now`: a temp (not
-/// sensitive) event still missing its actor, young enough for the bound
+/// Whether the kernel-table backfill looks `event` up at `now`: a temp or
+/// labelled (not sensitive) event still missing its actor, young enough for the bound
 /// (`backfill_max_event_age`), on a path the tables record.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn temp_backfill_candidate(
@@ -3775,6 +3816,7 @@ fn temp_backfill_candidate(
         && kernel_lookup_eligible(
             Path::new(&event.path),
             false,
+            !event.labels.is_empty(),
             event.event_type,
             removal_measured,
         )
@@ -3803,9 +3845,10 @@ fn split_by_attribution_kind(candidates: &[FimEvent]) -> Vec<(AttributionKind, V
 fn best_effort_process_attribution(
     path: &Path,
     is_sensitive: bool,
+    labelled: bool,
     event_type: FimEventType,
 ) -> (Option<String>, Option<String>, Option<u32>, bool) {
-    if !should_attempt_process_attribution(path, is_sensitive, event_type) {
+    if !should_attempt_process_attribution(path, is_sensitive, labelled, event_type) {
         return (None, None, None, false);
     }
 
@@ -3830,9 +3873,13 @@ fn best_effort_process_attribution(
     // one.
     #[cfg(all(target_os = "linux", feature = "ebpf"))]
     if let Some((pid, name, proc_path)) =
-        crate::fim_fanotify::get_inferred_creator_attribution(&path_str)
+        crate::fim_fanotify::get_inferred_creator_attribution(&path_str, event_time_ms(Utc::now()))
     {
         return (Some(name), Some(proc_path), Some(pid), true);
+    }
+
+    if !may_probe_for_actor(path, is_sensitive) {
+        return (None, None, None, false);
     }
 
     // Tier 2: in-memory lsof result cache (positive or negative). The cache
@@ -3864,6 +3911,7 @@ fn best_effort_process_attribution(
 fn best_effort_process_attribution(
     path: &Path,
     is_sensitive: bool,
+    labelled: bool,
     event_type: FimEventType,
 ) -> (Option<String>, Option<String>, Option<u32>, bool) {
     let path_str = path.to_string_lossy();
@@ -3880,7 +3928,7 @@ fn best_effort_process_attribution(
     // is read again once the session has caught up (`NotifyAnswer`).
     let event_ms = event_time_ms(Utc::now());
     if AttributionKind::of(event_type) == AttributionKind::Remover && removal_actor_measured() {
-        if !kernel_lookup_eligible(path, is_sensitive, event_type, true) {
+        if !kernel_lookup_eligible(path, is_sensitive, labelled, event_type, true) {
             return (None, None, None, false);
         }
         return match crate::l7_etw::file_namespace_actor_at(&path_str, event_ms) {
@@ -3903,7 +3951,7 @@ fn best_effort_process_attribution(
         };
     }
 
-    if !should_attempt_process_attribution(path, is_sensitive, event_type) {
+    if !should_attempt_process_attribution(path, is_sensitive, labelled, event_type) {
         return (None, None, None, false);
     }
 
@@ -3925,6 +3973,12 @@ fn best_effort_process_attribution(
             Some(actor.pid),
             false,
         );
+    }
+
+    // A labelled event: the table, now and once more when the session has
+    // caught up (the deferred lookup), and no probe (`may_probe_for_actor`).
+    if !may_probe_for_actor(path, is_sensitive) {
+        return (None, None, None, false);
     }
 
     // Tier 2: in-memory cache (positive or negative). Path-keyed: it
@@ -4074,6 +4128,7 @@ fn best_effort_process_attribution(
 fn best_effort_process_attribution(
     _path: &Path,
     _is_sensitive: bool,
+    _labelled: bool,
     _event_type: FimEventType,
 ) -> (Option<String>, Option<String>, Option<u32>, bool) {
     (None, None, None, false)
@@ -4363,11 +4418,15 @@ pub fn backfill_missing_process_attribution(store: &FimEventStore, max_events: u
     }
 
     let (path_order, mut uids_by_path) = group_backfill_candidates_by_path(&candidates);
+    let event_ms: std::collections::HashMap<&str, u64> = candidates
+        .iter()
+        .map(|event| (event.uid.as_str(), event_time_ms(event.timestamp)))
+        .collect();
     let mut updated = 0;
     let mut tier3_probes = 0usize;
 
     for path in path_order {
-        let Some(uids) = uids_by_path.remove(&path) else {
+        let Some(mut uids) = uids_by_path.remove(&path) else {
             continue;
         };
 
@@ -4387,6 +4446,21 @@ pub fn backfill_missing_process_attribution(store: &FimEventStore, max_events: u
                 );
                 updated += 1;
             }
+            continue;
+        }
+
+        // Tier 1b (Linux): the creator of the directory just made, each
+        // event at its own time.
+        uids.retain(|uid| {
+            let at = event_ms.get(uid.as_str()).copied().unwrap_or(0);
+            let Some((pid, name, proc_path)) = inferred_creator(&path, at) else {
+                return true;
+            };
+            store.update_process_attribution(uid, Some(name), Some(proc_path), Some(pid), true);
+            updated += 1;
+            false
+        });
+        if uids.is_empty() {
             continue;
         }
 
@@ -4901,6 +4975,136 @@ fn home_dir() -> Option<String> {
 mod tests {
     use super::*;
     use std::fs;
+
+    /// Root only (`make` runs `--ignored fanotify`). A process makes a
+    /// directory and fills it at once, as NSS does with `pki/nssdb`: a key
+    /// database and a journal written and removed twice within
+    /// milliseconds. Every create and write the watcher reported carries a
+    /// writer once the drain-time pass ran: the measured one, or the
+    /// directory's creator, as a guess. Skips where the creation group
+    /// cannot run (`fim_fanotify`).
+    #[cfg(all(target_os = "linux", feature = "ebpf"))]
+    #[test]
+    #[ignore = "needs CAP_SYS_ADMIN (root)"]
+    fn fanotify_files_of_a_new_directory_keep_a_writer() {
+        use crate::fim_fanotify as fan;
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+                fan::forget_directory(&self.0);
+            }
+        }
+        const ROUNDS: usize = 120;
+        // Not a temp directory, and a default root: the directories are
+        // dropped early and only the key store's files are events, as for
+        // `~/.local/share`.
+        let base = PathBuf::from(format!("/var/lib/flodbadd-fanotify-{}", std::process::id()));
+        let _cleanup = Cleanup(base.clone());
+        std::fs::create_dir_all(&base).unwrap();
+        let roots = FimWatchRoots::defaults(vec![base.clone()]);
+        let watcher = FimWatcher::start_with_roots(roots, FimConfig::default()).unwrap();
+        assert!(fan::is_active(), "fanotify init failed (are we root?)");
+        if !fan::creation_group_active() || fan::creation_marks_total() == 0 {
+            eprintln!("the creation group cannot run here; nothing to measure");
+            return;
+        }
+        let script = r#"
+import os, sys, time
+base, rounds = sys.argv[1], int(sys.argv[2])
+for i in range(rounds):
+    store = f"{base}/r{i}/share/pki/nssdb"
+    os.makedirs(store)
+    time.sleep((i % 12) * 0.0005)
+    db = open(store + "/key4.db", "wb", buffering=0)
+    for _ in range(2):
+        journal = open(store + "/key4.db-journal", "wb", buffering=0)
+        journal.write(b"j" * 512)
+        os.fsync(journal.fileno())
+        db.write(b"k" * 4096)
+        journal.close()
+        os.unlink(store + "/key4.db-journal")
+    db.close()
+    time.sleep(0.03)
+print("done", flush=True)
+time.sleep(60)
+"#;
+        let spawned = std::process::Command::new("python3")
+            .args(["-c", script])
+            .arg(&base)
+            .arg(ROUNDS.to_string())
+            .stdout(std::process::Stdio::piped())
+            .spawn();
+        let Ok(mut child) = spawned else {
+            eprintln!("python3 is not installed here (Alpine's container legs)");
+            return;
+        };
+        let child_pid = child.id();
+        let mut line = String::new();
+        std::io::BufRead::read_line(
+            &mut std::io::BufReader::new(child.stdout.take().unwrap()),
+            &mut line,
+        )
+        .unwrap();
+        assert_eq!(line.trim(), "done");
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let written = |event: &FimEvent| {
+            event.path.contains("/pki/nssdb/key4.db") && event.event_type != FimEventType::Delete
+        };
+        let missing = |store: &FimEventStore| {
+            store
+                .recent_matching(usize::MAX, |event| {
+                    written(event) && process_attribution_missing(event)
+                })
+                .len()
+        };
+        let at_arrival = missing(watcher.store());
+        for _ in 0..16 {
+            backfill_missing_process_attribution(watcher.store(), usize::MAX);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        let events = watcher.store().recent_matching(usize::MAX, written);
+        let (unresolved, errno) = fan::creation_unresolved_total();
+        if fan::created_total() == 0 && unresolved > 0 {
+            eprintln!("no creation record could be resolved (errno {errno}: a container)");
+            return;
+        }
+        let left: Vec<&FimEvent> = events
+            .iter()
+            .filter(|event| process_attribution_missing(event))
+            .collect();
+        eprintln!(
+            "{} events, {at_arrival} without a writer at arrival, {} after the drain-time pass, {} inferred (writes {}, creations {}, marks {}, refused {:?}, unresolved {:?})",
+            events.len(),
+            left.len(),
+            events.iter().filter(|event| event.writer_inferred).count(),
+            fan::events_total(),
+            fan::created_total(),
+            fan::creation_marks_total(),
+            fan::creation_mark_failures(),
+            fan::creation_unresolved_total(),
+        );
+        assert!(!events.is_empty(), "the watcher reported the writes");
+        assert!(
+            left.is_empty(),
+            "a write into a new directory kept no writer: {:?}",
+            left.iter()
+                .take(3)
+                .map(|event| (&event.path, event.event_type))
+                .collect::<Vec<_>>()
+        );
+        for event in &events {
+            assert_eq!(
+                event.process_pid.unwrap_or(child_pid),
+                child_pid,
+                "{} by {:?}",
+                event.path,
+                event.process_path
+            );
+        }
+        watcher.stop();
+    }
 
     #[test]
     fn test_default_ci_paths_not_empty() {
@@ -8231,23 +8435,67 @@ mod tests {
         assert!(should_attempt_process_attribution(
             Path::new("/Users/test/.ssh/id_rsa"),
             true,
+            false,
             FimEventType::Create
         ));
         assert!(should_attempt_process_attribution(
             Path::new("/tmp/suspicious-script.sh"),
+            false,
             false,
             FimEventType::Modify
         ));
         assert!(!should_attempt_process_attribution(
             Path::new("/tmp/deleted-secret.txt"),
             false,
+            false,
             FimEventType::Delete
         ));
         assert!(!should_attempt_process_attribution(
             Path::new("/Users/test/Documents/notes.txt"),
             false,
+            false,
             FimEventType::Modify
         ));
+    }
+
+    /// A file kept for its catalog label alone (a browser's key database,
+    /// `~/.kube/`) is graded as sensitive by the consumers: its writer is
+    /// looked up in the kernel tables, and never probed for.
+    #[test]
+    fn a_labelled_file_is_looked_up_and_never_probed() {
+        let store = Path::new("/home/test/.local/share/pki/nssdb/key4.db");
+        assert!(!is_sensitive_path(&store.to_string_lossy()));
+        for event_type in [
+            FimEventType::Create,
+            FimEventType::Modify,
+            FimEventType::Rename,
+        ] {
+            assert!(should_attempt_process_attribution(
+                store, false, true, event_type
+            ));
+            for measured in [false, true] {
+                assert!(kernel_lookup_eligible(
+                    store, false, true, event_type, measured
+                ));
+            }
+        }
+        assert!(!kernel_lookup_eligible(
+            store,
+            false,
+            true,
+            FimEventType::Delete,
+            false
+        ));
+        assert!(kernel_lookup_eligible(
+            store,
+            false,
+            true,
+            FimEventType::Delete,
+            true
+        ));
+        assert!(!may_probe_for_actor(store, false));
+        assert!(may_probe_for_actor(store, true));
+        assert!(may_probe_for_actor(Path::new("/tmp/x/key4.db"), false));
     }
 
     /// Without a measured remover (macOS outside Endpoint Security, Linux, a
@@ -8262,23 +8510,27 @@ mod tests {
         assert!(!kernel_lookup_eligible(
             temp,
             false,
+            false,
             FimEventType::Delete,
             false
         ));
         assert!(kernel_lookup_eligible(
             temp,
             false,
+            false,
             FimEventType::Delete,
             true
         ));
         assert!(kernel_lookup_eligible(
             temp,
             false,
+            false,
             FimEventType::Rename,
             true
         ));
         assert!(kernel_lookup_eligible(
             temp,
+            false,
             false,
             FimEventType::Rename,
             false
@@ -8286,11 +8538,13 @@ mod tests {
         assert!(kernel_lookup_eligible(
             secret,
             true,
+            false,
             FimEventType::Delete,
             true
         ));
         assert!(!kernel_lookup_eligible(
             elsewhere,
+            false,
             false,
             FimEventType::Delete,
             true
@@ -8300,11 +8554,13 @@ mod tests {
             assert!(kernel_lookup_eligible(
                 temp,
                 false,
+                false,
                 FimEventType::Create,
                 measured
             ));
             assert!(!kernel_lookup_eligible(
                 elsewhere,
+                false,
                 false,
                 FimEventType::Modify,
                 measured

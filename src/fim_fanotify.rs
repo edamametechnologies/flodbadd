@@ -90,6 +90,13 @@ const TABLE_MAX_ENTRIES: usize = 50_000;
 /// creation event triggers. Short on purpose: past it a write in that
 /// directory is somebody's, not the creator's by assumption.
 const CREATOR_TTL: Duration = Duration::from_secs(15);
+/// How long after a file's event the record of its directory's creation may
+/// be read and still be of that directory: the sensor thread runs behind on
+/// a loaded host (seconds in a serial test run right after a build).
+const CREATOR_LAG: Duration = Duration::from_secs(5);
+/// How long a creator is kept past [`CREATOR_TTL`] when the table is full:
+/// two detector ticks, whose drain-time pass asks for events of the last one.
+const CREATOR_KEPT: Duration = Duration::from_secs(120);
 /// Subdirectories a directory-creation event marks along with the new
 /// directory (the ones created in the race before its mark landed).
 const CREATED_SUBTREE_MARKS: usize = 64;
@@ -115,13 +122,29 @@ struct WriterAttribution {
     seen: Instant,
 }
 
-/// Who created a directory (the creation group's `FAN_CREATE | FAN_ONDIR`).
+/// Who created a directory (the creation group's `FAN_CREATE | FAN_ONDIR`),
+/// and when its record was read (UNIX milliseconds): at the creation or,
+/// with the sensor thread behind, a little after it.
 #[derive(Debug, Clone)]
 struct DirectoryCreator {
     pid: u32,
     process_name: String,
     process_path: String,
-    seen: Instant,
+    read_at_ms: u64,
+}
+
+impl DirectoryCreator {
+    /// Whether a file event handled at `event_ms` may be one of the first
+    /// files of this directory: within [`CREATOR_TTL`] after the creation's
+    /// record, or up to [`CREATOR_LAG`] before it, the record having waited
+    /// for the sensor thread while the file's notification was handled.
+    fn explains(&self, event_ms: u64) -> bool {
+        event_ms
+            <= self
+                .read_at_ms
+                .saturating_add(CREATOR_TTL.as_millis() as u64)
+            && self.read_at_ms <= event_ms.saturating_add(CREATOR_LAG.as_millis() as u64)
+    }
 }
 
 struct FanotifyTable {
@@ -589,15 +612,22 @@ pub fn get_file_attribution(path: &str) -> Option<(u32, String, String)> {
     ))
 }
 
-/// The creator of the nearest directory above `path` that the creation group
-/// saw created within [`CREATOR_TTL`], as an INFERRED writer: `(pid,
-/// process_name, process_path)`. The first files of a new store land before
-/// the mark its directory's creation triggers (NSS writing `key4.db` into
-/// the `pki/nssdb/` it just made), and the process that made the directory
-/// a moment ago is the one filling it. Consulted after the exact table; the
-/// caller reports it with `writer_inferred`. Never a watch root's creator:
-/// the walk goes up to, not past, the roots.
-pub fn get_inferred_creator_attribution(path: &str) -> Option<(u32, String, String)> {
+/// The process that created the nearest directory above `path` the creation
+/// group recorded, when that creation explains a write at `event_ms`
+/// (`DirectoryCreator::explains`): the writer of a file no mark caught, as a
+/// guess. Returns `(pid, process_name, process_path)`.
+///
+/// The first files of a new store land before the mark its directory's
+/// creation triggers (NSS writing `key4.db` into the `pki/nssdb/` it just
+/// made), and the process that made the directory a moment ago is the one
+/// filling it. The event's own time, so that the pass before a read, up to a
+/// detector tick later, answers as the notification would have. Consulted
+/// after the exact table; the caller reports it with `writer_inferred`.
+/// Never a watch root's creator: the walk goes up to, not past, the roots.
+pub fn get_inferred_creator_attribution(
+    path: &str,
+    event_ms: u64,
+) -> Option<(u32, String, String)> {
     let table = TABLE.get()?;
     if table.dir_fan.is_none() || table.creators.is_empty() {
         return None;
@@ -612,7 +642,7 @@ pub fn get_inferred_creator_attribution(path: &str) -> Option<(u32, String, Stri
             return None;
         }
         if let Some(creator) = table.creators.get(parent) {
-            if creator.seen.elapsed() <= CREATOR_TTL {
+            if creator.explains(event_ms) {
                 return Some((
                     creator.pid,
                     creator.process_name.clone(),
@@ -1616,10 +1646,14 @@ fn creation_loop(table: Arc<FanotifyTable>) {
                 }
                 if !(process_name.is_empty() && process_path.is_empty()) {
                     if table.creators.len() >= TABLE_MAX_ENTRIES {
-                        let cutoff = Instant::now();
-                        table
-                            .creators
-                            .retain(|_, v| cutoff.duration_since(v.seen) <= CREATOR_TTL);
+                        // Kept for the drain-time pass while there is room.
+                        for kept in [CREATOR_KEPT, CREATOR_TTL] {
+                            let from = read_at_ms.saturating_sub(kept.as_millis() as u64);
+                            table.creators.retain(|_, v| v.read_at_ms >= from);
+                            if table.creators.len() < TABLE_MAX_ENTRIES {
+                                break;
+                            }
+                        }
                     }
                     table.creators.insert(
                         normalize(&created.to_string_lossy()),
@@ -1627,7 +1661,7 @@ fn creation_loop(table: Arc<FanotifyTable>) {
                             pid,
                             process_name,
                             process_path,
-                            seen: Instant::now(),
+                            read_at_ms,
                         },
                     );
                 }
@@ -2144,7 +2178,9 @@ mod tests {
                 found = Some((att, false));
                 break;
             }
-            if let Some(att) = get_inferred_creator_attribution(&key) {
+            if let Some(att) =
+                get_inferred_creator_attribution(&key, crate::store_writers::now_ms())
+            {
                 found = Some((att, true));
                 break;
             }
@@ -2186,9 +2222,11 @@ mod tests {
         assert!(created_total() > 0, "the creation group saw the creations");
         // Nothing above a file directly under the root was created: no
         // creator to infer from.
-        assert!(
-            get_inferred_creator_attribution(&base.join("plain.txt").to_string_lossy()).is_none()
-        );
+        assert!(get_inferred_creator_attribution(
+            &base.join("plain.txt").to_string_lossy(),
+            crate::store_writers::now_ms()
+        )
+        .is_none());
     }
 
     /// Same privilege as the end-to-end test below. A second `init` -- the

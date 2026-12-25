@@ -213,8 +213,10 @@ had.
 A delete or rename is attributed to its actor only where the kernel names
 that actor: the Endpoint Security event itself on macOS, the ETW namespace
 table on Windows. fanotify reports writers only, so on Linux a delete is not
-looked up. Attribution is limited to sensitive and temp-staging paths so the
-watcher stays cheap on the common path.
+looked up. Attribution is limited to sensitive, temp-staging and labelled paths
+so the watcher stays cheap on the common path. A path kept for its catalog label
+alone is looked up in the kernel tables only, never with `lsof` or an
+open-handle scan.
 
 The watcher also proves that it still receives events
 (`FimWatcher::delivery_status`, `fim_delivery.rs`): every 30 s it creates a file
