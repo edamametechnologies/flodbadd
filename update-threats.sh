@@ -15,7 +15,7 @@
 # vendor_vulns, blacklists, whitelists, profiles) get the same
 # treatment for two reasons:
 #   1. consistency / one update path
-#   2. binary size: vendor_vulns_db.rs is 75 MB plain, ~15 MB obfuscated
+#   2. binary size: vendor_vulns_db.rs is 32 MB plain, ~3 MB obfuscated
 #
 # The runtime decoder lives in `src/cloud_model_fallback.rs`.
 

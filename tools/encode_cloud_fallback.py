@@ -18,9 +18,9 @@ Output shape: writes TWO files alongside each other:
   <output_stem>.bin   -- the gzip+XOR'd bytes (binary, ~plain/3-5x size)
   <output_stem>.rs    -- a tiny Rust file that include_bytes!()s the .bin
 
-The split lets us obfuscate large fallbacks (vendor_vulns_db.rs is 75 MB
-plain, ~15 MB obfuscated) without exploding the source tree -- a hex
-byte-array-literal would inflate that to ~90 MB of Rust source.
+The split lets us obfuscate large fallbacks (vendor_vulns_db.rs is 32 MB
+plain, ~3 MB obfuscated) without exploding the source tree -- a hex
+byte-array-literal would inflate that to ~18 MB of Rust source.
 
 Usage:
     python3 tools/encode_cloud_fallback.py \\
