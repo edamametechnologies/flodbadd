@@ -6516,30 +6516,35 @@ mod tests {
             post_whitelist_stats.total_processed
         );
 
-        let sessions_after_whitelist = capture.get_sessions(false).await;
-        let total_sessions = sessions_after_whitelist.len();
-        let mut non_conforming_count = 0;
-        let mut unknown_count = 0;
-        for session in &sessions_after_whitelist {
-            match session.is_whitelisted {
-                WhitelistState::NonConforming => {
-                    non_conforming_count += 1;
-                }
-                WhitelistState::Unknown => {
-                    println!(
-                        "WARN: Unknown whitelist state found after applying custom whitelist: {:?}",
-                        session
-                    );
-                    unknown_count += 1;
-                }
-                WhitelistState::Conforming => { /* Expected */ }
+        // A session captured after the last evaluation is Unknown until the
+        // next one, and the name lookups of the evaluation itself start a
+        // burst of them: only sessions that stay Unknown count.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let (non_conforming_count, unknown_count) = loop {
+            let sessions = capture.get_sessions(false).await;
+            let in_state = |state: WhitelistState| {
+                sessions
+                    .iter()
+                    .filter(|session| session.is_whitelisted == state)
+                    .count()
+            };
+            let non_conforming = in_state(WhitelistState::NonConforming);
+            let unknown = in_state(WhitelistState::Unknown);
+            println!(
+                "After whitelist application: {} sessions, {non_conforming} non-conforming, {unknown} unknown",
+                sessions.len()
+            );
+            if !sessions.is_empty() && (unknown == 0 || unknown < sessions.len() / 3) {
+                break (non_conforming, unknown);
             }
-        }
-        assert!(
-            unknown_count < total_sessions / 3,
-            "Expected minimal unknown sessions after applying generated whitelist, found {}. Packet stats: total_processed={}", 
-            unknown_count, post_whitelist_stats.total_processed
-        );
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Expected minimal unknown sessions after applying generated whitelist, found {unknown} of {}. Packet stats: total_processed={}",
+                sessions.len(),
+                post_whitelist_stats.total_processed
+            );
+            sleep(Duration::from_secs(2)).await;
+        };
         println!(
             "Whitelist conformance check passed (NonConforming: {}, Unknown: {}). Packet stats: total_processed={}",
             non_conforming_count, unknown_count, post_whitelist_stats.total_processed

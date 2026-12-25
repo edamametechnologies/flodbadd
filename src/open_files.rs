@@ -3469,12 +3469,21 @@ mod win_handles {
             let Ok(path) = std::env::var("FLODBADD_LOCK_WAIT_CHILD") else {
                 return;
             };
-            // The other file first: its handle comes before the waiting one,
-            // so it is named before the read gives up on this process.
+            // The other file's handle has to come before the waiting one, to
+            // be named before the read gives up on this process. Windows
+            // gives a freed handle value again, so the order of the opens
+            // does not order the values.
             let other = std::env::var("FLODBADD_LOCK_WAIT_OTHER").unwrap();
             let other = std::fs::File::open(other).unwrap();
             let holder = std::fs::File::open(&path).unwrap();
-            let waiter = std::fs::File::open(&path).unwrap(); // synchronous, read
+            let mut below = Vec::new();
+            let waiter = loop {
+                let opened = std::fs::File::open(&path).unwrap(); // synchronous, read
+                if opened.as_raw_handle() as usize > other.as_raw_handle() as usize {
+                    break opened;
+                }
+                below.push(opened);
+            };
             let mut overlapped = [0usize; 4];
             let holder_handle = holder.as_raw_handle() as HANDLE;
             assert_ne!(
@@ -3511,7 +3520,7 @@ mod win_handles {
             let _ = std::io::stdout().flush();
             let mut line = String::new();
             let _ = std::io::stdin().lock().read_line(&mut line);
-            drop((holder, waiter, other));
+            drop((holder, waiter, other, below));
         }
 
         /// A process waiting in a synchronous `LockFileEx` on a file it holds
