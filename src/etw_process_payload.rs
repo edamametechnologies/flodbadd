@@ -134,18 +134,18 @@ pub fn parse_process_start(data: &[u8], version: u8, ptr: usize) -> Option<Proce
     Some(out)
 }
 
-/// The executable's path from the command line when the image name is a
+/// The path a command line names its program by, when the image name is a
 /// bare file name: the first token (quoted or up to the first space) when it
-/// ends with the image name, so `python.exe` becomes
-/// `C:\hostedtoolcache\...\python.exe` without touching the filesystem.
+/// ends with the image name, so `python.exe` gives
+/// `C:\hostedtoolcache\...\python.exe`. The process's creator wrote the
+/// command line: this is the name it gave, not the image Windows ran. It
+/// stands on an event only marked as such (`image_verified: Some(false)`),
+/// and never in the process table.
 ///
 /// The token is returned in its Win32 form: a namespace prefix in front of a
 /// drive path (`\??\C:\...`, the way the console subsystem starts
-/// `conhost.exe`, or the long-path `\\?\C:\...`) is dropped. Path predicates
-/// downstream (the OS-shipped mark, canonical system paths) compare the
-/// Win32 form; with the prefix, conhost read as a binary outside the Windows
-/// directory.
-pub fn image_path_from_command_line(image_file_name: &str, command_line: &str) -> Option<String> {
+/// `conhost.exe`, or the long-path `\\?\C:\...`) is dropped.
+pub fn path_named_by_command_line(image_file_name: &str, command_line: &str) -> Option<String> {
     let cmd = command_line.trim();
     if cmd.is_empty() {
         return None;
@@ -159,12 +159,7 @@ pub fn image_path_from_command_line(image_file_name: &str, command_line: &str) -
     if first.is_empty() || !(first.contains('\\') || first.contains('/')) {
         return None;
     }
-    let base = first.rsplit(['\\', '/']).next().unwrap_or("");
-    if image_file_name.is_empty() || base.eq_ignore_ascii_case(image_file_name) {
-        Some(first.to_string())
-    } else {
-        None
-    }
+    names_started_image(image_file_name, first).then(|| first.to_string())
 }
 
 /// `\??\C:\x`, `\\?\C:\x` and `\\.\C:\x` name the file `C:\x`. Only a
@@ -234,36 +229,107 @@ pub fn is_program_image(path: &str) -> bool {
 /// name of this length may be the head of a longer one.
 const KERNEL_IMAGE_FILE_NAME_CHARS: usize = 14;
 
+/// The file name of an image path (the whole of a bare name).
+pub fn image_name(path: &str) -> &str {
+    path.trim().rsplit(['\\', '/']).next().unwrap_or("")
+}
+
+/// Whether an image name holds a path, not only a file name.
+pub fn is_image_path(image: &str) -> bool {
+    image.contains('\\') || image.contains('/')
+}
+
+/// Whether an image name is a whole path: below a drive, or an NT or share
+/// path. A separator alone does not make one: the ANSI form of a file name
+/// can hold the byte of a backslash (the second one of some characters of the
+/// East Asian code pages).
+pub fn is_rooted_path(image: &str) -> bool {
+    let b = image.as_bytes();
+    b.first() == Some(&b'\\')
+        || (b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && matches!(b[2], b'\\' | b'/'))
+}
+
+/// Whether `kernel_path`, an image path the kernel reported, has the file
+/// name a process start gave its image (`image_file_name`, which may be the
+/// head of a longer name, or not be there).
+///
+/// The start gives the name in the system's ANSI code page, the kernel's
+/// path is Unicode. A character outside ASCII has another form in each (one
+/// or two bytes, a look-alike, or `?` where the code page has none), so a
+/// name that holds one is compared by what stands before the first and after
+/// the last of them. An all-ASCII name is the same in both.
+pub fn names_started_image(image_file_name: &str, kernel_path: &str) -> bool {
+    if !is_image_path(kernel_path) {
+        return false;
+    }
+    let started = image_file_name.trim().to_ascii_lowercase();
+    let kernel_name = image_name(kernel_path).to_ascii_lowercase();
+    let chars = started.chars().count();
+    if started.is_empty()
+        || kernel_name == started
+        || (chars >= KERNEL_IMAGE_FILE_NAME_CHARS && kernel_name.starts_with(&started))
+    {
+        return true;
+    }
+    let outside = |c: char| !c.is_ascii();
+    let Some(first) = kernel_name.find(outside) else {
+        return false;
+    };
+    let head = &kernel_name[..first];
+    let tail = kernel_name.rsplit(outside).next().unwrap_or("");
+    // A name cut to the kernel's length has lost its end.
+    let cut = chars == KERNEL_IMAGE_FILE_NAME_CHARS;
+    started.strip_prefix(head).is_some_and(|rest| {
+        !rest.is_empty() && (cut || (rest.len() > tail.len() && rest.ends_with(tail)))
+    })
+}
+
+/// Whether an image mapped into a new process is the program its start names
+/// (`names_started_image`). A start that gives no name is named by a program
+/// image only: its libraries are mapped at the same time.
+pub fn names_mapped_image(image_file_name: &str, mapped: &str) -> bool {
+    names_started_image(image_file_name, mapped)
+        && (!image_file_name.trim().is_empty() || is_program_image(mapped))
+}
+
+/// Whether the process holding a pid now, created at `created`, is the one a
+/// rundown event logged at `logged` found running under it (`now`: this
+/// reading; all FILETIMEs). One created between the two took the pid since.
+/// One created after now was created before the clock was set back, and so
+/// before the rundown. An unread time is no.
+pub fn ran_at_rundown(created: Option<u64>, logged: Option<u64>, now: u64) -> bool {
+    requester_existed_at_access(created, logged)
+        || matches!((created, logged), (Some(created), Some(at)) if at > 0 && created > now)
+}
+
 /// Whether `kernel_path`, the full image path the kernel reported for a
 /// process, should replace `current`, the image a process-table entry
 /// carries for that process: only an entry without a path (nothing, or the
 /// bare `image.exe` the NT Kernel Logger's `ImageFileName` delivers) naming
-/// the same image. An entry that already has a path keeps it, and a bare
-/// name of another image is another process.
+/// the same image. An entry that already has a path keeps it (every path in
+/// the table is one the kernel gave), and a bare name of another image is
+/// another process.
 pub fn kernel_image_path_upgrades(current: &str, kernel_path: &str) -> bool {
-    fn is_path(s: &str) -> bool {
-        s.contains('\\') || s.contains('/')
-    }
-    let current = current.trim();
-    let kernel_path = kernel_path.trim();
-    if !is_path(kernel_path) {
-        return false;
-    }
-    if current.is_empty() {
-        return true;
-    }
-    if is_path(current) {
-        return false;
-    }
-    let kernel_name = kernel_path
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let current = current.to_ascii_lowercase();
-    kernel_name == current
-        || (current.chars().count() >= KERNEL_IMAGE_FILE_NAME_CHARS
-            && kernel_name.starts_with(&current))
+    !is_rooted_path(current) && names_mapped_image(current, kernel_path)
+}
+
+/// Whether `mapped`, the last program image mapped into a pid (at
+/// `mapped_ms`), names the process of that pid that made an operation at
+/// `at_ms` (both Unix milliseconds), known by the bare name `current`: the
+/// image was mapped no later, so its process held the pid then, and it has
+/// that name.
+pub fn names_operations_image(
+    current: &str,
+    at_ms: u64,
+    mapped: &str,
+    mapped_ms: Option<u64>,
+) -> bool {
+    !current.trim().is_empty()
+        && mapped_ms.is_some_and(|mapped_ms| mapped_ms <= at_ms)
+        && kernel_image_path_upgrades(current, mapped)
 }
 
 /// FILETIME units (100 ns) within which two creation stamps of one pid are
@@ -347,6 +413,124 @@ mod tests {
         assert!(!requester_existed_at_access(None, Some(200)));
         assert!(!requester_existed_at_access(Some(100), None));
         assert!(!requester_existed_at_access(Some(0), Some(200)));
+    }
+
+    /// What the ANSI field of a start makes of a file name with characters
+    /// outside ASCII, as the decoder reads it, still names the kernel's path:
+    /// one byte (Western), two (East Asian, the second can be ASCII), a
+    /// look-alike letter, or a question mark.
+    #[test]
+    fn a_name_outside_ascii_names_the_path_windows_gives() {
+        let field = |bytes: &[u8]| {
+            let field = [bytes, &[0]].concat();
+            read_ansi_cstring(&field, 0).unwrap().0
+        };
+        for (bytes, path) in [
+            (&b"D\xe9sinstaller.exe"[..], "C:\\t\\D\u{e9}sinstaller.exe"),
+            (
+                &b"\x83\x5c\x83t\x83g.exe"[..],
+                "C:\\t\\\u{30bd}\u{30d5}\u{30c8}.exe",
+            ),
+            (&b"malpa.exe"[..], "C:\\t\\ma\u{142}pa.exe"),
+            (&b"????.exe"[..], "C:\\t\\\u{43f}\u{443}\u{441}\u{43a}.exe"),
+            // The head of a longer name.
+            (
+                &b"Mise \xe0 jour du"[..],
+                "C:\\t\\Mise \u{e0} jour du poste.exe",
+            ),
+        ] {
+            assert!(names_started_image(&field(bytes), path), "{path}");
+            assert!(names_mapped_image(&field(bytes), path), "{path}");
+        }
+        assert_eq!(
+            path_named_by_command_line(
+                &field(b"D\xe9sinstaller.exe"),
+                "\"C:\\t\\D\u{e9}sinstaller.exe\" /S"
+            )
+            .as_deref(),
+            Some("C:\\t\\D\u{e9}sinstaller.exe")
+        );
+        // Another program: another head, another end, or nothing where the
+        // kernel's name has its character.
+        let path = "C:\\t\\D\u{e9}sinstaller.exe";
+        for other in ["R\u{fffd}sinstaller.exe", "D\u{fffd}sinst.exe", "D"] {
+            assert!(!names_started_image(other, path), "{other}");
+        }
+        assert!(!names_started_image("Dsinstaller.exe", path));
+        // A name in ASCII is compared whole, whatever the start's holds.
+        assert!(!names_started_image("t\u{fffd}ol.exe", r"C:\t\tool.exe"));
+    }
+
+    /// A start without a name takes the program image mapped into its
+    /// process, never one of its libraries.
+    #[test]
+    fn a_start_without_a_name_is_named_by_a_program_only() {
+        let (program, library) = (r"C:\t\tool.exe", r"C:\Windows\System32\ntdll.dll");
+        assert!(names_mapped_image("", program) && !names_mapped_image("", library));
+        assert!(kernel_image_path_upgrades("", program));
+        assert!(!kernel_image_path_upgrades("", library));
+        // A program need not be named .exe when the start names it.
+        assert!(names_mapped_image("update.tmp", r"C:\t\update.tmp"));
+    }
+
+    /// An operation read before its process's image record is named by that
+    /// record; one of an earlier or another process is not.
+    #[test]
+    fn an_operation_is_named_by_the_image_mapped_before_it() {
+        let image = r"C:\t\tool.exe";
+        assert!(names_operations_image("tool.exe", 200, image, Some(100)));
+        assert!(names_operations_image("tool.exe", 200, image, Some(200)));
+        assert!(!names_operations_image("tool.exe", 200, image, Some(201)));
+        assert!(!names_operations_image("tool.exe", 200, image, None));
+        assert!(!names_operations_image("other.exe", 200, image, Some(100)));
+        assert!(!names_operations_image("", 200, image, Some(100)));
+        assert!(!names_operations_image(
+            r"C:\u\tool.exe",
+            200,
+            image,
+            Some(100)
+        ));
+    }
+
+    /// The byte of a backslash inside a file name does not make it a path.
+    #[test]
+    fn only_a_rooted_name_is_a_path() {
+        for path in [
+            r"C:\t\tool.exe",
+            r"\Device\HarddiskVolume3\t\tool.exe",
+            r"\\server\share\tool.exe",
+        ] {
+            assert!(is_rooted_path(path), "{path}");
+        }
+        for name in [
+            "tool.exe",
+            "",
+            "\u{fffd}\\\u{fffd}t.exe",
+            r"t\tool.exe",
+            "C:tool.exe",
+        ] {
+            assert!(!is_rooted_path(name), "{name}");
+        }
+        // An entry with such a name still takes its path; one with a path
+        // keeps it.
+        let path = "C:\\t\\\u{30bd}\u{30d5}\u{30c8}.exe";
+        assert!(kernel_image_path_upgrades("\u{fffd}\\\u{fffd}t.exe", path));
+        assert!(!kernel_image_path_upgrades(
+            r"D:\old\tool.exe",
+            r"C:\t\tool.exe"
+        ));
+    }
+
+    /// A process created since the rundown took the pid; one from before the
+    /// clock was set back is older than it.
+    #[test]
+    fn a_running_process_is_the_one_the_rundown_found() {
+        assert!(ran_at_rundown(Some(100), Some(200), 300));
+        assert!(!ran_at_rundown(Some(250), Some(200), 300));
+        assert!(ran_at_rundown(Some(900), Some(200), 300));
+        assert!(!ran_at_rundown(None, Some(200), 300));
+        assert!(!ran_at_rundown(Some(100), None, 300));
+        assert!(!ran_at_rundown(Some(900), None, 300));
     }
 
     /// The creator is the event's writer when that is another process;
@@ -539,7 +723,7 @@ mod tests {
         assert_eq!(p.image_file_name, "python.exe");
         assert!(p.command_line.starts_with("\"C:\\hostedtoolcache"));
         assert_eq!(
-            image_path_from_command_line(&p.image_file_name, &p.command_line).as_deref(),
+            path_named_by_command_line(&p.image_file_name, &p.command_line).as_deref(),
             Some("C:\\hostedtoolcache\\windows\\Python\\3.12.10\\x64\\python.exe")
         );
     }
@@ -565,19 +749,19 @@ mod tests {
     #[test]
     fn command_line_path_only_when_it_matches_the_image() {
         assert_eq!(
-            image_path_from_command_line("cmd.exe", "C:\\Windows\\System32\\cmd.exe /c dir"),
+            path_named_by_command_line("cmd.exe", "C:\\Windows\\System32\\cmd.exe /c dir"),
             Some("C:\\Windows\\System32\\cmd.exe".to_string())
         );
-        assert_eq!(image_path_from_command_line("cmd.exe", "cmd /c dir"), None);
+        assert_eq!(path_named_by_command_line("cmd.exe", "cmd /c dir"), None);
         assert_eq!(
-            image_path_from_command_line(
+            path_named_by_command_line(
                 "node.exe",
                 "\"C:\\Program Files\\nodejs\\node.exe\" app.js"
             ),
             Some("C:\\Program Files\\nodejs\\node.exe".to_string())
         );
         assert_eq!(
-            image_path_from_command_line("python.exe", "\"C:\\x\\other.exe\" a"),
+            path_named_by_command_line("python.exe", "\"C:\\x\\other.exe\" a"),
             None
         );
     }
@@ -586,24 +770,40 @@ mod tests {
     fn namespace_prefixed_executable_tokens_read_as_win32_paths() {
         // How the console subsystem starts conhost.exe.
         assert_eq!(
-            image_path_from_command_line(
+            path_named_by_command_line(
                 "conhost.exe",
                 r"\??\C:\Windows\system32\conhost.exe 0xffffffff -ForceV1"
             ),
             Some(r"C:\Windows\system32\conhost.exe".to_string())
         );
         assert_eq!(
-            image_path_from_command_line("app.exe", r#""\\?\D:\Tools\app.exe" --flag"#),
+            path_named_by_command_line("app.exe", r#""\\?\D:\Tools\app.exe" --flag"#),
             Some(r"D:\Tools\app.exe".to_string())
         );
         assert_eq!(
-            image_path_from_command_line("app.exe", r"\\.\C:\Tools\app.exe"),
+            path_named_by_command_line("app.exe", r"\\.\C:\Tools\app.exe"),
             Some(r"C:\Tools\app.exe".to_string())
         );
         // No drive path after the prefix: kept as it is.
         assert_eq!(
-            image_path_from_command_line("app.exe", r"\\?\UNC\server\share\app.exe"),
+            path_named_by_command_line("app.exe", r"\\?\UNC\server\share\app.exe"),
             Some(r"\\?\UNC\server\share\app.exe".to_string())
         );
+    }
+
+    /// A kernel path names a started image when its file name is the one the
+    /// start gives, which the kernel cuts at 14 characters or more; a bare
+    /// name is no path.
+    #[test]
+    fn a_kernel_path_names_the_image_of_its_own_file_name() {
+        let ran = r"C:\Users\me\AppData\Local\Temp\x\Tool.exe";
+        assert!(names_started_image("tool.exe", ran));
+        assert!(!names_started_image("other.exe", ran));
+        assert!(!names_started_image("tool.exe", "tool.exe"));
+        assert!(!names_started_image("tool.exe", ""));
+        assert!(is_image_path(ran) && is_image_path("C:/x/tool.exe"));
+        assert!(!is_image_path("System") && !is_image_path(""));
+        assert_eq!(image_name(ran), "Tool.exe");
+        assert_eq!(image_name("System"), "System");
     }
 }

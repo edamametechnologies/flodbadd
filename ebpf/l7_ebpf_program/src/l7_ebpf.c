@@ -1030,4 +1030,5 @@ int cg_sendmsg4(struct bpf_sock_addr___local *ctx) { return report_net_intent(ct
 SEC("cgroup/sendmsg6")
 int cg_sendmsg6(struct bpf_sock_addr___local *ctx) { return report_net_intent(ctx, 1); }
 
-char LICENSE[] SEC("license") = "GPL";
+/* Our own code. The kernel offers some helpers to GPL-compatible programs only. */
+char LICENSE[] SEC("license") = "Dual MIT/GPL";

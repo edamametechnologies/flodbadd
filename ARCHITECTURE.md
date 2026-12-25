@@ -35,6 +35,7 @@ their polling fallbacks.
 src/
 │   Network capture and sessions
 ├── capture.rs            # Main orchestration (FlodbaddCapture); starts the sensors
+├── capture_start.rs      # Why a capture did not start, logged once per change of cause
 ├── packets.rs            # Packet parsing and session processing
 ├── sessions.rs           # Session data structures, retention constants
 ├── packetstats.rs        # Capture counters
@@ -111,7 +112,10 @@ blacklists, device profiles, port vulnerabilities, vendor vulnerabilities and
 the sensitive-path catalog. The snapshot is what the
 library runs on before the first download and whenever the published model
 cannot be fetched. The ASN and OUI tables (`asn_v4_db.rs`, `asn_v6_db.rs`,
-`oui_db.rs`) are compiled in and change only with a release.
+`oui_db.rs`) are compiled in and change only with a release. `update-oui.sh`
+writes the OUI table from the IEEE Registration Authority's public listings;
+`tools/build_oui_db.py` states the terms of use and how vendor names are
+spelled (the vendor vulnerabilities are looked up by exact name).
 
 ### File Integrity Monitoring Path
 
@@ -245,11 +249,32 @@ short delay and then at the scope's interval, hashes the write once its size
 has settled and the writer's image once the writer is attributed, and stops
 at the scope's budget, which always outlasts the attribution retries. Every
 read is streamed and bounded by the scope's `max_bytes`; a file larger, gone
-or unreadable stays unmeasured. The event says where the measurement stands
-(`FimEvent::layout_hash`: the writer image hash, and `pending_until` while
-the worker may still be measuring), so a reader can wait for it instead of
-reading a missing hash too early. The scope is used on Windows only: on
-macOS and Linux the monitor does not take it and hashes nothing for it.
+or unreadable stays unmeasured.
+
+A WiX Burn bundle copies only its engine into its clean room: the first part
+of its own file, with the checksum and signature fields its headers kept put
+back. Those headers give the copy's length and every rewritten value, so the
+copy an image makes is known byte for byte (`burn_engine::EngineCopy`; the
+headers are read as untrusted input, with fixed-size reads checked against
+the file's length). When the write's content is not the writer's image, the
+worker compares it with that copy, and only when it is that copy reports how
+many of its bytes changed value
+(`LayoutHashMeasurement::writer_image_prefix_patched_bytes`, at most the
+scope's `max_patched_bytes`). Both files are read again in that pass and must
+hold the contents already hashed, so a count is never between two other
+files; a comparison without a count is not remembered. An image already
+removed when the writer is attributed is known by the worker's own read of
+that path within the budget.
+
+What was measured is of the image it names (`writer_image_path`). A later
+lookup can name another writer: the store then drops the values of the first
+one's image, and the worker, which keeps looking until its budget ends,
+measures the new one; past the budget the write stays unmeasured. The event
+says where the measurement stands (`FimEvent::layout_hash`: the image, its
+hash, the count, and `pending_until` while the worker may still be measuring
+or the writer is only a guess), so a reader can wait for it instead of
+reading a missing hash too early. The scope is used on Windows only: on macOS
+and Linux the monitor does not take it and hashes nothing for it.
 
 `FimEvent`s cross a process boundary in a positional encoding when a
 privileged helper runs the monitor for an application: both sides must be

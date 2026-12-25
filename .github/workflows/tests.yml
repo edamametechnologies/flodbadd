@@ -37,6 +37,11 @@ env:
   # Bump deliberately once the upstream regression is fixed.
   RUST_NIGHTLY: nightly-2026-07-22
 
+permissions:
+  contents: read
+  # The EDAMAME Posture action's wait_for_api probe reads this run.
+  actions: read
+
 jobs:
   test-native:
     timeout-minutes: 180
@@ -87,6 +92,7 @@ jobs:
           edamame_pin: ${{ secrets.EDAMAME_POSTURE_PIN }}
           edamame_id: ${{ github.run_id }}
           checkout: true
+          persist_credentials: false
           packet_capture: true
           vulnerability_detection: true
           vulnerability_detection_interval: "60"
@@ -97,10 +103,13 @@ jobs:
           EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
 
       - name: Set ignored paths
+        env:
+          MATRIX_OS: ${{ matrix.os }}
+          MATRIX_PLATFORM: ${{ matrix.platform }}
         id: set-ignored-paths
         shell: bash
         run: |
-          if [ "${{ matrix.os }}" = "ubuntu" ] && [ "${{ matrix.platform }}" != "android" ]; then
+          if [ "${MATRIX_OS}" = "ubuntu" ] && [ "${MATRIX_PLATFORM}" != "android" ]; then
             echo "IGNORED_PATHS<<EOF" >> $GITHUB_OUTPUT
             echo "windows/**" >> $GITHUB_OUTPUT
             echo "macos/**" >> $GITHUB_OUTPUT
@@ -115,7 +124,7 @@ jobs:
             echo ".github/workflows/*ios*.yml" >> $GITHUB_OUTPUT
             echo ".github/workflows/*android*.yml" >> $GITHUB_OUTPUT
             echo "EOF" >> $GITHUB_OUTPUT
-          elif [ "${{ matrix.os }}" = "macos" ] && [ "${{ matrix.platform }}" != "ios" ]; then
+          elif [ "${MATRIX_OS}" = "macos" ] && [ "${MATRIX_PLATFORM}" != "ios" ]; then
             echo "IGNORED_PATHS<<EOF" >> $GITHUB_OUTPUT
             echo "windows/**" >> $GITHUB_OUTPUT
             echo "linux/**" >> $GITHUB_OUTPUT
@@ -130,7 +139,7 @@ jobs:
             echo ".github/workflows/*linux*.yml" >> $GITHUB_OUTPUT
             echo ".github/workflows/*android*.yml" >> $GITHUB_OUTPUT
             echo "EOF" >> $GITHUB_OUTPUT
-          elif [ "${{ matrix.os }}" = "windows" ]; then
+          elif [ "${MATRIX_OS}" = "windows" ]; then
             echo "IGNORED_PATHS<<EOF" >> $GITHUB_OUTPUT
             echo "linux/**" >> $GITHUB_OUTPUT
             echo "snap/**" >> $GITHUB_OUTPUT
@@ -146,7 +155,7 @@ jobs:
             echo ".github/workflows/*ios*.yml" >> $GITHUB_OUTPUT
             echo ".github/workflows/*android*.yml" >> $GITHUB_OUTPUT
             echo "EOF" >> $GITHUB_OUTPUT
-          elif [ "${{ matrix.platform }}" = "ios" ]; then
+          elif [ "${MATRIX_PLATFORM}" = "ios" ]; then
             echo "IGNORED_PATHS<<EOF" >> $GITHUB_OUTPUT
             echo "windows/**" >> $GITHUB_OUTPUT
             echo "linux/**" >> $GITHUB_OUTPUT
@@ -159,7 +168,7 @@ jobs:
             echo ".github/workflows/*linux*.yml" >> $GITHUB_OUTPUT
             echo ".github/workflows/*android*.yml" >> $GITHUB_OUTPUT
             echo "EOF" >> $GITHUB_OUTPUT
-          elif [ "${{ matrix.platform }}" = "android" ]; then
+          elif [ "${MATRIX_PLATFORM}" = "android" ]; then
             echo "IGNORED_PATHS<<EOF" >> $GITHUB_OUTPUT
             echo "windows/**" >> $GITHUB_OUTPUT
             echo "macos/**" >> $GITHUB_OUTPUT
@@ -174,10 +183,18 @@ jobs:
           fi
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ env.RUST_NIGHTLY }}
           targets: ${{ matrix.target }}
+
+      # rust-toolchain.toml names the toolchain: install it (components and
+      # targets included) before any other rustup or cargo command. rustup's
+      # implicit install is deprecated (rustup#4836); `rustup show
+      # active-toolchain` installs it on a rustup older than 1.28.
+      - name: Install the pinned Rust toolchain
+        shell: bash
+        run: rustup toolchain install || rustup show active-toolchain
 
       - name: Set Rust toolchain
         shell: bash
@@ -205,13 +222,15 @@ jobs:
         shell: bash
         run: |
           rustup target add x86_64-linux-android
-          cargo install cross
+          cargo install cross --version 0.2.5 --locked
 
       - name: Install protobuf (with apt lock handling)
+        env:
+          MATRIX_OS: ${{ matrix.os }}
         shell: bash
         run: |
           set -e
-          if [ "${{ matrix.os }}" = "ubuntu" ]; then
+          if [ "${MATRIX_OS}" = "ubuntu" ]; then
             wait_for_apt_locks() {
               echo "Checking for apt/dpkg locks..."
               local TIMEOUT=300
@@ -296,13 +315,13 @@ jobs:
             # eBPF development tools for L7 process resolution (REQUIRED for eBPF compilation)
             run_apt install -y clang llvm libbpf-dev
             run_apt install -y linux-headers-$(uname -r) || true
-          elif [ "${{ matrix.os }}" = "macos" ]; then
+          elif [ "${MATRIX_OS}" = "macos" ]; then
             brew install protobuf
-          elif [ "${{ matrix.os }}" = "windows" ]; then
+          elif [ "${MATRIX_OS}" = "windows" ]; then
             choco install protoc
           else
             # linux or other platforms: fall back to matrix command
-            echo "Unsupported platform: ${{ matrix.os }}"
+            echo "Unsupported platform: ${MATRIX_OS}"
             exit 1
           fi
 
@@ -379,16 +398,23 @@ jobs:
         if: ${{ matrix.platform == 'linux' }}
         shell: bash
         run: ./tests/ebpf_test.sh
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       - name: Run tests
+        env:
+          MATRIX_PLATFORM: ${{ matrix.platform }}
         id: tests
         shell: bash
         run: |
-          make ${{ matrix.platform }}_test
+          make "${MATRIX_PLATFORM}"_test
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       - name: Dump logs
+        env:
+          MATRIX_OS: ${{ matrix.os }}
+          MATRIX_PLATFORM: ${{ matrix.platform }}
         if: always()
         shell: bash
         run: |
@@ -397,7 +423,7 @@ jobs:
           else
             SUDO=""
           fi
-          echo "--- Dumping Native Logs (${{ matrix.os }}-${{ matrix.platform }}) --- "
+          echo "--- Dumping Native Logs (${MATRIX_OS}-${MATRIX_PLATFORM}) --- "
           find . -name "edamame_*.2*-*-*" -exec echo "--- {} ---" \; -exec $SUDO cat {} \; || echo "No logs found in default directory"
           if [ -d /var/log/edamame ]; then
             echo "--- Dumping /var/log/edamame/ ---"
@@ -525,10 +551,13 @@ jobs:
           exit_on_vulnerability_findings: true
 
       - name: Fail job if tests failed
+        env:
+          MATRIX_OS: ${{ matrix.os }}
+          MATRIX_PLATFORM: ${{ matrix.platform }}
         if: ${{ !cancelled() && (steps.tests.outcome != 'success' || (steps.ebpf_test.outcome == 'failure' && matrix.platform == 'linux')) }}
         shell: bash
         run: |
-          echo "## Test Results Summary (Native - ${{ matrix.os }}-${{ matrix.platform }})"
+          echo "## Test Results Summary (Native - ${MATRIX_OS}-${MATRIX_PLATFORM})"
           echo "- Tests: ${{ steps.tests.outcome == 'success' && '✅ Success' || '❌ Failed' }}"
           echo "- eBPF Test: ${{ steps.ebpf_test.outcome != 'failure' && '✅ Success' || '❌ Failed' }}"
           echo ""
@@ -578,15 +607,6 @@ jobs:
 
     env:
       CARGO_TERM_COLOR: always
-      EDAMAME_TARGET: ${{ secrets.EDAMAME_TARGET }}
-      EDAMAME_SERVER: ${{ secrets.EDAMAME_SERVER }}
-      EDAMAME_SERVER_PEM: ${{ secrets.EDAMAME_SERVER_PEM }}
-      EDAMAME_SERVER_KEY: ${{ secrets.EDAMAME_SERVER_KEY }}
-      EDAMAME_CA_PEM: ${{ secrets.EDAMAME_CA_PEM }}
-      EDAMAME_CLIENT_PEM: ${{ secrets.EDAMAME_CLIENT_PEM }}
-      EDAMAME_CLIENT_KEY: ${{ secrets.EDAMAME_CLIENT_KEY }}
-      EDAMAME_CLIENT_CA_PEM: ${{ secrets.EDAMAME_CLIENT_CA_PEM }}
-      LAMBDA_SIGNATURE: ${{ secrets.LAMBDA_SIGNATURE }}
       # Debug mode
       EDAMAME_LOG_LEVEL: debug
 
@@ -662,6 +682,9 @@ jobs:
       # Manual checkout for containers (actions/checkout@v4 requires node20 which is not supported on older Ubuntu containers)
       - name: Manual checkout for containers
         shell: bash
+        env:
+          # A pull request's branch name is the author's text: never shell syntax.
+          CHECKOUT_REF: ${{ github.head_ref || github.ref_name }}
         run: |
           git config --global --add safe.directory '*'
           # Empty the working directory first so the clone is idempotent even
@@ -671,8 +694,8 @@ jobs:
           # already exists and is not an empty directory" (exit 128). No-op on
           # github-hosted ephemeral runners where the workdir is already empty.
           find . -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
-          git clone https://github.com/${{ github.repository }}.git .
-          git checkout "${{ github.head_ref || github.ref_name }}"
+          git clone "https://github.com/${GITHUB_REPOSITORY}.git" .
+          git checkout "$CHECKOUT_REF"
 
       - name: Install additional packages (apk)
         if: ${{ contains(matrix.container_image, 'alpine') }}
@@ -729,9 +752,19 @@ jobs:
           if [ -f /etc/alpine-release ]; then
             apk --wait 300 add --no-cache build-base
           fi
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+          # rustup only: the next step installs the toolchain
+          # rust-toolchain.toml pins, so no stable is downloaded first.
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
           # Add rust to path for subsequent steps
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
+
+      # rust-toolchain.toml names the toolchain: install it (components and
+      # targets included) before any other rustup or cargo command. rustup's
+      # implicit install is deprecated (rustup#4836); `rustup show
+      # active-toolchain` installs it on a rustup older than 1.28.
+      - name: Install the pinned Rust toolchain
+        shell: bash
+        run: rustup toolchain install || rustup show active-toolchain
 
       - name: Run eBPF Diagnostic Test
         id: ebpf_test
@@ -740,22 +773,28 @@ jobs:
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           ./tests/ebpf_test.sh
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome, except on ubuntu 18.04 (no libbpf-dev), which the reader exempts
         continue-on-error: true
 
       - name: Run tests
+        env:
+          MATRIX_PLATFORM: ${{ matrix.platform }}
         id: tests
         shell: bash
         run: |
           # Ensure cargo is in path
           export PATH="$HOME/.cargo/bin:$PATH"
-          make ${{ matrix.platform }}_test
+          make "${MATRIX_PLATFORM}"_test
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       - name: Dump logs
+        env:
+          MATRIX_CONTAINER_NAME: ${{ matrix.container_name }}
         if: always()
         shell: bash
         run: |
-          echo "--- Dumping Container Logs (${{ matrix.container_name }}) --- "
+          echo "--- Dumping Container Logs (${MATRIX_CONTAINER_NAME}) --- "
           find . -name "edamame_*.2*-*-*" -exec echo "--- {} ---" \; -exec sudo cat {} \; || echo "No logs found in default directory"
           if [ -d /var/log/edamame ]; then
             echo "--- Dumping /var/log/edamame/ ---"
@@ -857,11 +896,13 @@ jobs:
           exit_on_vulnerability_findings: true
 
       - name: Fail job if tests failed
+        env:
+          MATRIX_CONTAINER_NAME: ${{ matrix.container_name }}
         # eBPF test failure only matters if NOT on 18.04 (which doesn't support eBPF well)
         if: ${{ !cancelled() && (steps.tests.outcome != 'success' || (steps.ebpf_test.outcome == 'failure' && !contains(matrix.container_name, '18.04'))) }}
         shell: bash
         run: |
-          echo "## Test Results Summary (Container - ${{ matrix.container_name }})"
+          echo "## Test Results Summary (Container - ${MATRIX_CONTAINER_NAME})"
           echo "- Tests: ${{ steps.tests.outcome == 'success' && '✅ Success' || '❌ Failed' }}"
           echo "- eBPF Test: ${{ steps.ebpf_test.outcome != 'failure' && '✅ Success' || '❌ Failed' }}"
           echo ""
@@ -872,7 +913,7 @@ jobs:
     name: Slack alert
     needs: [test-native, test-container]
     if: always() && github.event_name != 'pull_request'
-    uses: edamametechnologies/.github/.github/workflows/slack-notify.yml@main
+    uses: edamametechnologies/.github/.github/workflows/slack-notify.yml@24e8d74517ab68d1b7fc794340da06c92831fe90 # main
     with:
       results: ${{ toJSON(needs) }}
     secrets:

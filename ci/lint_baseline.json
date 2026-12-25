@@ -1,0 +1,19 @@
+{
+  "format": 1,
+  "note": "Findings per file and code (ci/lint_ratchet.py). Lower them with: python3 ci/lint_ratchet.py update",
+  "severity": "warning",
+  "shellcheck_version": "0.11.0",
+  "actionlint_version": "1.7.12",
+  "shellcheck_total": 2,
+  "shellcheck": {
+    "tests/ebpf_test.sh": {
+      "SC2034": 2
+    }
+  },
+  "actionlint_total": 1,
+  "actionlint": {
+    ".github/workflows/tests.yml": {
+      "shellcheck:SC2046": 1
+    }
+  }
+}

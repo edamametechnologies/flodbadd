@@ -52,6 +52,7 @@
 //! `creation_marks_total` / `creation_unresolved_total` to skip there
 //! instead of failing.
 
+use crate::plain_open::open_directory;
 use dashmap::DashMap;
 use nix::libc;
 use nix::sys::fanotify::{EventFFlags, Fanotify, InitFlags, MarkFlags, MaskFlags};
@@ -273,7 +274,7 @@ pub fn init(roots: &[PathBuf]) {
         table.roots.insert(root_key(root), ());
         // The mount to resolve creation records against: any directory of
         // the filesystem does, the root itself is the one known to exist.
-        if let Ok(handle) = std::fs::File::open(root) {
+        if let Ok(handle) = open_directory(root) {
             table.root_handles.insert(root_key(root), handle);
         }
     }
@@ -363,7 +364,7 @@ fn sentinel_mark(table: &FanotifyTable, dir: &Path) {
     if table.sentinels.contains_key(&key) {
         return;
     }
-    let (Some(dir_fan), Ok(handle)) = (table.dir_fan.as_ref(), std::fs::File::open(dir)) else {
+    let (Some(dir_fan), Ok(handle)) = (table.dir_fan.as_ref(), open_directory(dir)) else {
         return;
     };
     let mask = MaskFlags::from_bits_retain(libc::FAN_CREATE) | MaskFlags::FAN_ONDIR;
@@ -399,7 +400,7 @@ fn awaited_root_created(table: &FanotifyTable, parent: &Path, created: &Path) ->
                 .awaited_roots
                 .remove(&normalize(&created.to_string_lossy()));
             table.roots.insert(root_key(created), ());
-            if let Ok(handle) = std::fs::File::open(created) {
+            if let Ok(handle) = open_directory(created) {
                 table.root_handles.insert(root_key(created), handle);
             }
             let budget = MAX_DIRECTORY_MARKS.saturating_sub(table.marked.len());
@@ -752,7 +753,7 @@ fn mark_one(table: &FanotifyTable, dir: &Path) -> bool {
     if table.marked.contains_key(&key) {
         return false;
     }
-    let Ok(handle) = std::fs::File::open(dir) else {
+    let Ok(handle) = open_directory(dir) else {
         if crate::store_writers::is_store_directory(&key) {
             crate::store_writers::note_store_directory_watch(&key, false);
         }
@@ -837,7 +838,7 @@ fn mark_store_root_parent(table: &FanotifyTable, dir: &Path) {
     if table.store_masked.contains_key(&key) {
         return;
     }
-    let Ok(handle) = std::fs::File::open(parent) else {
+    let Ok(handle) = open_directory(parent) else {
         return;
     };
     let mask =
@@ -874,7 +875,7 @@ fn remask_store_directories(table: &FanotifyTable) {
         if table.store_masked.contains_key(&root_key(&dir)) {
             continue;
         }
-        let Ok(handle) = std::fs::File::open(&dir) else {
+        let Ok(handle) = open_directory(&dir) else {
             continue;
         };
         if dir_fan

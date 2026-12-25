@@ -338,6 +338,12 @@ mod win {
     /// creation can arrive after its first open.
     const PENDING_TASK_ACCESS_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
     const PENDING_TASK_ACCESS_MAX: usize = 512;
+    /// How many process events wait at most behind a start whose image is
+    /// still to come (`etw_start_hold`), and how long each at most after it
+    /// arrived. The usual end of a wait comes earlier: the image itself, or
+    /// the session's delivery slack in event time (`event_record_callback`).
+    const START_HOLD_MAX_EVENTS: usize = 4_096;
+    const START_HOLD_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
     // File attribution table limits -- same as ES on macOS (l7_es.rs)
     const FILE_ATTR_MAX_ENTRIES: usize = 50_000;
@@ -398,10 +404,24 @@ mod win {
     const FILE_ACCESS_MAX_KEYS: usize = 2 * crate::etw_fileio_payload::FILE_ACCESS_MAX_PATHS;
 
     fn etw_actor(record: &ActorRecord<FimEtwAttribution>) -> EtwActor {
+        let actor = &record.actor;
+        // An operation read before the image record of its process has the
+        // bare name of the image: that record names it since.
+        let image = PROGRAM_IMAGES.get(&actor.pid).filter(|image| {
+            crate::etw_process_payload::names_operations_image(
+                &actor.process_path,
+                record.at_ms,
+                &image.path,
+                image
+                    .loaded
+                    .and_then(crate::process_events::filetime_unix_ms),
+            )
+        });
         EtwActor {
-            pid: record.actor.pid,
-            process_name: record.actor.process_name.clone(),
-            process_path: record.actor.process_path.clone(),
+            pid: actor.pid,
+            process_name: actor.process_name.clone(),
+            process_path: image
+                .map_or_else(|| actor.process_path.clone(), |image| image.path.clone()),
             at_ms: record.at_ms,
         }
     }
@@ -1056,6 +1076,7 @@ mod win {
                 // The session ended (`shutdown`, or another controller stopped
                 // it): it is no longer ours to stop, and nothing is feeding
                 // the tables any more.
+                push_all(START_HOLD.with(|hold| hold.borrow_mut().drain()));
                 KERNEL_SESSION.ended();
                 available.store(false, Ordering::Release);
                 info!("ETW kernel trace session ended");
@@ -1291,12 +1312,8 @@ mod win {
         // collide on a single key.
         fn lookup_latest(table: &ActorTable, path: &str) -> Option<(u32, String, String)> {
             let entry = table.get(&normalize_win_path(path))?;
-            let record = entry.value().latest(record_is_fresh)?;
-            Some((
-                record.actor.pid,
-                record.actor.process_name.clone(),
-                record.actor.process_path.clone(),
-            ))
+            let actor = etw_actor(entry.value().latest(record_is_fresh)?);
+            Some((actor.pid, actor.process_name, actor.process_path))
         }
 
         fn lookup_at(table: &ActorTable, path: &str, event_ms: u64) -> Option<EtwActor> {
@@ -1469,6 +1486,13 @@ mod win {
                 FILE_OBJECT_MAX_ENTRIES,
                 std::time::Duration::from_secs(FILE_OBJECT_TTL_SECS),
             ));
+        // Kernel session thread only: the process events waiting for the
+        // image of a start.
+        static START_HOLD: std::cell::RefCell<crate::etw_start_hold::StartHold> =
+            std::cell::RefCell::new(crate::etw_start_hold::StartHold::new(
+                START_HOLD_MAX_EVENTS,
+                START_HOLD_MAX_WAIT,
+            ));
         // Audit session thread only: the opens waiting for a program image.
         static PENDING_TASK_ACCESS: std::cell::RefCell<std::collections::VecDeque<PendingTaskAccess>> =
             const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
@@ -1579,8 +1603,10 @@ mod win {
     }
 
     /// `Image/Load`: keep the path of a program image mapped into a process,
-    /// and give it to the process table's entry for the same process when
-    /// that entry has only a bare name.
+    /// and give it to the start of that process when it waits for it, and to
+    /// the process table's entry for the same process when that entry has
+    /// only a bare name. A waiting start takes its image whatever its
+    /// extension: a program need not be named `.exe`.
     unsafe fn handle_image_load(event: &EVENT_RECORD) {
         let data_ptr = event.UserData as *const u8;
         let data_len = event.UserDataLength as usize;
@@ -1597,12 +1623,20 @@ mod win {
         else {
             return;
         };
-        if !crate::etw_process_payload::is_program_image(&image) {
+        let is_program = crate::etw_process_payload::is_program_image(&image);
+        let awaited = START_HOLD.with(|hold| hold.borrow().awaits(pid));
+        if !awaited && !is_program {
             return;
         }
-        let loaded = u64::try_from(event.EventHeader.TimeStamp)
-            .ok()
-            .filter(|t| *t > 0);
+        let loaded = event_filetime(event);
+        if awaited {
+            let path = crate::win_path_normalize::nt_device_to_drive(&image);
+            START_HOLD.with(|hold| hold.borrow_mut().image_loaded(pid, loaded, &path));
+            if !is_program {
+                name_process_image(pid, loaded, &path);
+                return;
+            }
+        }
         // The first program image of a process is its own; a later one in
         // the same process (an image loaded as a library) does not replace
         // it. A record of an earlier process under a reused pid does.
@@ -1618,33 +1652,48 @@ mod win {
                 PROGRAM_IMAGES.clear();
             }
         }
+        name_process_image(pid, loaded, &path);
         PROGRAM_IMAGES.insert(
             pid,
             ProgramImage {
-                path: path.clone(),
+                path,
                 loaded,
                 seen: Instant::now(),
             },
         );
+    }
+
+    /// Give the process created at `loaded` its image path, in the process
+    /// table or, when it ended before its image record was read, among the
+    /// ended ones, where the entry has only the bare name of the same image.
+    fn name_process_image(pid: u32, loaded: Option<u64>, path: &str) {
+        let name_entry = |started_at: Option<i64>, name: &mut String, image: &mut String| {
+            let created = started_at.and_then(|s| u64::try_from(s).ok());
+            if crate::etw_process_payload::same_process_creation(created, loaded)
+                && crate::etw_process_payload::kernel_image_path_upgrades(image, path)
+            {
+                *name = crate::etw_process_payload::image_name(path).to_string();
+                *image = path.to_string();
+            }
+        };
         THREAD_PROCESS_TABLE.with(|t| {
-            if let Some(table) = t.borrow().as_ref() {
-                if let Some(mut entry) = table.get_mut(&pid) {
-                    let entry_created = entry.started_at.and_then(|s| u64::try_from(s).ok());
-                    if crate::etw_process_payload::same_process_creation(entry_created, loaded)
-                        && crate::etw_process_payload::kernel_image_path_upgrades(
-                            &entry.process_path,
-                            &path,
-                        )
-                    {
-                        entry.process_name = std::path::Path::new(&path)
-                            .file_name()
-                            .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or_default();
-                        entry.process_path = path;
-                    }
-                }
+            if let Some(mut entry) = t.borrow().as_ref().and_then(|table| table.get_mut(&pid)) {
+                let info = &mut *entry;
+                name_entry(
+                    info.started_at,
+                    &mut info.process_name,
+                    &mut info.process_path,
+                );
             }
         });
+        if let Some(mut entry) = RECENTLY_ENDED.get_mut(&pid) {
+            let ended = &mut *entry;
+            name_entry(
+                ended.started_at,
+                &mut ended.process_name,
+                &mut ended.process_path,
+            );
+        }
     }
 
     /// The program image path of the process `pid` names, when that record
@@ -1676,17 +1725,11 @@ mod win {
             .unwrap_or_default();
         if requester.path.is_empty() {
             // The opener is alive right now: ask the kernel, and take the
-            // creation time of the process that answered (read on both sides
-            // of the query, so a pid handed out again in between answers
-            // nothing): the open is the requester's only if that process
-            // existed when it happened.
-            let created = process_creation_filetime(pid);
-            if let Some(path) = query_image_path(pid) {
-                if created.is_some() && created == process_creation_filetime(pid) {
-                    requester.started_at = created;
-                } else {
-                    requester.started_at = None;
-                }
+            // creation time of the process that answered: the open is the
+            // requester's only if that process existed when it happened.
+            let live = live_process(pid);
+            if let Some(path) = live.image {
+                requester.started_at = live.created;
                 requester.take_path(path);
             }
         }
@@ -1697,6 +1740,28 @@ mod win {
             }
         }
         requester
+    }
+
+    /// The target of an open: the process table's path of its image, the
+    /// image record's or the running process's when the entry has only the
+    /// name of the same image, else that name.
+    fn target_image(table: &DashMap<u32, EtwProcessInfo>, pid: u32) -> Option<String> {
+        let known = table.get(&pid).map(|p| {
+            let started_at = p.started_at.and_then(|s| u64::try_from(s).ok());
+            (p.process_path.clone(), started_at)
+        });
+        let Some((bare, started_at)) = known.filter(|(path, _)| !path.is_empty()) else {
+            return query_image_path(pid);
+        };
+        if crate::etw_process_payload::is_rooted_path(&bare) {
+            return Some(bare);
+        }
+        program_image_for(pid, started_at, &bare)
+            .or_else(|| {
+                query_image_path(pid)
+                    .filter(|path| crate::etw_process_payload::names_started_image(&bare, path))
+            })
+            .or(Some(bare))
     }
 
     /// The requester's parent, named only when the process holding the
@@ -1731,7 +1796,9 @@ mod win {
             })
     }
 
-    /// Ring-level pre-filter and push of one graded open.
+    /// Ring-level pre-filter and push of one graded open, by `push`: at once
+    /// (`proc_events::push`), or after it waited for its requester's image
+    /// (`proc_events::push_held`).
     ///
     /// csrss, lsass, svchost and Defender's MsMpEng open every process with
     /// VM_READ, and Windows has no in-message signing fact like ES. A
@@ -1748,6 +1815,7 @@ mod win {
         table: &DashMap<u32, EtwProcessInfo>,
         record: TaskAccessRecord,
         requester: TaskAccessRequester,
+        push: fn(proc_events::ProcessEvent),
     ) {
         let path_marked = is_os_shipped_windows_image(&requester.path);
         // Read-grade opens by OS-shipped requesters (csrss, lsass, svchost,
@@ -1763,22 +1831,20 @@ mod win {
         if record.task_access_mode == TASK_ACCESS_READ && path_marked {
             return;
         }
-        let target_path = table
-            .get(&record.target_pid)
-            .map(|p| p.process_path.clone())
-            .filter(|s| !s.is_empty())
-            .or_else(|| query_image_path(record.target_pid));
+        let target_path = target_image(table, record.target_pid);
         let parent_path = requester
             .ppid
             .and_then(|ppid| verified_parent_path(table, ppid, requester.started_at));
         // A Windows process never changes its image, but its pid is handed
         // out again once it exits: the image read here is the requester's
-        // only if the process it was read from existed at the open.
-        let image_verified = crate::etw_process_payload::requester_existed_at_access(
-            requester.started_at,
-            record.at_filetime,
-        );
-        proc_events::push(proc_events::ProcessEvent {
+        // only if the process it was read from existed at the open. A bare
+        // name is no image: Windows gave no path.
+        let image_verified = crate::etw_process_payload::is_rooted_path(&requester.path)
+            && crate::etw_process_payload::requester_existed_at_access(
+                requester.started_at,
+                record.at_filetime,
+            );
+        push(proc_events::ProcessEvent {
             timestamp_ms: record.timestamp_ms,
             kind: proc_events::ProcessEventKind::TaskAccess,
             pid: record.requester_pid,
@@ -1810,7 +1876,7 @@ mod win {
 
     /// Forward the waiting opens whose requester now has its program image
     /// path, and those that waited long enough (as they are: a bare name
-    /// still reaches the detector, which grades it as before).
+    /// still reaches the detector, marked as no path from Windows).
     fn flush_pending_task_access(table: &DashMap<u32, EtwProcessInfo>) {
         let ready: Vec<PendingTaskAccess> = PENDING_TASK_ACCESS.with(|pending| {
             let mut pending = pending.borrow_mut();
@@ -1837,7 +1903,7 @@ mod win {
             ready
         });
         for item in ready {
-            forward_task_access(table, item.record, item.requester);
+            forward_task_access(table, item.record, item.requester, proc_events::push_held);
         }
     }
 
@@ -1858,8 +1924,24 @@ mod win {
                 .flatten()
         });
         if let Some(oldest) = overflow {
-            forward_task_access(table, oldest.record, oldest.requester);
+            forward_task_access(
+                table,
+                oldest.record,
+                oldest.requester,
+                proc_events::push_held,
+            );
         }
+    }
+
+    /// The system clock's present reading, as a FILETIME
+    /// (`SystemTime::now` reads GetSystemTimePreciseAsFileTime).
+    fn now_filetime() -> Option<u64> {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|since| i64::try_from(since.as_nanos() / 100).ok())
+            .and_then(|ticks| ticks.checked_add(FILETIME_UNIX_EPOCH))
+            .and_then(|filetime| u64::try_from(filetime).ok())
     }
 
     /// A copy of `record` whose timestamp, the performance counter reading
@@ -1906,12 +1988,7 @@ mod win {
                 );
             }
         }
-        // `SystemTime::now` reads GetSystemTimePreciseAsFileTime.
-        let now_filetime = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()
-            .and_then(|since| i64::try_from(since.as_nanos() / 100).ok())
-            .and_then(|ticks| ticks.checked_add(FILETIME_UNIX_EPOCH));
+        let now_filetime = now_filetime().and_then(|now| i64::try_from(now).ok());
         let mut event = *record;
         event.EventHeader.TimeStamp = match now_filetime {
             Some(now) if counted => {
@@ -2022,65 +2099,92 @@ mod win {
                     // process's program-image record names its path.
                     defer_task_access(table, record, requester);
                 } else {
-                    forward_task_access(table, record, requester);
+                    forward_task_access(table, record, requester, proc_events::push);
                 }
             }
         });
     }
 
-    /// Full image path of a live process from the kernel
-    /// (`QueryFullProcessImageNameW`), for processes whose start event we
-    /// could not decode or that the audit stream names before the process
-    /// table does. Query-limited access only (never an ATTACH-grade open,
-    /// and our own opens are filtered by pid in the audit callback).
-    fn query_image_path(pid: u32) -> Option<String> {
+    /// Read the process holding `pid` now through one query-limited handle
+    /// (never an ATTACH-grade open, and our own opens are filtered by pid in
+    /// the audit callback).
+    fn with_process<T>(
+        pid: u32,
+        read: impl FnOnce(windows::Win32::Foundation::HANDLE) -> Option<T>,
+    ) -> Option<T> {
         use windows::Win32::Foundation::CloseHandle;
-        use windows::Win32::System::Threading::{
-            OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-            PROCESS_QUERY_LIMITED_INFORMATION,
-        };
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        // SAFETY: the handle is opened, read and closed here.
         unsafe {
             let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-            let mut buf = [0u16; 1024];
-            let mut len = buf.len() as u32;
-            let ok = QueryFullProcessImageNameW(
+            let out = read(handle);
+            let _ = CloseHandle(handle);
+            out
+        }
+    }
+
+    /// The image path the kernel holds for a process
+    /// (`QueryFullProcessImageNameW`): the file Windows ran, whatever name it
+    /// was started by.
+    fn image_of(handle: windows::Win32::Foundation::HANDLE) -> Option<String> {
+        use windows::Win32::System::Threading::{QueryFullProcessImageNameW, PROCESS_NAME_WIN32};
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        // SAFETY: an open handle, and a buffer of the length given.
+        let ok = unsafe {
+            QueryFullProcessImageNameW(
                 handle,
                 PROCESS_NAME_WIN32,
                 windows::core::PWSTR(buf.as_mut_ptr()),
                 &mut len,
             )
-            .is_ok();
-            let _ = CloseHandle(handle);
-            if !ok || len == 0 {
-                return None;
-            }
-            Some(String::from_utf16_lossy(&buf[..len as usize]))
         }
+        .is_ok();
+        (ok && len > 0).then(|| String::from_utf16_lossy(&buf[..len as usize]))
     }
 
-    /// Creation time of the process holding `pid` now, as a FILETIME (100 ns
-    /// since 1601), from the kernel. Query-limited access only.
+    /// A process's creation time, as a FILETIME (100 ns since 1601).
+    fn creation_of(handle: windows::Win32::Foundation::HANDLE) -> Option<u64> {
+        use windows::Win32::Foundation::FILETIME;
+        use windows::Win32::System::Threading::GetProcessTimes;
+        let mut created = FILETIME::default();
+        let mut exited = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        // SAFETY: an open handle; the out parameters are local.
+        unsafe { GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) }
+            .ok()?;
+        let filetime = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+        (filetime > 0).then_some(filetime)
+    }
+
+    /// The creation time and the image of one process.
+    #[derive(Default)]
+    struct LiveProcess {
+        created: Option<u64>,
+        image: Option<String>,
+    }
+
+    /// The process holding `pid` now, both facts through one handle, so they
+    /// are the same process's; neither when it is gone or cannot be opened.
+    fn live_process(pid: u32) -> LiveProcess {
+        with_process(pid, |handle| {
+            Some(LiveProcess {
+                created: creation_of(handle),
+                image: image_of(handle),
+            })
+        })
+        .unwrap_or_default()
+    }
+
+    /// Full image path of a live process from the kernel.
+    fn query_image_path(pid: u32) -> Option<String> {
+        with_process(pid, image_of)
+    }
+
+    /// Creation time of the process holding `pid` now, from the kernel.
     fn process_creation_filetime(pid: u32) -> Option<u64> {
-        use windows::Win32::Foundation::{CloseHandle, FILETIME};
-        use windows::Win32::System::Threading::{
-            GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-        };
-        unsafe {
-            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-            let mut created = FILETIME::default();
-            let mut exited = FILETIME::default();
-            let mut kernel = FILETIME::default();
-            let mut user = FILETIME::default();
-            let ok =
-                GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user).is_ok();
-            let _ = CloseHandle(handle);
-            if !ok {
-                return None;
-            }
-            let filetime =
-                (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
-            (filetime > 0).then_some(filetime)
-        }
+        with_process(pid, creation_of)
     }
 
     /// Image of the process holding `pid` now, provided it was created no
@@ -2090,11 +2194,16 @@ mod win {
     /// younger or its creation time cannot be read (unmeasured, never a
     /// guess).
     fn query_image_path_created_by(pid: u32, not_after: u64) -> Option<String> {
-        let created = process_creation_filetime(pid)?;
-        if !occupant_predates(created, not_after) {
-            return None;
+        live_process(pid).image_created_by(not_after)
+    }
+
+    impl LiveProcess {
+        fn image_created_by(self, not_after: u64) -> Option<String> {
+            let older = self
+                .created
+                .is_some_and(|created| occupant_predates(created, not_after));
+            self.image.filter(|path| older && !path.is_empty())
         }
-        query_image_path(pid)
     }
 
     /// The parent of a process exists before it does.
@@ -2356,6 +2465,9 @@ mod win {
             .and_then(super::filetime_to_unix_ms)
         {
             SESSION_DELIVERY.note(at_ms);
+            // What still waits for a start's image goes before the mark
+            // vouches for its time.
+            push_held(at_ms.saturating_sub(crate::etw_fileio_payload::SESSION_DELIVERY_SLACK_MS));
             // The process events ride the same session.
             proc_events::note_delivered_through(
                 at_ms.saturating_sub(crate::etw_fileio_payload::SESSION_DELIVERY_SLACK_MS),
@@ -2563,9 +2675,57 @@ mod win {
         pid: u32,
         ppid: u32,
         session_id: u32,
-        process_name: String,
-        image_path: String,
+        /// The image as the kernel names it here: a bare `image.exe` on most
+        /// kernels, occasionally a path.
+        image_file_name: String,
+        /// The path the command line names the program by.
+        command_line_path: Option<String>,
         argv_sha256: Option<String>,
+    }
+
+    /// The image of a process as an event and the process table record it.
+    struct RecordedImage {
+        name: String,
+        /// The path Windows gave; `None` when it gave none.
+        path: Option<String>,
+    }
+
+    impl RecordedImage {
+        /// The process table's: Windows's path, or the bare name. Every
+        /// reader of the table (file writers, session owners, requesters,
+        /// parents) takes a path from it as the program's.
+        fn table_path(&self) -> String {
+            self.path.clone().unwrap_or_else(|| self.name.clone())
+        }
+
+        /// The event's: without a path from Windows, the one the command line
+        /// names, on an event marked `image_verified: Some(false)`.
+        fn event_path(&self, decoded: &DecodedProcess) -> String {
+            self.path
+                .clone()
+                .or_else(|| decoded.command_line_path.clone())
+                .unwrap_or_else(|| self.name.clone())
+        }
+    }
+
+    impl DecodedProcess {
+        /// The process's image: the path the payload itself carries, or the
+        /// one the kernel gave for this process (`kernel_path`) when it has
+        /// the name the payload gives.
+        fn image(&self, kernel_path: Option<String>) -> RecordedImage {
+            let own = crate::etw_process_payload::is_rooted_path(&self.image_file_name)
+                .then(|| crate::win_path_normalize::nt_device_to_drive(&self.image_file_name));
+            let path = own.or_else(|| {
+                kernel_path.filter(|path| {
+                    crate::etw_process_payload::names_started_image(&self.image_file_name, path)
+                })
+            });
+            let named = path.as_deref().unwrap_or(&self.image_file_name);
+            RecordedImage {
+                name: crate::etw_process_payload::image_name(named).to_string(),
+                path,
+            }
+        }
     }
 
     unsafe fn decode_process_payload(event: &EVENT_RECORD) -> Option<DecodedProcess> {
@@ -2603,34 +2763,61 @@ mod win {
                 extract_command_line(remaining_slice),
             ),
         };
-        // ImageFileName is usually a bare `image.exe`; the full path
-        // comes from the command line's executable token or, while
-        // the process is alive, from the kernel.
-        let image_path = if image_file_name.contains('\\') || image_file_name.contains('/') {
-            image_file_name.clone()
-        } else {
-            command_line
-                .as_deref()
-                .and_then(|cmd| {
-                    crate::etw_process_payload::image_path_from_command_line(&image_file_name, cmd)
-                })
-                .or_else(|| query_image_path(pid))
-                .unwrap_or_else(|| image_file_name.clone())
-        };
-        let process_name = std::path::Path::new(&image_path)
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .filter(|n| !n.is_empty())
-            .unwrap_or(image_file_name);
+        let command_line_path = command_line.as_deref().and_then(|cmd| {
+            crate::etw_process_payload::path_named_by_command_line(&image_file_name, cmd)
+        });
         let argv_sha256 = command_line.and_then(|cmd| proc_events::argv_digest(&[cmd]));
         Some(DecodedProcess {
             pid,
             ppid,
             session_id,
-            process_name,
-            image_path,
+            image_file_name,
+            command_line_path,
             argv_sha256,
         })
+    }
+
+    /// An event's time (FILETIME), when it has one.
+    fn event_filetime(event: &EVENT_RECORD) -> Option<u64> {
+        u64::try_from(event.EventHeader.TimeStamp)
+            .ok()
+            .filter(|t| *t > 0)
+    }
+
+    /// Push a process event of the kernel session, logged at `logged`, in the
+    /// order it was read: behind a start that waits for its image, or waiting
+    /// itself (`awaits`).
+    fn push_process_event(
+        event: proc_events::ProcessEvent,
+        logged: Option<u64>,
+        awaits: Option<crate::etw_start_hold::AwaitedImage>,
+    ) {
+        let at_ms = logged
+            .and_then(proc_events::filetime_unix_ms)
+            .unwrap_or_else(proc_events::now_ms);
+        let ready =
+            START_HOLD.with(|hold| hold.borrow_mut().push(event, at_ms, awaits, Instant::now()));
+        if let Some(event) = ready {
+            proc_events::push(event);
+        }
+    }
+
+    /// Push what waits no longer: every event up to `through_ms` at least.
+    fn push_held(through_ms: u64) {
+        let ready = START_HOLD.with(|hold| {
+            let mut hold = hold.borrow_mut();
+            if hold.is_empty() {
+                return Vec::new();
+            }
+            hold.ready(through_ms, Instant::now())
+        });
+        push_all(ready);
+    }
+
+    fn push_all(events: Vec<proc_events::ProcessEvent>) {
+        for event in events {
+            proc_events::push_held(event);
+        }
     }
 
     /// `Process/DCStart`: the rundown of a process that was already running
@@ -2653,28 +2840,32 @@ mod win {
         if p.pid == 0 || p.pid == GetCurrentProcessId() {
             return;
         }
-        let created = process_creation_filetime(p.pid);
-        let parent_verified = p.ppid != 0
-            && p.ppid != p.pid
-            && running_parent_verified(created, process_creation_filetime(p.ppid));
+        let live = live_process(p.pid);
+        let created = live.created;
+        // The process this row is about was running at the rundown: one
+        // created since took its pid.
+        let ran_then = now_filetime().is_some_and(|now| {
+            crate::etw_process_payload::ran_at_rundown(created, event_filetime(event), now)
+        });
+        let image = p.image(live.image.filter(|_| ran_then));
+        let parent = live_process(p.ppid);
+        let parent_verified =
+            p.ppid != 0 && p.ppid != p.pid && running_parent_verified(created, parent.created);
         let (ppid, parent_process_path) = if parent_verified {
-            (
-                Some(p.ppid),
-                query_image_path(p.ppid).filter(|path| !path.is_empty()),
-            )
+            (Some(p.ppid), parent.image.filter(|path| !path.is_empty()))
         } else {
             (None, None)
         };
         THREAD_PROCESS_TABLE.with(|t| {
             if let Some(table) = t.borrow().as_ref() {
-                proc_events::push(proc_events::ProcessEvent {
+                let running = proc_events::ProcessEvent {
                     timestamp_ms: proc_events::now_ms(),
                     kind: proc_events::ProcessEventKind::Running,
                     pid: p.pid,
                     ppid,
                     uid: None,
-                    process_name: p.process_name.clone(),
-                    process_path: p.image_path.clone(),
+                    process_name: image.name.clone(),
+                    process_path: image.event_path(&p),
                     parent_process_path,
                     argv_sha256: p.argv_sha256,
                     argv_len: None,
@@ -2693,16 +2884,17 @@ mod win {
                     creator_start_ms: None,
                     runtime_switches: None,
                     image_identity: None,
-                    image_verified: None,
-                });
+                    image_verified: Some(image.path.is_some()),
+                };
+                push_process_event(running, event_filetime(event), None);
                 // The attribution table was primed from a snapshot just before
                 // the session started; it already holds this process (or a
                 // Process/Start of it won the race). Only a gap is filled.
                 table.entry(p.pid).or_insert_with(|| EtwProcessInfo {
                     pid: p.pid,
                     ppid: p.ppid,
-                    process_name: p.process_name,
-                    process_path: p.image_path,
+                    process_path: image.table_path(),
+                    process_name: image.name,
                     username: String::new(),
                     session_id: p.session_id,
                     exit_code: None,
@@ -2732,42 +2924,35 @@ mod win {
 
         match opcode {
             EVENT_TRACE_TYPE_START => {
-                let Some(DecodedProcess {
-                    pid,
-                    ppid,
-                    session_id,
-                    process_name,
-                    image_path,
-                    argv_sha256,
-                }) = decode_process_payload(event)
-                else {
+                let Some(p) = decode_process_payload(event) else {
                     return;
                 };
+                let (pid, ppid) = (p.pid, p.ppid);
 
                 // Skip our own process
                 let own_pid = GetCurrentProcessId();
                 if pid == own_pid {
                     return;
                 }
-                // A bare image name (the process is gone and its command line
-                // named no path) takes the program image the kernel mapped
-                // into this same process, when that record is already in.
-                let (process_name, image_path) = match program_image_for(
-                    pid,
-                    u64::try_from(event.EventHeader.TimeStamp)
-                        .ok()
-                        .filter(|t| *t > 0),
-                    &image_path,
-                ) {
-                    Some(path) => (
-                        std::path::Path::new(&path)
-                            .file_name()
-                            .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or(process_name),
-                        path,
-                    ),
-                    None => (process_name, image_path),
-                };
+                let logged = event_filetime(event);
+                // The process this event created, while it runs: the one
+                // holding the pid now when it was created as the event was
+                // logged. A pid handed out again since gives another process.
+                let live = live_process(pid);
+                let started_ms = proc_events::start_matching_event(
+                    live.created.and_then(proc_events::filetime_unix_ms),
+                    logged.and_then(proc_events::filetime_unix_ms),
+                    proc_events::start_event_tolerance_ms(),
+                );
+                let live = started_ms.is_some().then_some(live).unwrap_or_default();
+                // The image is the one Windows gives: the running process's,
+                // or the one mapped into it when that record is already in.
+                // Without either, the event waits for that record
+                // (`etw_start_hold`) and the table has the bare name.
+                let image = p.image(
+                    live.image
+                        .or_else(|| program_image_for(pid, logged, &p.image_file_name)),
+                );
 
                 // When the child came to exist: its own creation time while it
                 // is alive (the same kernel clock as its parent's), else the
@@ -2781,11 +2966,7 @@ mod win {
                     ppid,
                     pid,
                 );
-                let child_created = process_creation_filetime(pid).or_else(|| {
-                    u64::try_from(event.EventHeader.TimeStamp)
-                        .ok()
-                        .filter(|t| *t > 0)
-                });
+                let child_created = live.created.or(logged);
                 // The writer of the event created the child, whatever parent
                 // the payload names: recorded with its start when the
                 // process holding its pid now was created no later than the
@@ -2794,14 +2975,15 @@ mod win {
                 // since would answer).
                 let creator_pid =
                     crate::etw_process_payload::event_creator(event.EventHeader.ProcessId, pid);
+                let parent = live_process(ppid);
                 let creator_start_ms = creator_pid
                     .and_then(|creator| {
-                        crate::etw_process_payload::creator_start_if_older(
-                            process_creation_filetime(creator),
-                            u64::try_from(event.EventHeader.TimeStamp)
-                                .ok()
-                                .filter(|t| *t > 0),
-                        )
+                        let created = if creator == ppid {
+                            parent.created
+                        } else {
+                            process_creation_filetime(creator)
+                        };
+                        crate::etw_process_payload::creator_start_if_older(created, logged)
                     })
                     .and_then(proc_events::filetime_unix_ms);
                 THREAD_PROCESS_TABLE.with(|t| {
@@ -2826,27 +3008,24 @@ mod win {
                         // runs (the session delivers up to a second late), and
                         // the next process to take it is no parent. A later
                         // occupant is refused and the cache answers instead.
-                        let parent_process_path = match child_created {
-                            Some(child_created) => query_image_path_created_by(ppid, child_created),
-                            None => query_image_path(ppid),
-                        }
-                        .filter(|path| !path.is_empty())
-                        .or_else(|| {
-                            table
-                                .get(&ppid)
-                                .map(|parent| parent.process_path.clone())
-                                .filter(|path| !path.is_empty())
-                        });
-                        proc_events::push(proc_events::ProcessEvent {
+                        let parent_process_path = child_created
+                            .and_then(|child_created| parent.image_created_by(child_created))
+                            .or_else(|| {
+                                table
+                                    .get(&ppid)
+                                    .map(|parent| parent.process_path.clone())
+                                    .filter(|path| !path.is_empty())
+                            });
+                        let start = proc_events::ProcessEvent {
                             timestamp_ms: proc_events::now_ms(),
                             kind: proc_events::ProcessEventKind::Exec,
                             pid,
                             ppid: Some(ppid),
                             uid: None,
-                            process_name: process_name.clone(),
-                            process_path: image_path.clone(),
+                            process_name: image.name.clone(),
+                            process_path: image.event_path(&p),
                             parent_process_path,
-                            argv_sha256: argv_sha256.clone(),
+                            argv_sha256: p.argv_sha256.clone(),
                             argv_len: None,
                             signing_id: None,
                             team_id: None,
@@ -2858,36 +3037,34 @@ mod win {
                             task_access_mask: None,
                             net_dst: None,
                             // The kernel's creation time only, never the
-                            // event's delivery (`child_created` falls back
-                            // to it), and only when it lies near the event's
-                            // own timestamp: read at callback time, a pid
-                            // handed out again since gives another
-                            // process's start, which is then unmeasured.
-                            process_start_ms: proc_events::start_matching_event(
-                                process_creation_filetime(pid)
-                                    .and_then(proc_events::filetime_unix_ms),
-                                u64::try_from(event.EventHeader.TimeStamp)
-                                    .ok()
-                                    .filter(|t| *t > 0)
-                                    .and_then(proc_events::filetime_unix_ms),
-                                proc_events::start_event_tolerance_ms(),
-                            ),
+                            // event's delivery, and only when it lies near
+                            // the event's own timestamp.
+                            process_start_ms: started_ms,
                             creator_verified: Some(creator_verified),
                             creator_pid,
                             creator_start_ms,
                             runtime_switches: None,
                             image_identity: None,
-                            image_verified: None,
-                        });
+                            image_verified: Some(image.path.is_some()),
+                        };
+                        let awaits =
+                            image
+                                .path
+                                .is_none()
+                                .then(|| crate::etw_start_hold::AwaitedImage {
+                                    image_file_name: p.image_file_name.clone(),
+                                    started: logged,
+                                });
+                        push_process_event(start, logged, awaits);
                         table.insert(
                             pid,
                             EtwProcessInfo {
                                 pid,
                                 ppid,
-                                process_name,
-                                process_path: image_path,
+                                process_path: image.table_path(),
+                                process_name: image.name,
                                 username: String::new(),
-                                session_id,
+                                session_id: p.session_id,
                                 exit_code: None,
                                 // The Start event's own timestamp: the same
                                 // clock as the FileIo events it is compared
@@ -2911,7 +3088,7 @@ mod win {
                     if let Some(table) = t.borrow().as_ref() {
                         if let Some((_, info)) = table.remove(&pid) {
                             remember_ended_process(&info);
-                            proc_events::push(proc_events::ProcessEvent {
+                            let exit = proc_events::ProcessEvent {
                                 timestamp_ms: proc_events::now_ms(),
                                 kind: proc_events::ProcessEventKind::Exit,
                                 pid,
@@ -2938,7 +3115,8 @@ mod win {
                                 runtime_switches: None,
                                 image_identity: None,
                                 image_verified: None,
-                            });
+                            };
+                            push_process_event(exit, event_filetime(event), None);
                         }
                     }
                 });
@@ -3168,7 +3346,7 @@ mod win {
         // table records it (`read_operation`); the kernel time of the
         // operation, in microseconds, for the access record and the
         // file-object table.
-        let reading = crate::etw_fileio_payload::read_operation(opcode, &action);
+        let reading = crate::etw_fileio_payload::read_operation(opcode, &action, pid);
         let at_us = at
             .and_then(super::filetime_to_unix_us)
             .unwrap_or_else(|| crate::store_writers::now_ms().saturating_mul(1_000));
@@ -3198,7 +3376,7 @@ mod win {
                     free_file_object(opcode, file_object, at_us);
                 }
                 FileIoAction::Access { file_object }
-                | FileIoAction::Write { file_object }
+                | FileIoAction::Write { file_object, .. }
                 | FileIoAction::SetInfo { file_object, .. } => {
                     let name = file_object_name(file_object, file_key, at_us);
                     note_access(None, None, file_key, &name, at_us);
@@ -3282,7 +3460,7 @@ mod win {
                     record_file_actor(FileActorTable::Write, path, pid, at);
                 }
             }
-            FileIoAction::Write { file_object } => {
+            FileIoAction::Write { file_object, .. } => {
                 // A write through an object whose file the table cannot
                 // name (an undecided rename of it) is no one's write.
                 let name = file_object_name(file_object, file_key, at_us);
@@ -4540,5 +4718,179 @@ mod tests {
         assert!(appended.rows.iter().any(|row| row.writer.pid == second_pid));
         let removed = removed.expect("the removal has a row");
         assert!(removed.unlinked);
+    }
+
+    /// Elevated only, like the test above. The image path of a process event
+    /// is the kernel's: a program started with a command line that names
+    /// another file of the same name is recorded at the file Windows ran,
+    /// while it runs, after it exited, as its child's parent and in the
+    /// process table, also when its name has characters outside ASCII.
+    #[cfg(all(target_os = "windows", feature = "etw"))]
+    #[test]
+    #[serial_test::serial(store_writers)]
+    fn the_image_path_is_the_file_windows_ran() {
+        use crate::process_events::{since, ProcessEvent, ProcessEventKind};
+        use std::os::windows::ffi::OsStrExt;
+        use std::path::{Path, PathBuf};
+        use std::time::Duration;
+        use windows::core::{PCWSTR, PWSTR};
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{
+            CreateProcessW, CREATE_NO_WINDOW, PROCESS_INFORMATION, STARTUPINFOW,
+        };
+
+        if !is_available() {
+            eprintln!("the kernel trace session is not available (not elevated); the test cannot run here");
+            return;
+        }
+        let base: PathBuf =
+            std::env::temp_dir().join(format!("flodbadd-etw-image-{}", std::process::id()));
+        let (ran, named) = (base.join("ran").join("tool.exe"), base.join("named"));
+        std::fs::create_dir_all(ran.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&named).unwrap();
+        let named = named.join("tool.exe");
+        let system = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let shell = Path::new(&system).join("System32").join("cmd.exe");
+        std::fs::copy(&shell, &ran).unwrap();
+        // The event names the image in the system's ANSI code page.
+        let accented = ran.with_file_name("d\u{e9}p\u{f4}t.exe");
+        std::fs::copy(&shell, &accented).unwrap();
+
+        // Start a program under a command line whose program is `named`; its
+        // pid.
+        let start = |program: &Path, arguments: &str| -> u32 {
+            let application: Vec<u16> = program.as_os_str().encode_wide().chain(Some(0)).collect();
+            let mut line: Vec<u16> = format!("\"{}\" {arguments}", named.display())
+                .encode_utf16()
+                .chain(Some(0))
+                .collect();
+            let startup = STARTUPINFOW {
+                cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+                ..Default::default()
+            };
+            let mut process = PROCESS_INFORMATION::default();
+            // SAFETY: null-terminated strings and out parameters that outlive
+            // the call; the handles are closed here.
+            unsafe {
+                CreateProcessW(
+                    PCWSTR(application.as_ptr()),
+                    Some(PWSTR(line.as_mut_ptr())),
+                    None,
+                    None,
+                    false,
+                    CREATE_NO_WINDOW,
+                    None,
+                    PCWSTR::null(),
+                    &startup,
+                    &mut process,
+                )
+                .expect("start the program");
+                let _ = CloseHandle(process.hThread);
+                let _ = CloseHandle(process.hProcess);
+            }
+            process.dwProcessId
+        };
+        let since_ms = crate::process_events::now_ms().saturating_sub(1_000);
+        // The session delivers its buffers with a delay: poll for a while.
+        let wait_for = |wanted: &dyn Fn(&ProcessEvent) -> bool| -> Option<ProcessEvent> {
+            for _ in 0..150 {
+                let found = since(since_ms, usize::MAX)
+                    .and_then(|(events, _)| events.into_iter().find(|event| wanted(event)));
+                if found.is_some() {
+                    return found;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            None
+        };
+        let started =
+            |pid: u32| wait_for(&|event| event.kind == ProcessEventKind::Exec && event.pid == pid);
+
+        // One that runs on, with a child; one that exits at once, which the
+        // session reads after it is gone.
+        let running = start(&ran, "/c ping -n 8 127.0.0.1");
+        let child = wait_for(&|event| {
+            event.kind == ProcessEventKind::Exec
+                && event.ppid == Some(running)
+                && event.process_name.eq_ignore_ascii_case("ping.exe")
+        });
+        let mut owner = crate::sessions::SessionL7::default();
+        enrich_session_l7(running, &mut owner);
+        let running = started(running);
+        let ended = started(start(&ran, "/c exit"));
+        let accented = started(start(&accented, "/c exit"));
+        // A hundred more that exit at once, one after the other.
+        let brief: Vec<u32> = (0..100).map(|_| start(&ran, "/c exit")).collect();
+        let last = started(brief[brief.len() - 1]);
+        let brief: Vec<ProcessEvent> = since(since_ms, usize::MAX)
+            .map(|(events, _)| events)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|event| {
+                event.kind == ProcessEventKind::Exec
+                    && brief.contains(&event.pid)
+                    && event.process_name.eq_ignore_ascii_case("tool.exe")
+            })
+            .collect();
+        // The copy is in use until the first one's child ends.
+        for _ in 0..150 {
+            if std::fs::remove_dir_all(&base).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        let is_ran = |path: &str| path.to_ascii_lowercase().ends_with(r"\ran\tool.exe");
+        for (what, event) in [("running", running), ("ended", ended)] {
+            let event = event.unwrap_or_else(|| panic!("no start of the {what} program"));
+            assert!(
+                is_ran(&event.process_path),
+                "{what}: {}",
+                event.process_path
+            );
+            assert_eq!(event.image_verified, Some(true), "{what}");
+            assert_eq!(event.process_name.to_ascii_lowercase(), "tool.exe");
+        }
+        let accented = accented.expect("no start of the program named outside ASCII");
+        assert!(
+            accented
+                .process_path
+                .to_lowercase()
+                .ends_with("\\ran\\d\u{e9}p\u{f4}t.exe"),
+            "{} as {}",
+            accented.process_path,
+            accented.process_name
+        );
+        assert_eq!(accented.image_verified, Some(true));
+        let parent = child.and_then(|child| child.parent_process_path);
+        assert!(parent.as_deref().is_some_and(is_ran), "{parent:?}");
+        assert!(is_ran(&owner.process_path), "{}", owner.process_path);
+
+        // How many of the brief ones Windows gives a path for depends on the
+        // host, so it is printed; a path given is the right one.
+        assert!(last.is_some(), "no start of the last brief program");
+        let (with_path, without): (Vec<_>, Vec<_>) = brief
+            .iter()
+            .partition(|event| event.image_verified == Some(true));
+        eprintln!(
+            "programs that exit at once: {} starts with a path from Windows, {} without",
+            with_path.len(),
+            without.len()
+        );
+        // A temp directory can carry an 8.3 short name (`RUNNER~1` on GitHub's
+        // machines): shows which form Windows gives.
+        if let Some(event) = with_path.first() {
+            eprintln!(
+                "started as {}, recorded as {}",
+                ran.display(),
+                event.process_path
+            );
+        }
+        for event in with_path {
+            assert!(is_ran(&event.process_path), "{}", event.process_path);
+        }
+        for event in without {
+            assert_eq!(event.image_verified, Some(false));
+        }
     }
 }

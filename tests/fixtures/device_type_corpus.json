@@ -1377,6 +1377,66 @@
       "hostname": "",
       "banners": [],
       "expected_type": "Unknown"
+    },
+    {
+      "name": "Arris cable gateway, as the registry names its maker now",
+      "source": "IEEE MA-L: the blocks of ARRIS Group, Inc. are listed for Commscope since the acquisition",
+      "vendor": "Commscope",
+      "open_ports": [
+        80,
+        443
+      ],
+      "mdns_services": [],
+      "hostname": "",
+      "banners": [],
+      "expected_type": "Router"
+    },
+    {
+      "name": "Technicolor ISP gateway, as the registry names its maker now",
+      "source": "IEEE MA-L: the blocks of Technicolor CH USA Inc. are listed for Vantiva USA LLC since the rename",
+      "vendor": "Vantiva USA LLC",
+      "open_ports": [
+        80,
+        443
+      ],
+      "mdns_services": [],
+      "hostname": "",
+      "banners": [],
+      "expected_type": "Router"
+    },
+    {
+      "name": "Aruba access point, as the registry names its maker now",
+      "source": "IEEE MA-L: the blocks of Aruba, a Hewlett Packard Enterprise Company are listed for Hewlett Packard Enterprise",
+      "vendor": "Hewlett Packard Enterprise",
+      "open_ports": [],
+      "mdns_services": [],
+      "hostname": "",
+      "banners": [],
+      "expected_type": "NetworkDevice"
+    },
+    {
+      "name": "VirtualBox virtual machine",
+      "source": "IEEE MA-L 08:00:27, the prefix VirtualBox gives its virtual network cards, is listed for PCS Systemtechnik GmbH",
+      "vendor": "PCS Systemtechnik GmbH",
+      "open_ports": [
+        22
+      ],
+      "mdns_services": [],
+      "hostname": "",
+      "banners": [],
+      "expected_type": "PC"
+    },
+    {
+      "name": "QEMU virtual machine",
+      "source": "52:54:00, the prefix QEMU and libvirt give their virtual network cards",
+      "vendor": "QEMU",
+      "open_ports": [
+        22
+      ],
+      "mdns_services": [],
+      "hostname": "",
+      "banners": [],
+      "expected_type": "PC"
     }
   ]
 }

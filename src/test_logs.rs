@@ -1,4 +1,4 @@
-//! Test-only log capture: counts the WARN/ERROR and the DEBUG/TRACE events
+//! Test-only log capture: counts the ERROR, WARN and DEBUG/TRACE events
 //! whose message contains a needle, on the current thread.
 //!
 //! Atomics only. An undeadlock lock here would report its own diagnostics
@@ -15,13 +15,23 @@ use tracing::{Event, Level, Metadata, Subscriber};
 /// Events seen so far whose message contains the needle.
 pub(crate) struct NeedleCounts {
     needle: &'static str,
-    warn_or_error: AtomicUsize,
+    error: AtomicUsize,
+    warn: AtomicUsize,
     debug_or_trace: AtomicUsize,
 }
 
 impl NeedleCounts {
     pub(crate) fn warn_or_error(&self) -> usize {
-        self.warn_or_error.load(Ordering::SeqCst)
+        self.error.load(Ordering::SeqCst) + self.warn.load(Ordering::SeqCst)
+    }
+
+    /// The events that would report upstream.
+    #[cfg(all(
+        any(target_os = "macos", target_os = "linux", target_os = "windows"),
+        feature = "packetcapture"
+    ))]
+    pub(crate) fn error(&self) -> usize {
+        self.error.load(Ordering::SeqCst)
     }
 
     pub(crate) fn debug_or_trace(&self) -> usize {
@@ -65,7 +75,8 @@ impl Subscriber for NeedleSubscriber {
             return;
         }
         let counter = match *event.metadata().level() {
-            Level::ERROR | Level::WARN => &self.counts.warn_or_error,
+            Level::ERROR => &self.counts.error,
+            Level::WARN => &self.counts.warn,
             Level::INFO => return,
             _ => &self.counts.debug_or_trace,
         };
@@ -82,7 +93,8 @@ impl Subscriber for NeedleSubscriber {
 pub(crate) fn capture(needle: &'static str) -> (DefaultGuard, Arc<NeedleCounts>) {
     let counts = Arc::new(NeedleCounts {
         needle,
-        warn_or_error: AtomicUsize::new(0),
+        error: AtomicUsize::new(0),
+        warn: AtomicUsize::new(0),
         debug_or_trace: AtomicUsize::new(0),
     });
     let subscriber = NeedleSubscriber {

@@ -1,4 +1,5 @@
 use crate::blacklists;
+use crate::capture_start::{CaptureStartCause, CaptureStartError, StartFailureLog};
 use crate::dns::{DnsPacketProcessor, NameMeasurement, ObservedAnswers, OwnQueries};
 use crate::interface::*;
 use crate::ip::*;
@@ -558,6 +559,8 @@ mod libpcap_timestamps {
 pub struct FlodbaddCapture {
     interfaces: Arc<CustomRwLock<FlodbaddInterfaces>>,
     capture_task_handles: Arc<CustomDashMap<String, TaskHandle>>,
+    /// Which cause the failed starts of this capture were last logged for.
+    start_failure_log: Arc<StartFailureLog>,
     /// This host's addresses on each captured interface, which its capture
     /// task orients sessions by when the ports do not decide
     /// (`packet_source_serves`). Swapped whole when the interface keeps its
@@ -671,7 +674,7 @@ impl FlodbaddCapture {
     ///
     /// This allows the application to run without packet capture if Npcap
     /// is not installed, providing a clear error message to the user.
-    pub fn check_pcap_installation() -> Result<String> {
+    pub fn check_pcap_installation() -> std::result::Result<String, CaptureStartError> {
         #[cfg(target_os = "windows")]
         {
             use crate::npcap_utils;
@@ -693,11 +696,14 @@ impl FlodbaddCapture {
 
                 if !npcap_utils::is_npcap_installed() {
                     let npcap_dir = npcap_utils::get_npcap_dir();
-                    return Err(anyhow!(
-                        "Npcap is not installed. Network capture will be disabled.\n\
-                         Please install Npcap from https://npcap.com to enable packet capture.\n\
-                         Expected location: {}",
-                        npcap_dir.display()
+                    return Err(CaptureStartError::new(
+                        CaptureStartCause::PcapNotInstalled,
+                        format!(
+                            "Npcap is not installed. Network capture will be disabled.\n\
+                             Please install Npcap from https://npcap.com to enable packet capture.\n\
+                             Expected location: {}",
+                            npcap_dir.display()
+                        ),
                     ));
                 }
             }
@@ -738,20 +744,26 @@ impl FlodbaddCapture {
             Err(e) => {
                 #[cfg(target_os = "windows")]
                 {
-                    Err(anyhow!(
-                        "Npcap libraries found but not functional: {}\n\
-                         This may indicate a corrupted or incomplete installation.\n\
-                         Try reinstalling Npcap from https://npcap.com",
-                        e
+                    Err(CaptureStartError::new(
+                        CaptureStartCause::DeviceListFailed,
+                        format!(
+                            "Npcap libraries found but not functional: {}\n\
+                             This may indicate a corrupted or incomplete installation.\n\
+                             Try reinstalling Npcap from https://npcap.com",
+                            e
+                        ),
                     ))
                 }
                 #[cfg(not(target_os = "windows"))]
                 {
-                    Err(anyhow!(
-                        "Libpcap not functional: {}\n\
-                         On Linux, install libpcap-dev or equivalent.\n\
-                         On macOS, libpcap should be built-in.",
-                        e
+                    Err(CaptureStartError::new(
+                        CaptureStartCause::DeviceListFailed,
+                        format!(
+                            "Libpcap not functional: {}\n\
+                             On Linux, install libpcap-dev or equivalent.\n\
+                             On macOS, libpcap should be built-in.",
+                            e
+                        ),
                     ))
                 }
             }
@@ -769,6 +781,7 @@ impl FlodbaddCapture {
         Self {
             interfaces: Arc::new(CustomRwLock::new(FlodbaddInterfaces::new())),
             capture_task_handles: Arc::new(CustomDashMap::new("capture_task_handles")),
+            start_failure_log: Arc::new(StartFailureLog::default()),
             own_ips: Arc::new(CustomDashMap::new("capture_own_ips")),
             sessions: Arc::new(CustomDashMap::new("sessions")),
             current_sessions: Arc::new(CustomRwLock::new(Vec::new())),
@@ -959,8 +972,8 @@ impl FlodbaddCapture {
                 info!("Pcap installation check: {}", msg);
             }
             Err(e) => {
-                error!("Pcap installation check failed: {}", e);
-                return Err(e);
+                self.start_failure_log.failed(&e);
+                return Err(e.into());
             }
         }
 
@@ -1035,7 +1048,7 @@ impl FlodbaddCapture {
         }
 
         let start_time = Instant::now();
-        self.start_capture_tasks().await;
+        let started = self.start_capture_tasks().await;
         let elapsed_ms = start_time.elapsed().as_millis();
         debug!(
             "after start_capture_tasks: handles={}",
@@ -1044,6 +1057,7 @@ impl FlodbaddCapture {
 
         // Check if the capture tasks are running
         if self.is_capturing().await {
+            self.start_failure_log.started();
             info!(
                 "Capture task(s) started successfully after {}ms (tasks={}).",
                 elapsed_ms,
@@ -1061,15 +1075,26 @@ impl FlodbaddCapture {
                 elapsed_ms,
                 self.capture_task_handles.len()
             );
-            error!("{}", error_message);
+            let error = self.start_failed(started.err(), error_message);
             if let Ok(devices) = pcap::Device::list() {
                 let names: Vec<String> = devices.into_iter().map(|d| d.name).collect();
                 debug!("available pcap devices: {:?}", names);
             } else {
                 warn!("failed to list pcap devices");
             }
-            return Err(anyhow!("{}", error_message));
+            return Err(error);
         }
+    }
+
+    /// Log why no capture task runs, when that is news (`StartFailureLog`),
+    /// and make the caller's error of it. `message` is what the caller, and
+    /// over the helper's channel the application, reads; it does not say why.
+    fn start_failed(&self, reason: Option<CaptureStartError>, message: String) -> anyhow::Error {
+        let reason = reason.unwrap_or_else(|| {
+            CaptureStartError::new(CaptureStartCause::Unexplained, message.clone())
+        });
+        self.start_failure_log.failed(&reason);
+        CaptureStartError::new(reason.cause, message).into()
     }
 
     pub async fn stop(&self) {
@@ -1269,16 +1294,16 @@ impl FlodbaddCapture {
         *self.interfaces.write().await = interfaces.clone();
 
         // Start the capture tasks with the new interface set.
-        self.start_capture_tasks().await;
+        let started = self.start_capture_tasks().await;
 
         // Verify the capture task status.
         if self.is_capturing().await {
+            self.start_failure_log.started();
             info!("Capture task(s) restarted successfully.");
             Ok(CaptureRestart::Restarted)
         } else {
             let error_message = "Capture task(s) failed to restart.".to_string();
-            error!("{}", error_message);
-            Err(anyhow!(error_message))
+            Err(self.start_failed(started.err(), error_message))
         }
     }
 
@@ -1779,7 +1804,17 @@ impl FlodbaddCapture {
     ///    interfaces whose name starts with "en".
     ///  • On other platforms we simply return the result from `Device::lookup()`.
     ///    If that fails we fall back to the first entry from `Device::list()`.
-    async fn get_default_device() -> Result<pcap::Device> {
+    async fn get_default_device() -> std::result::Result<pcap::Device, CaptureStartError> {
+        fn list_devices() -> std::result::Result<Vec<pcap::Device>, CaptureStartError> {
+            pcap::Device::list().map_err(|e| {
+                CaptureStartError::new(CaptureStartCause::DeviceListFailed, e.to_string())
+            })
+        }
+
+        fn no_device() -> CaptureStartError {
+            CaptureStartError::new(CaptureStartCause::NoDevice, "No pcap devices available")
+        }
+
         fn device_is_usable(device: &pcap::Device) -> bool {
             if cfg!(target_os = "windows") {
                 let desc_is_loopback = device
@@ -1828,7 +1863,7 @@ impl FlodbaddCapture {
                     );
 
                     // Enumerate all devices and pick the first sensible one.
-                    let devices = pcap::Device::list().map_err(|e| anyhow!(e))?;
+                    let devices = list_devices()?;
                     if let Some(preferred) = select_preferred_device(&devices) {
                         info!("Selected {} as default capture interface", preferred.name);
                         return Ok(preferred);
@@ -1845,7 +1880,7 @@ impl FlodbaddCapture {
                         "pcap::Device::lookup() returned {} which looks like a loopback adapter – searching for a better default…",
                         device.name
                     );
-                    let devices = pcap::Device::list().map_err(|e| anyhow!(e))?;
+                    let devices = list_devices()?;
                     if let Some(preferred) = select_preferred_device(&devices) {
                         info!("Selected {} as default capture interface", preferred.name);
                         return Ok(preferred);
@@ -1861,13 +1896,13 @@ impl FlodbaddCapture {
             }
             Ok(None) => {
                 warn!("pcap::Device::lookup() returned None – falling back to Device::list()");
-                let devices = pcap::Device::list().map_err(|e| anyhow!(e))?;
+                let devices = list_devices()?;
                 if let Some(preferred) = select_preferred_device(&devices) {
                     Ok(preferred)
                 } else if let Some(first) = devices.first() {
                     Ok(first.clone())
                 } else {
-                    Err(anyhow!("No pcap devices available"))
+                    Err(no_device())
                 }
             }
             Err(e) => {
@@ -1875,19 +1910,22 @@ impl FlodbaddCapture {
                     "pcap::Device::lookup() failed ({}). Falling back to Device::list()",
                     e
                 );
-                let devices = pcap::Device::list().map_err(|e| anyhow!(e))?;
+                let devices = list_devices()?;
                 if let Some(preferred) = select_preferred_device(&devices) {
                     Ok(preferred)
                 } else if let Some(first) = devices.first() {
                     Ok(first.clone())
                 } else {
-                    Err(anyhow!("No pcap devices available"))
+                    Err(no_device())
                 }
             }
         }
     }
 
-    async fn start_capture_tasks(&self) {
+    /// Start a capture task on each configured interface, or on the default
+    /// one when none of them has a device. `Err` is why no task was started;
+    /// the caller logs it (`start_failed`).
+    async fn start_capture_tasks(&self) -> std::result::Result<(), CaptureStartError> {
         // Retrieve the configured interfaces from our stored FlodbaddInterfaces
         let interfaces = self.interfaces.read().await;
         let passed_interface_success = if !interfaces.interfaces.is_empty() {
@@ -1925,35 +1963,22 @@ impl FlodbaddCapture {
 
         // If no passed interfaces were found, use a default interface.
         if !passed_interface_success {
-            let mut default_interface_opt = get_default_interface();
-
-            // Fallback – let libpcap decide via Device::lookup()
-            if default_interface_opt.is_none() {
-                warn!("Falling back to pcap::Device::lookup() for a usable device");
-                match Self::get_default_device().await {
-                    Ok(device) => {
-                        // Try to map the device back to a FlodbaddInterface for consistency
-                        let iface = Self::get_interface_from_device(&device).unwrap_or_else(|_| {
-                            FlodbaddInterface {
-                                name: device.name.clone(),
-                                ipv4: None,
-                                ipv6: Vec::new(),
-                            }
-                        });
-                        info!("Fallback pcap device selected: {}", iface.name);
-                        default_interface_opt = Some(iface);
-                    }
-                    Err(e) => {
-                        error!("Final fallback failed to get default device: {}", e);
-                    }
-                }
-            }
-
-            let mut default_interface = match default_interface_opt {
+            let mut default_interface = match get_default_interface() {
                 Some(iface) => iface,
+                // Fallback – let libpcap decide via Device::lookup()
                 None => {
-                    error!("No suitable network interface found, aborting capture");
-                    return;
+                    warn!("Falling back to pcap::Device::lookup() for a usable device");
+                    let device = Self::get_default_device().await?;
+                    // Try to map the device back to a FlodbaddInterface for consistency
+                    let iface = Self::get_interface_from_device(&device).unwrap_or_else(|_| {
+                        FlodbaddInterface {
+                            name: device.name.clone(),
+                            ipv4: None,
+                            ipv6: Vec::new(),
+                        }
+                    });
+                    info!("Fallback pcap device selected: {}", iface.name);
+                    iface
                 }
             };
 
@@ -1964,28 +1989,18 @@ impl FlodbaddCapture {
                         "Failed to get device from default interface, using pcap devicelookup: {}",
                         e
                     );
-                    match Self::get_default_device().await {
-                        Ok(device) => {
-                            // Update default_interface name from the resolved device.
-                            default_interface.name = device.name.clone();
-                            device
-                        }
-                        Err(e) => {
-                            error!("Failed to get default device: {}", e);
-                            return;
-                        }
-                    }
+                    let device = Self::get_default_device().await?;
+                    // Update default_interface name from the resolved device.
+                    default_interface.name = device.name.clone();
+                    device
                 }
             };
 
             // Find back the interface from name
-            let default_interface = match Self::get_interface_from_device(&default_device.clone()) {
-                Ok(interface) => interface,
-                Err(e) => {
-                    error!("Failed to get interface from name: {}", e);
-                    return;
-                }
-            };
+            let default_interface =
+                Self::get_interface_from_device(&default_device).map_err(|e| {
+                    CaptureStartError::new(CaptureStartCause::NoMatchingInterface, e.to_string())
+                })?;
 
             // Initialize the local IP cache with the default interface
             let interfaces = FlodbaddInterfaces {
@@ -1996,6 +2011,7 @@ impl FlodbaddCapture {
             self.start_capture_task_for_device(&default_device, &default_interface)
                 .await;
         }
+        Ok(())
     }
 
     /// Opens a live capture on `device` (named `interface`) with `settings`:
@@ -2423,10 +2439,14 @@ impl FlodbaddCapture {
                                 Some(Err(e)) => {
                                     consecutive_errors += 1;
                                     if consecutive_errors >= MAX_CONSECUTIVE_CAPTURE_ERRORS {
+                                        // The count alone in the error line, which reports
+                                        // upstream: the interface and the library's message
+                                        // go in the warning after it.
                                         error!(
-                                            "Capture on {} failed {} consecutive times, last error: {}. Stopping capture task.",
-                                            interface_name_clone, consecutive_errors, e
+                                            "Capture failed {} consecutive times. Stopping capture task.",
+                                            consecutive_errors
                                         );
+                                        warn!("Capture on {} stopped, last error: {}", interface_name_clone, e);
                                         break;
                                     }
                                     // Only the first failure of a burst is worth a line.
@@ -6266,6 +6286,87 @@ mod tests {
             "Failed to get interface from default device {:?}",
             default_device
         );
+    }
+
+    /// The error of a failed start keeps its text, which reaches the
+    /// application over the helper's channel, and carries its type, which
+    /// tells the helper that the cause is logged; the cause itself is one
+    /// warning however often the start is tried.
+    #[test]
+    fn a_failed_start_keeps_its_text_and_logs_its_cause_once() {
+        let (_guard, logged) = crate::test_logs::capture("Packet capture");
+        let capture = FlodbaddCapture::new();
+        for elapsed_ms in [53, 47, 50] {
+            let message =
+                format!("Capture task(s) failed to start after {elapsed_ms}ms (tasks=0).");
+            let reason = CaptureStartError::new(
+                CaptureStartCause::NoMatchingInterface,
+                "No matching interface found for device: device-7",
+            );
+            let error = capture.start_failed(Some(reason), message.clone());
+            assert_eq!(error.to_string(), message);
+            assert!(error.is::<CaptureStartError>());
+        }
+        assert_eq!(logged.error(), 0);
+        assert_eq!(logged.warn_or_error(), 1);
+        assert_eq!(logged.debug_or_trace(), 2);
+    }
+
+    /// A start that left no task running and gave no reason is not taken for
+    /// a condition of the host.
+    #[test]
+    fn a_start_that_fails_without_a_reason_is_an_error() {
+        let (_guard, logged) = crate::test_logs::capture("Packet capture failed to start");
+        let capture = FlodbaddCapture::new();
+        for _ in 0..3 {
+            let error = capture.start_failed(None, "tasks=0".to_string());
+            assert_eq!(error.to_string(), "tasks=0");
+        }
+        assert_eq!(logged.error(), 1);
+    }
+
+    /// A host whose only capture device is no usable interface, end to end:
+    /// each start fails, one warning says why, and nothing is an error. Needs
+    /// a network namespace of its own whose only interface has a link-local
+    /// address:
+    ///
+    /// ```text
+    /// sudo unshare -n sh -c 'ip link add lonely0 type dummy &&
+    ///   ip addr add 169.254.7.7/16 dev lonely0 && ip link set lonely0 up &&
+    ///   exec setpriv --reuid=<user> --clear-groups <test binary> --ignored
+    ///   --exact capture::tests::a_host_without_a_usable_interface_is_one_warning'
+    /// ```
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "needs a network namespace whose only interface is link-local"]
+    async fn a_host_without_a_usable_interface_is_one_warning() {
+        // The needle, then the warnings and debug lines two starts log with it.
+        for (needle, expected) in [("Packet capture", Some((1, 1))), ("", None)] {
+            let (_guard, logged) = crate::test_logs::capture(needle);
+            let capture = FlodbaddCapture::new();
+            for _ in 0..2 {
+                let error = capture
+                    .start(&FlodbaddInterfaces::new())
+                    .await
+                    .expect_err("no usable interface");
+                assert!(
+                    error
+                        .to_string()
+                        .starts_with("Capture task(s) failed to start after "),
+                    "{error}"
+                );
+                let failure = error
+                    .downcast_ref::<CaptureStartError>()
+                    .expect("a start error");
+                assert_eq!(failure.cause, CaptureStartCause::NoMatchingInterface);
+                assert!(!capture.is_capturing().await);
+            }
+            assert_eq!(logged.error(), 0, "needle {needle:?}");
+            if let Some((warnings, repeats)) = expected {
+                assert_eq!(logged.warn_or_error(), warnings);
+                assert_eq!(logged.debug_or_trace(), repeats);
+            }
+        }
     }
 
     // Test uses get_admin_status and sleep

@@ -274,6 +274,32 @@ pub struct SessionL7 {
     pub spawned_from_tmp: bool,
 }
 
+impl SessionL7 {
+    /// What a log line may say about the process: its pid, name and image
+    /// path ([`SessionL7LogIdentity`]). Format a `SessionL7` for a log through
+    /// this, never through `Debug`.
+    pub fn log_identity(&self) -> SessionL7LogIdentity<'_> {
+        SessionL7LogIdentity(self)
+    }
+}
+
+/// A [`SessionL7`] as a log line shows it: pid, process name and image path.
+/// Never its command lines (`cmd`, `parent_cmd`, `grandparent_cmd`) nor the
+/// script paths taken from them (an interpreter's `-c` script is a whole
+/// command): an argv can carry a credential (`mysql -p<password>`, a token in
+/// a URL).
+pub struct SessionL7LogIdentity<'a>(&'a SessionL7);
+
+impl std::fmt::Display for SessionL7LogIdentity<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "pid={} name={:?} path={:?}",
+            self.0.pid, self.0.process_name, self.0.process_path
+        )
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, PartialOrd)]
 pub struct SessionInfo {
     pub session: Session,
@@ -1259,6 +1285,259 @@ mod tests {
         source: DomainResolutionType,
     ) -> Option<(String, DomainResolutionType)> {
         Some((name.to_string(), source))
+    }
+
+    /// A log line names the process and never carries its command lines or
+    /// the script paths taken from them.
+    #[test]
+    fn test_log_identity_names_the_process_and_carries_no_argv() {
+        let l7 = SessionL7 {
+            pid: 4242,
+            process_name: "mysql".to_string(),
+            process_path: "/usr/bin/mysql".to_string(),
+            cmd: vec![
+                "mysql".to_string(),
+                "-uadmin".to_string(),
+                "-pS3CRET-FAKE".to_string(),
+            ],
+            parent_cmd: vec![
+                "bash".to_string(),
+                "-c".to_string(),
+                "PGPASSWORD=S3CRET-FAKE psql".to_string(),
+            ],
+            parent_script_path: Some("PGPASSWORD=S3CRET-FAKE psql".to_string()),
+            grandparent_cmd: vec![
+                "git".to_string(),
+                "fetch".to_string(),
+                "https://x-access-token:ghp_FAKEFAKEFAKE@github.com/o/r".to_string(),
+            ],
+            grandparent_script_path: Some("/tmp/S3CRET-FAKE.sh".to_string()),
+            ..Default::default()
+        };
+        let line = format!("Cached L7 data for port (443, TCP): {}", l7.log_identity());
+        assert!(line.contains("pid=4242"), "{line}");
+        assert!(line.contains("\"mysql\""), "{line}");
+        assert!(line.contains("\"/usr/bin/mysql\""), "{line}");
+        assert!(!line.contains("S3CRET-FAKE"), "{line}");
+        assert!(!line.contains("ghp_FAKE"), "{line}");
+        // `Debug` carries them: a log line goes through `log_identity`.
+        assert!(format!("{l7:?}").contains("S3CRET-FAKE"));
+    }
+
+    /// The log macro invocations of `src`, as (line, text between the
+    /// parentheses).
+    fn log_macro_invocations(src: &str) -> Vec<(usize, String)> {
+        let mut found = Vec::new();
+        let bytes = src.as_bytes();
+        for name in ["trace!", "debug!", "info!", "warn!", "error!"] {
+            let mut from = 0;
+            while let Some(at) = src[from..].find(name) {
+                let start = from + at;
+                from = start + name.len();
+                let preceded = start > 0
+                    && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+                let rest = src[from..].trim_start();
+                if preceded || !rest.starts_with('(') {
+                    continue;
+                }
+                let open = from + (src[from..].len() - rest.len()) + 1;
+                let (mut depth, mut in_str, mut i) = (1usize, false, open);
+                while i < bytes.len() && depth > 0 {
+                    match (in_str, bytes[i]) {
+                        (true, b'\\') => i += 1,
+                        (true, b'"') => in_str = false,
+                        (false, b'"') => in_str = true,
+                        (false, b'(' | b'[' | b'{') => depth += 1,
+                        (false, b')' | b']' | b'}') => depth -= 1,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                let line = src[..start].matches('\n').count() + 1;
+                found.push((line, src[open..i.saturating_sub(1)].to_string()));
+            }
+        }
+        found
+    }
+
+    /// The top-level arguments of a macro invocation's text.
+    fn macro_arguments(body: &str) -> Vec<String> {
+        let (mut out, mut cur) = (Vec::new(), String::new());
+        let (mut depth, mut in_str, mut escaped) = (0i32, false, false);
+        for c in body.chars() {
+            if in_str {
+                cur.push(c);
+                match (escaped, c) {
+                    (true, _) => escaped = false,
+                    (false, '\\') => escaped = true,
+                    (false, '"') => in_str = false,
+                    _ => {}
+                }
+                continue;
+            }
+            match c {
+                '"' => {
+                    in_str = true;
+                    cur.push(c);
+                }
+                '(' | '[' | '{' => {
+                    depth += 1;
+                    cur.push(c);
+                }
+                ')' | ']' | '}' => {
+                    depth -= 1;
+                    cur.push(c);
+                }
+                ',' if depth == 0 => out.push(std::mem::take(&mut cur).trim().to_string()),
+                _ => cur.push(c),
+            }
+        }
+        if !cur.trim().is_empty() {
+            out.push(cur.trim().to_string());
+        }
+        out
+    }
+
+    /// The L7 resolvers' log lines name a process through
+    /// `SessionL7::log_identity()`, never through the whole `SessionL7` (its
+    /// `Debug` writes the argv of the process, its parent and grandparent)
+    /// or one of the fields that carry a command line. A source scan: a
+    /// binding whose name holds `l7` passed whole to a log macro, or an
+    /// argv-carrying field, fails it.
+    #[test]
+    fn test_l7_log_lines_go_through_log_identity() {
+        const ARGV_FIELDS: [&str; 6] = [
+            "cmd",
+            "parent_cmd",
+            "grandparent_cmd",
+            "parent_script_path",
+            "grandparent_script_path",
+            "open_files",
+        ];
+        let sources = [
+            ("l7.rs", include_str!("l7.rs")),
+            ("l7_trait.rs", include_str!("l7_trait.rs")),
+            ("l7_ebpf.rs", include_str!("l7_ebpf.rs")),
+            ("l7_es.rs", include_str!("l7_es.rs")),
+            ("l7_etw.rs", include_str!("l7_etw.rs")),
+            ("open_files.rs", include_str!("open_files.rs")),
+            ("analyzer.rs", include_str!("analyzer.rs")),
+            ("sessions.rs", include_str!("sessions.rs")),
+        ];
+        let mut offenders = Vec::new();
+        let mut through_identity = 0;
+        let writes_a_command_line =
+            |name: &str| name.to_ascii_lowercase().contains("l7") || ARGV_FIELDS.contains(&name);
+        for (file, src) in sources {
+            for (line, body) in log_macro_invocations(src) {
+                let args = macro_arguments(&body);
+                // A variable a format string captures inline (`{l7_data:?}`)
+                // is an argument too; a name the call binds (`name = expr`)
+                // is read through its expression below.
+                let named: Vec<&str> = args
+                    .iter()
+                    .filter_map(|arg| arg.split_once('='))
+                    .filter(|(_, value)| !value.starts_with('='))
+                    .map(|(name, _)| name.trim())
+                    .collect();
+                for arg in args.iter().filter(|arg| arg.starts_with('"')) {
+                    for name in inline_captures(arg) {
+                        if !named.contains(&name.as_str()) && writes_a_command_line(&name) {
+                            offenders.push(format!("{file}:{line}: {{{name}}} in {arg}"));
+                        }
+                    }
+                }
+                for arg in args.into_iter().skip(1) {
+                    if arg.ends_with(".log_identity()") {
+                        through_identity += 1;
+                        continue;
+                    }
+                    // `name = expr` (a named format argument) reads `expr`.
+                    let expr = match arg.split_once('=') {
+                        Some((name, value))
+                            if !value.starts_with('=')
+                                && name.trim().chars().all(|c| c.is_alphanumeric() || c == '_') =>
+                        {
+                            value.trim()
+                        }
+                        _ => arg.as_str(),
+                    }
+                    .trim_start_matches('&');
+                    let is_path = !expr.is_empty()
+                        && expr
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
+                    if !is_path {
+                        continue;
+                    }
+                    let last = expr.rsplit('.').next().unwrap_or(expr);
+                    if writes_a_command_line(last) {
+                        offenders.push(format!("{file}:{line}: {arg}"));
+                    }
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "log lines that would write a command line: {offenders:#?}"
+        );
+        // The six l7.rs sites (one debug!, five trace!).
+        assert!(through_identity >= 6, "{through_identity}");
+        // The scan itself finds the shape it forbids.
+        // (Built at run time: this file is one of the sources scanned.)
+        let planted = format!(
+            "{t}!(\"x {{:?}}: {{:?}}\", connection, l7_data);\n{d}!(\"{{:?}}\", session.l7.parent_cmd)",
+            t = "trace",
+            d = "debug"
+        );
+        let found: Vec<_> = log_macro_invocations(&planted)
+            .into_iter()
+            .flat_map(|(_, body)| macro_arguments(&body).into_iter().skip(1))
+            .collect();
+        assert_eq!(
+            found,
+            vec!["connection", "l7_data", "session.l7.parent_cmd"]
+        );
+        // And the variables a format string captures inline, `{{` aside.
+        let planted = format!(
+            "{t}!(\"{{{{l7}}}} {{l7_data:?}} {{0}} {{parent_cmd}} {{who:>8}}\", x, who = w)",
+            t = "trace"
+        );
+        let captured: Vec<String> = log_macro_invocations(&planted)
+            .into_iter()
+            .flat_map(|(_, body)| macro_arguments(&body))
+            .filter(|arg| arg.starts_with('"'))
+            .flat_map(|arg| inline_captures(&arg))
+            .collect();
+        assert_eq!(captured, vec!["l7_data", "parent_cmd", "who"]);
+    }
+
+    /// The variables a format string literal captures inline (`{name}`,
+    /// `{name:?}`, `{name:>8}`): positional (`{}`, `{0}`) and escaped
+    /// (`{{`) braces aside.
+    fn inline_captures(literal: &str) -> Vec<String> {
+        let chars: Vec<char> = literal.chars().collect();
+        let (mut out, mut i) = (Vec::new(), 0);
+        while i < chars.len() {
+            match (chars[i], chars.get(i + 1)) {
+                ('{', Some('{')) | ('}', Some('}')) => i += 2,
+                ('{', _) => {
+                    let Some(end) = chars[i + 1..].iter().position(|c| *c == '}') else {
+                        break;
+                    };
+                    let inner: String = chars[i + 1..i + 1 + end].iter().collect();
+                    let name = inner.split(':').next().unwrap_or("").trim();
+                    if name.starts_with(|c: char| c.is_alphabetic() || c == '_')
+                        && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+                    {
+                        out.push(name.to_string());
+                    }
+                    i += end + 2;
+                }
+                _ => i += 1,
+            }
+        }
+        out
     }
 
     /// The ranks, highest first: ClientHello, observed DNS answer, reverse

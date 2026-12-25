@@ -458,4 +458,5 @@ int trace_udpv6_send(struct pt_regs *ctx) {
     return 0;
 }
 
-char LICENSE[] SEC("license") = "GPL";
+/* Our own code. The kernel offers some helpers to GPL-compatible programs only. */
+char LICENSE[] SEC("license") = "Dual MIT/GPL";

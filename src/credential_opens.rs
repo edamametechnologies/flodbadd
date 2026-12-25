@@ -766,7 +766,7 @@ mod linux {
             let Some(action) = action else {
                 continue;
             };
-            let Ok(handle) = std::fs::File::open(&dir) else {
+            let Ok(handle) = crate::plain_open::open_directory(&dir) else {
                 continue;
             };
             match watcher.fan.mark::<_, Path>(

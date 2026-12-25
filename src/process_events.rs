@@ -214,16 +214,25 @@ pub struct ProcessEvent {
     /// failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_identity: Option<ImageIdentity>,
-    /// `TaskAccess` only: whether `process_path` names the image that made
+    /// For an `Exec` or a `Running` on Windows: whether `process_path` is
+    /// the path Windows gave for the image. `Some(false)`: it gave none (the
+    /// process exited before its start was read and its image load was not
+    /// seen, or it has no image file), and `process_path` is the path the
+    /// command line names, else the bare image name: what the process's
+    /// creator wrote, for a reader that raises on a location, never for one
+    /// that trusts a path. `process_name` is Windows' own either way.
+    ///
+    /// For a `TaskAccess`: whether `process_path` names the image that made
     /// the access. `Some(true)`: the path is the access's own (macOS
     /// Endpoint Security names the process's image in the message) or was
     /// checked against it (Linux: the image the requester ran when its path
     /// was read is the one the access recorded, [`image_reads_name_access_image`];
-    /// Windows: the process the path was read from existed at the access).
+    /// Windows: Windows gave the path, and the process it was read from
+    /// existed at the access).
     /// `Some(false)`: the check failed or could not be made, so the path may
     /// name an image the requester took after the access (an exec in place)
     /// or another process's. `None`: the sensor does not check (one that
-    /// predates the field).
+    /// predates the field), and every other kind and platform.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_verified: Option<bool>,
 }
@@ -646,6 +655,10 @@ struct Counters {
     running: AtomicU64,
     evicted: AtomicU64,
     dropped_locked: AtomicU64,
+    /// Windows: the `Exec` events whose image has no path from Windows
+    /// ([`ProcessEvent::image_verified`] `Some(false)`). In the log line only:
+    /// the snapshot is part of what a helper sends to another build.
+    exec_without_path: AtomicU64,
 }
 
 /// What a read of the live record returns ([`since_with_live`]): the events
@@ -894,6 +907,7 @@ static COUNTERS: Counters = Counters {
     running: AtomicU64::new(0),
     evicted: AtomicU64::new(0),
     dropped_locked: AtomicU64::new(0),
+    exec_without_path: AtomicU64::new(0),
 };
 
 pub fn now_ms() -> u64 {
@@ -938,6 +952,16 @@ pub fn push_retrying(event: ProcessEvent) {
     push_with_attempts(event, RETRYING_PUSH_ATTEMPTS);
 }
 
+/// Push an event the sensor held back. A consumer reads on from the last time
+/// it saw, and drops what is older: the event is stamped with its delivery,
+/// now, whatever time it was read at. Held events go out together, so a
+/// reader's lock is waited for as in [`push_retrying`] (a reader copies the
+/// ring in a few milliseconds) and does not take all of them.
+pub fn push_held(mut event: ProcessEvent) {
+    event.timestamp_ms = now_ms();
+    push_retrying(event);
+}
+
 /// How many times [`push_retrying`] tries the ring's lock.
 const RETRYING_PUSH_ATTEMPTS: usize = 1_000;
 
@@ -950,13 +974,16 @@ fn push_with_attempts(event: ProcessEvent, attempts: usize) {
         ProcessEventKind::NetConnect => COUNTERS.net_connect.fetch_add(1, Ordering::Relaxed),
         ProcessEventKind::Running => COUNTERS.running.fetch_add(1, Ordering::Relaxed),
     };
+    if event.kind == ProcessEventKind::Exec && event.image_verified == Some(false) {
+        COUNTERS.exec_without_path.fetch_add(1, Ordering::Relaxed);
+    }
     // Throttled visibility so a hosting daemon's logs show the stream is
     // alive without per-event noise (validation on entitled hosts reads
     // exactly these lines).
     if total_before % 5000 == 0 {
         let snapshot = counters();
         tracing::info!(
-            "process_events: exec={} fork={} exit={} task_access={} net_connect={} running={} evicted={} dropped_locked={}",
+            "process_events: exec={} fork={} exit={} task_access={} net_connect={} running={} evicted={} dropped_locked={} exec_without_path={}",
             snapshot.exec,
             snapshot.fork,
             snapshot.exit,
@@ -964,7 +991,8 @@ fn push_with_attempts(event: ProcessEvent, attempts: usize) {
             snapshot.net_connect,
             snapshot.running,
             snapshot.evicted,
-            snapshot.dropped_locked
+            snapshot.dropped_locked,
+            COUNTERS.exec_without_path.load(Ordering::Relaxed)
         );
     }
     let keep_live = KEEP_LIVE.load(Ordering::Acquire);
@@ -1797,6 +1825,59 @@ mod tests {
         }
         assert_eq!(found, Some(("sh".to_string(), "/bin/sh".to_string())));
         assert_eq!(latest_exec_image(pid + 1), None);
+        clear_ring_for_tests();
+    }
+
+    /// An access read before a process start and pushed after it reaches a
+    /// consumer that has read the start.
+    #[test]
+    #[serial]
+    fn a_held_event_reaches_a_consumer_that_read_past_its_time() {
+        clear_ring_for_tests();
+        let (start, access) = (3_999_999_011, 3_999_999_012);
+        let mut held = ev(ProcessEventKind::TaskAccess, access);
+        held.timestamp_ms = now_ms() - 2_000;
+        let mut exec = ev(ProcessEventKind::Exec, start);
+        exec.timestamp_ms = now_ms();
+        let read = exec.timestamp_ms;
+        push_retrying(exec);
+        push_held(held);
+        let (events, _) = (0..1_000)
+            .find_map(|_| {
+                std::thread::yield_now();
+                since(read, usize::MAX)
+            })
+            .expect("the ring's lock");
+        // The start is in the watermark's millisecond, the access after it.
+        let of = |pid| events.iter().find(|event| event.pid == pid).cloned();
+        assert!(of(start).is_some());
+        assert!(of(access).is_some_and(|event| event.timestamp_ms >= read));
+        clear_ring_for_tests();
+    }
+
+    /// The log line's count of starts without a path: a start Windows gave no
+    /// path for, and nothing else that carries the mark or lacks it.
+    #[test]
+    #[serial]
+    fn a_start_without_a_path_is_counted() {
+        clear_ring_for_tests();
+        let count = || COUNTERS.exec_without_path.load(Ordering::Relaxed);
+        let before = count();
+        for (kind, image_verified) in [
+            (ProcessEventKind::Exec, Some(true)),
+            (ProcessEventKind::Exec, None),
+            (ProcessEventKind::Running, Some(false)),
+            (ProcessEventKind::TaskAccess, Some(false)),
+        ] {
+            let mut event = ev(kind, 3_999_999_021);
+            event.image_verified = image_verified;
+            push(event);
+        }
+        assert_eq!(count(), before);
+        let mut event = ev(ProcessEventKind::Exec, 3_999_999_022);
+        event.image_verified = Some(false);
+        push(event);
+        assert_eq!(count(), before + 1);
         clear_ring_for_tests();
     }
 

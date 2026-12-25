@@ -110,9 +110,10 @@ fn normalized(address: SocketAddr) -> SocketAddr {
 /// `peer`.
 #[cfg(any(
     test,
+    target_os = "linux",
     all(
         feature = "packetcapture",
-        any(target_os = "linux", target_os = "macos", target_os = "windows")
+        any(target_os = "macos", target_os = "windows")
     )
 ))]
 fn is_client_end(
@@ -205,10 +206,28 @@ pub fn read_peer(server_local: SocketAddr, peer: SocketAddr) -> PeerRead {
 /// The kernel's record of the client end of the loopback TCP connection a
 /// server accepted on `server_local` from `peer`.
 pub fn kernel_client_record(server_local: SocketAddr, peer: SocketAddr) -> KernelRecord {
-    if !normalized(peer).ip().is_loopback() || !normalized(server_local).ip().is_loopback() {
-        return KernelRecord::unmeasured("not a loopback connection");
-    }
-    kernel_record_platform(normalized(server_local), normalized(peer))
+    kernel_client_records(&[(server_local, peer)])
+        .pop()
+        .unwrap_or_else(|| KernelRecord::unmeasured("no record read"))
+}
+
+/// The kernel's records of the client ends of loopback TCP connections a
+/// server accepted, one per (`server_local`, `peer`) pair, in order. The
+/// socket table is read once for the whole batch (macOS, Windows) and each
+/// process it names is read once, so a check of many connections costs one
+/// table read, not one per connection.
+pub fn kernel_client_records(pairs: &[(SocketAddr, SocketAddr)]) -> Vec<KernelRecord> {
+    let mut batch = KernelBatch::new();
+    pairs
+        .iter()
+        .map(|(server_local, peer)| {
+            let (server_local, peer) = (normalized(*server_local), normalized(*peer));
+            if !peer.ip().is_loopback() || !server_local.ip().is_loopback() {
+                return KernelRecord::unmeasured("not a loopback connection");
+            }
+            batch.record(server_local, peer)
+        })
+        .collect()
 }
 
 /// Why the processes an accepted connection names cannot settle its caller:
@@ -532,16 +551,43 @@ fn resolve_platform(server_local: SocketAddr, peer: SocketAddr) -> PeerLookup {
 
 #[cfg(all(feature = "packetcapture", target_os = "windows"))]
 fn resolve_platform(server_local: SocketAddr, peer: SocketAddr) -> PeerLookup {
-    use netstat2::{get_sockets_info, AddressFamilyFlags, ProtocolFlags, ProtocolSocketInfo};
-    // Both tables: a dual-mode IPv6 client socket connected to an IPv4
-    // server is in the IPv6 table, under the mapped address.
-    let family = AddressFamilyFlags::IPV4 | AddressFamilyFlags::IPV6;
-    let sockets = match get_sockets_info(family, ProtocolFlags::TCP) {
+    let sockets = match windows_tcp_sockets() {
         Ok(sockets) => sockets,
         Err(_) => return PeerLookup::unmeasured("socket table unreadable"),
     };
-    let Some(socket) = sockets
-        .into_iter()
+    let Some(pids) = windows_client_end_owners(&sockets, server_local, peer) else {
+        return PeerLookup::NotFound;
+    };
+    let mut holders: Vec<PeerHolder> = pids.into_iter().map(holder).collect();
+    holders.sort_by_key(|holder| holder.pid);
+    PeerLookup::Found { holders }
+}
+
+/// The TCP table, IPv4 and IPv6: a dual-mode IPv6 client socket connected to
+/// an IPv4 server is in the IPv6 table, under the mapped address.
+#[cfg(all(feature = "packetcapture", target_os = "windows"))]
+fn windows_tcp_sockets() -> Result<Vec<netstat2::SocketInfo>, netstat2::error::Error> {
+    use netstat2::{get_sockets_info, AddressFamilyFlags, ProtocolFlags};
+    get_sockets_info(
+        AddressFamilyFlags::IPV4 | AddressFamilyFlags::IPV6,
+        ProtocolFlags::TCP,
+    )
+}
+
+/// The owners of the client end of (`server_local`, `peer`) in the TCP
+/// table, by pid, sorted and unique; `None` when the table has no such
+/// socket. Pid 0 owns a connection in TIME_WAIT, and a connection the
+/// kernel itself holds is the System process's (pid 4): no process of the
+/// user's, so no owner.
+#[cfg(all(feature = "packetcapture", target_os = "windows"))]
+fn windows_client_end_owners(
+    sockets: &[netstat2::SocketInfo],
+    server_local: SocketAddr,
+    peer: SocketAddr,
+) -> Option<Vec<u32>> {
+    use netstat2::ProtocolSocketInfo;
+    let socket = sockets
+        .iter()
         .find(|socket| match &socket.protocol_socket_info {
             ProtocolSocketInfo::Tcp(tcp) => is_client_end(
                 SocketAddr::new(tcp.local_addr, tcp.local_port),
@@ -550,22 +596,16 @@ fn resolve_platform(server_local: SocketAddr, peer: SocketAddr) -> PeerLookup {
                 peer,
             ),
             ProtocolSocketInfo::Udp(_) => false,
-        })
-    else {
-        return PeerLookup::NotFound;
-    };
-    // The owner. Pid 0 owns a connection in TIME_WAIT, and a connection the
-    // kernel itself holds is the System process's (pid 4): no process of
-    // the user's, so no holder.
-    let mut holders: Vec<PeerHolder> = socket
+        })?;
+    let mut pids: Vec<u32> = socket
         .associated_pids
-        .into_iter()
+        .iter()
+        .copied()
         .filter(|pid| *pid != 0 && *pid != WINDOWS_SYSTEM_PID)
-        .map(holder)
         .collect();
-    holders.sort_by_key(|holder| holder.pid);
-    holders.dedup_by_key(|holder| holder.pid);
-    PeerLookup::Found { holders }
+    pids.sort_unstable();
+    pids.dedup();
+    Some(pids)
 }
 
 /// The pid of the Windows System process (the kernel's own threads and
@@ -573,39 +613,110 @@ fn resolve_platform(server_local: SocketAddr, peer: SocketAddr) -> PeerLookup {
 #[cfg(all(feature = "packetcapture", target_os = "windows"))]
 const WINDOWS_SYSTEM_PID: u32 = 4;
 
+/// One batch of kernel record reads: the socket table read at the first
+/// pair that needs it, each process named read once.
+#[cfg(all(
+    feature = "packetcapture",
+    any(target_os = "macos", target_os = "windows")
+))]
+#[derive(Default)]
+struct KernelBatch {
+    #[cfg(target_os = "macos")]
+    table: Option<Result<pcblist::Table, &'static str>>,
+    #[cfg(target_os = "windows")]
+    sockets: Option<Result<Vec<netstat2::SocketInfo>, &'static str>>,
+    holders: std::collections::HashMap<u32, PeerHolder>,
+}
+
+#[cfg(all(
+    feature = "packetcapture",
+    any(target_os = "macos", target_os = "windows")
+))]
+impl KernelBatch {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// The process `pid`, read once per batch.
+    fn holder(&mut self, pid: u32) -> PeerHolder {
+        self.holders
+            .entry(pid)
+            .or_insert_with(|| holder(pid))
+            .clone()
+    }
+
+    /// The process `pid` as the record names it in `role` (macOS: Windows
+    /// names its owners through their holders).
+    #[cfg(target_os = "macos")]
+    fn named(&mut self, pid: u32, role: KernelRole) -> KernelNamed {
+        let holder = self.holder(pid);
+        KernelNamed {
+            pid,
+            role,
+            start_ms: holder.start_ms,
+            image: holder.image,
+        }
+    }
+}
+
 /// The kernel's record of the client end on macOS: the `pcblist_n` row of
 /// the socket whose local end is `peer` and remote end `server_local`.
 #[cfg(all(feature = "packetcapture", target_os = "macos"))]
-fn kernel_record_platform(server_local: SocketAddr, peer: SocketAddr) -> KernelRecord {
-    if let Err(why) = pcblist::layout_checked() {
-        return KernelRecord::unmeasured(why);
-    }
-    let Some(table) = pcblist::read() else {
-        return KernelRecord::unmeasured("socket table unreadable");
-    };
-    let row = match pcblist::record_of(&table, server_local, peer, std::process::id()) {
-        pcblist::Lookup::Row(row) => row,
-        pcblist::Lookup::NotServed => return KernelRecord::unmeasured("table not served"),
-        pcblist::Lookup::NotFound => return KernelRecord::NotFound,
-    };
-    let mut processes = Vec::new();
-    for (pid, role) in [
-        (row.last_pid, KernelRole::LastIo),
-        (row.effective_pid, KernelRole::Effective),
-    ] {
-        if pid <= 0 {
-            continue;
+impl KernelBatch {
+    fn record(&mut self, server_local: SocketAddr, peer: SocketAddr) -> KernelRecord {
+        let table = self.table.get_or_insert_with(|| {
+            pcblist::layout_checked()?;
+            pcblist::read().ok_or("socket table unreadable")
+        });
+        let table = match table {
+            Ok(table) => table,
+            Err(why) => return KernelRecord::unmeasured(why),
+        };
+        let row = match pcblist::record_of(table, server_local, peer, std::process::id()) {
+            pcblist::Lookup::Row(row) => row,
+            pcblist::Lookup::NotServed => return KernelRecord::unmeasured("table not served"),
+            pcblist::Lookup::NotFound => return KernelRecord::NotFound,
+        };
+        let mut processes = Vec::new();
+        for (pid, role) in [
+            (row.last_pid, KernelRole::LastIo),
+            (row.effective_pid, KernelRole::Effective),
+        ] {
+            if pid <= 0 {
+                continue;
+            }
+            let pid = pid as u32;
+            if processes.iter().any(|named: &KernelNamed| named.pid == pid) {
+                continue;
+            }
+            processes.push(self.named(pid, role));
         }
-        let pid = pid as u32;
-        if processes.iter().any(|named: &KernelNamed| named.pid == pid) {
-            continue;
+        if processes.is_empty() {
+            return KernelRecord::NotFound;
         }
-        processes.push(kernel_named(pid, role));
+        KernelRecord::Named { processes }
     }
-    if processes.is_empty() {
-        return KernelRecord::NotFound;
+}
+
+/// One batch of kernel record reads on Linux: a map lookup per pair.
+#[cfg(not(all(
+    feature = "packetcapture",
+    any(target_os = "macos", target_os = "windows")
+)))]
+struct KernelBatch;
+
+#[cfg(not(all(
+    feature = "packetcapture",
+    any(target_os = "macos", target_os = "windows")
+)))]
+impl KernelBatch {
+    fn new() -> Self {
+        KernelBatch
     }
-    KernelRecord::Named { processes }
+
+    fn record(&mut self, server_local: SocketAddr, peer: SocketAddr) -> KernelRecord {
+        kernel_record_platform(server_local, peer)
+    }
 }
 
 /// The kernel's record of the client end on Linux: its connector, as the L7
@@ -637,8 +748,27 @@ fn kernel_record_platform(server_local: SocketAddr, peer: SocketAddr) -> KernelR
 /// The kernel's record of the client end on Windows: the socket's owner in
 /// the TCP table, the creator of the socket (the holders' own read).
 #[cfg(all(feature = "packetcapture", target_os = "windows"))]
-fn kernel_record_platform(server_local: SocketAddr, peer: SocketAddr) -> KernelRecord {
-    match resolve_platform(server_local, peer) {
+impl KernelBatch {
+    fn record(&mut self, server_local: SocketAddr, peer: SocketAddr) -> KernelRecord {
+        let owners = match self
+            .sockets
+            .get_or_insert_with(|| windows_tcp_sockets().map_err(|_| "socket table unreadable"))
+        {
+            Ok(sockets) => windows_client_end_owners(sockets, server_local, peer),
+            Err(why) => return KernelRecord::unmeasured(why),
+        };
+        let Some(pids) = owners else {
+            return KernelRecord::NotFound;
+        };
+        let holders: Vec<PeerHolder> = pids.into_iter().map(|pid| self.holder(pid)).collect();
+        kernel_record_of_owners(PeerLookup::Found { holders })
+    }
+}
+
+/// The kernel's record of a socket's owners on Windows.
+#[cfg(all(feature = "packetcapture", target_os = "windows"))]
+fn kernel_record_of_owners(lookup: PeerLookup) -> KernelRecord {
+    match lookup {
         PeerLookup::Found { holders } if !holders.is_empty() => KernelRecord::Named {
             processes: holders
                 .into_iter()
@@ -664,10 +794,7 @@ fn kernel_record_platform(_server_local: SocketAddr, _peer: SocketAddr) -> Kerne
     KernelRecord::unmeasured("kernel record not built")
 }
 
-#[cfg(all(
-    feature = "packetcapture",
-    any(target_os = "linux", target_os = "macos")
-))]
+#[cfg(all(feature = "packetcapture", target_os = "linux"))]
 fn kernel_named(pid: u32, role: KernelRole) -> KernelNamed {
     let holder = holder(pid);
     KernelNamed {
@@ -1214,6 +1341,9 @@ fn windows_process_running(pid: u32) -> Option<bool> {
 pub struct ProcNetTcpRow {
     pub local: SocketAddr,
     pub remote: SocketAddr,
+    /// The socket's owner: the account whose credentials created it, as the
+    /// reader's user namespace sees it.
+    pub uid: u32,
     pub inode: u64,
 }
 
@@ -1230,8 +1360,282 @@ pub fn parse_proc_net_tcp_line(line: &str) -> Option<ProcNetTcpRow> {
     Some(ProcNetTcpRow {
         local: parse_proc_net_address(fields[1])?,
         remote: parse_proc_net_address(fields[2])?,
+        uid: fields[7].parse().ok()?,
         inode: fields[9].parse().ok()?,
     })
+}
+
+/// The accounts that own the client ends of loopback TCP connections a
+/// server accepted, one per (`server_local`, `peer`) pair: the account
+/// whose credentials created the socket (a socket handed to another process
+/// keeps it), as the kernel records it. `None` for a pair whose end was not
+/// found, off the loopback, or when nothing could be read, and for an end no
+/// process holds: one its process closed (an orphan finishing its close, or
+/// a `TIME_WAIT` record) has no inode, and the kernel reports it as uid 0,
+/// which would read as root.
+///
+/// Each end is asked of the kernel by its four addresses (`sock_diag`, the
+/// table `ss` reads: a hash lookup, whatever the number of sockets on the
+/// host); where that socket family cannot be opened, the rows of
+/// `/proc/net/tcp` and `/proc/net/tcp6` are read once for every pair. No
+/// walk of the processes: an accept path can afford it (a server's places
+/// kept for a known peer, `edamame_foundation::pre_handshake`).
+#[cfg(target_os = "linux")]
+pub fn client_end_uids(pairs: &[(SocketAddr, SocketAddr)]) -> Vec<Option<u32>> {
+    let pairs: Vec<Option<(SocketAddr, SocketAddr)>> = pairs
+        .iter()
+        .map(|(server_local, peer)| {
+            let (server_local, peer) = (normalized(*server_local), normalized(*peer));
+            (server_local.ip().is_loopback() && peer.ip().is_loopback())
+                .then_some((server_local, peer))
+        })
+        .collect();
+    let mut owners: Vec<Option<u32>> = vec![None; pairs.len()];
+    let mut unasked: Vec<usize> = Vec::new();
+    let mut client = sock_diag::Client::open().ok();
+    for (index, pair) in pairs.iter().enumerate() {
+        let Some((server_local, peer)) = pair else {
+            continue;
+        };
+        match client
+            .as_mut()
+            .map(|client| client.owner_of_client_end(*server_local, *peer))
+        {
+            Some(Ok(owner)) => owners[index] = owner,
+            Some(Err(_)) | None => {
+                client = None;
+                unasked.push(index);
+            }
+        }
+    }
+    if !unasked.is_empty() {
+        let rows = proc_net_tcp_rows();
+        for index in unasked {
+            if let Some((server_local, peer)) = pairs[index] {
+                owners[index] = owner_in_rows(&rows, server_local, peer);
+            }
+        }
+    }
+    owners
+}
+
+/// The owner of the client end of (`server_local`, `peer`) among the rows
+/// of `/proc/net/tcp`: `None` without a row, and for a row no process
+/// holds (inode 0: a closed end, whose uid column reads 0).
+#[cfg(target_os = "linux")]
+fn owner_in_rows(
+    rows: &[ProcNetTcpRow],
+    server_local: SocketAddr,
+    peer: SocketAddr,
+) -> Option<u32> {
+    rows.iter()
+        .find(|row| is_client_end(row.local, row.remote, server_local, peer))
+        .filter(|row| row.inode != 0)
+        .map(|row| row.uid)
+}
+
+/// [`client_end_uids`] for one connection.
+#[cfg(target_os = "linux")]
+pub fn client_end_uid(server_local: SocketAddr, peer: SocketAddr) -> Option<u32> {
+    client_end_uids(&[(server_local, peer)])
+        .into_iter()
+        .next()
+        .flatten()
+}
+
+/// Every row of `/proc/net/tcp` and `/proc/net/tcp6` (none of a table that
+/// cannot be read).
+#[cfg(target_os = "linux")]
+fn proc_net_tcp_rows() -> Vec<ProcNetTcpRow> {
+    ["/proc/net/tcp", "/proc/net/tcp6"]
+        .iter()
+        .filter_map(|table| std::fs::read_to_string(table).ok())
+        .flat_map(|text| {
+            text.lines()
+                .skip(1)
+                .filter_map(parse_proc_net_tcp_line)
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// One socket's record asked of the kernel by its addresses: a
+/// `SOCK_DIAG_BY_FAMILY` request for one TCP socket (`linux/inet_diag.h`),
+/// answered from the kernel's connection hash, as `ss` asks it.
+#[cfg(target_os = "linux")]
+mod sock_diag {
+    use std::io::{Read, Write};
+    use std::net::{IpAddr, SocketAddr};
+
+    // Constants of the kernel's netlink interface (`linux/netlink.h`,
+    // `linux/sock_diag.h`, `linux/inet_diag.h`): fixed by its ABI.
+    const AF_INET: u8 = 2;
+    const AF_INET6: u8 = 10;
+    const AF_NETLINK: i32 = 16;
+    const NETLINK_SOCK_DIAG: i32 = 4;
+    const SOCK_DIAG_BY_FAMILY: u16 = 20;
+    const NLMSG_ERROR: u16 = 2;
+    const NLM_F_REQUEST: u16 = 1;
+    const IPPROTO_TCP: u8 = 6;
+    const ENOENT: i32 = 2;
+    /// `nlmsghdr` (16 bytes) and `inet_diag_req_v2` (8 bytes and a 48-byte
+    /// `inet_diag_sockid`).
+    const REQUEST_LENGTH: usize = 16 + 8 + 48;
+    /// In an answer: the `nlmsghdr`, then `inet_diag_msg`'s family, state,
+    /// timer and retransmits (4 bytes), its `inet_diag_sockid` (48), its
+    /// expiry and queues (12), then the owner's uid and the socket's inode.
+    const UID_OFFSET: usize = 16 + 4 + 48 + 12;
+    const INODE_OFFSET: usize = UID_OFFSET + 4;
+    /// The socket's TCP state, in `inet_diag_msg`.
+    const STATE_OFFSET: usize = 16 + 1;
+    /// `TCP_TIME_WAIT` (`include/net/tcp_states.h`).
+    const TCP_TIME_WAIT: u8 = 6;
+    /// The local port of the socket found, in its `inet_diag_sockid`.
+    const SPORT_OFFSET: usize = 16 + 4;
+
+    pub(super) struct Client {
+        socket: socket2::Socket,
+        sequence: u32,
+    }
+
+    impl Client {
+        pub(super) fn open() -> std::io::Result<Self> {
+            let socket = socket2::Socket::new(
+                socket2::Domain::from(AF_NETLINK),
+                socket2::Type::DGRAM,
+                Some(socket2::Protocol::from(NETLINK_SOCK_DIAG)),
+            )?;
+            socket.set_read_timeout(Some(std::time::Duration::from_millis(250)))?;
+            Ok(Self {
+                socket,
+                sequence: 0,
+            })
+        }
+
+        /// The owner of the socket whose local end is `peer` and remote end
+        /// `server_local` (both normalized, on the loopback): `Ok(None)`
+        /// when the kernel has no such socket.
+        pub(super) fn owner_of_client_end(
+            &mut self,
+            server_local: SocketAddr,
+            peer: SocketAddr,
+        ) -> std::io::Result<Option<u32>> {
+            self.sequence = self.sequence.wrapping_add(1);
+            let message = request(self.sequence, server_local, peer)?;
+            self.socket.write_all(&message)?;
+            let mut answer = [0u8; 8192];
+            loop {
+                let length = self.socket.read(&mut answer)?;
+                match read_answer(&answer[..length], self.sequence, peer.port()) {
+                    Answer::Owner(uid) => return Ok(Some(uid)),
+                    Answer::NoSuchSocket | Answer::Unheld => return Ok(None),
+                    Answer::Error(code) => return Err(std::io::Error::from_raw_os_error(code)),
+                    // An answer to an earlier request that timed out.
+                    Answer::Other => continue,
+                }
+            }
+        }
+    }
+
+    fn address_words(ip: IpAddr) -> [u8; 16] {
+        let mut words = [0u8; 16];
+        match ip {
+            IpAddr::V4(v4) => words[..4].copy_from_slice(&v4.octets()),
+            IpAddr::V6(v6) => words.copy_from_slice(&v6.octets()),
+        }
+        words
+    }
+
+    pub(super) fn request(
+        sequence: u32,
+        server_local: SocketAddr,
+        peer: SocketAddr,
+    ) -> std::io::Result<Vec<u8>> {
+        let family = match (server_local.ip(), peer.ip()) {
+            (IpAddr::V4(_), IpAddr::V4(_)) => AF_INET,
+            (IpAddr::V6(_), IpAddr::V6(_)) => AF_INET6,
+            _ => return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput)),
+        };
+        let mut request = Vec::with_capacity(REQUEST_LENGTH);
+        request.extend((REQUEST_LENGTH as u32).to_ne_bytes());
+        request.extend(SOCK_DIAG_BY_FAMILY.to_ne_bytes());
+        request.extend(NLM_F_REQUEST.to_ne_bytes());
+        request.extend(sequence.to_ne_bytes());
+        request.extend(0u32.to_ne_bytes());
+        request.extend([family, IPPROTO_TCP, 0, 0]);
+        // Every state.
+        request.extend(u32::MAX.to_ne_bytes());
+        // The socket: its own end is the client's (the peer), its remote
+        // end the server's; any interface; no cookie.
+        request.extend(peer.port().to_be_bytes());
+        request.extend(server_local.port().to_be_bytes());
+        request.extend(address_words(peer.ip()));
+        request.extend(address_words(server_local.ip()));
+        request.extend(0u32.to_ne_bytes());
+        request.extend(u32::MAX.to_ne_bytes());
+        request.extend(u32::MAX.to_ne_bytes());
+        Ok(request)
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) enum Answer {
+        Owner(u32),
+        NoSuchSocket,
+        /// The socket exists but no process holds it: its process closed it
+        /// (no inode, or `TIME_WAIT`); the kernel reports uid 0 for it.
+        Unheld,
+        Error(i32),
+        Other,
+    }
+
+    fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
+        Some(u32::from_ne_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+    }
+
+    fn u16_at(bytes: &[u8], at: usize) -> Option<u16> {
+        Some(u16::from_ne_bytes(bytes.get(at..at + 2)?.try_into().ok()?))
+    }
+
+    /// The first message of an answer to request `sequence` for the socket
+    /// whose local port is `port`.
+    pub(super) fn read_answer(bytes: &[u8], sequence: u32, port: u16) -> Answer {
+        let (Some(length), Some(kind), Some(answered)) =
+            (u32_at(bytes, 0), u16_at(bytes, 4), u32_at(bytes, 8))
+        else {
+            return Answer::Other;
+        };
+        if answered != sequence || (length as usize) > bytes.len() {
+            return Answer::Other;
+        }
+        match kind {
+            NLMSG_ERROR => match u32_at(bytes, 16).map(|code| -(code as i32)) {
+                Some(ENOENT) => Answer::NoSuchSocket,
+                Some(code) if code > 0 => Answer::Error(code),
+                _ => Answer::Other,
+            },
+            SOCK_DIAG_BY_FAMILY => {
+                let sport = bytes
+                    .get(SPORT_OFFSET..SPORT_OFFSET + 2)
+                    .map(|port| u16::from_be_bytes([port[0], port[1]]));
+                match (
+                    sport,
+                    bytes.get(STATE_OFFSET),
+                    u32_at(bytes, UID_OFFSET),
+                    u32_at(bytes, INODE_OFFSET),
+                ) {
+                    (Some(sport), Some(state), Some(uid), Some(inode)) if sport == port => {
+                        if inode == 0 || *state == TCP_TIME_WAIT {
+                            Answer::Unheld
+                        } else {
+                            Answer::Owner(uid)
+                        }
+                    }
+                    _ => Answer::Other,
+                }
+            }
+            _ => Answer::Other,
+        }
+    }
 }
 
 fn parse_proc_net_address(text: &str) -> Option<SocketAddr> {
@@ -1702,7 +2106,7 @@ mod tests {
             assert_eq!(row.local, "127.0.0.1:50644".parse().unwrap());
             assert_eq!(row.remote, "127.0.0.1:5059".parse().unwrap());
         }
-        assert_eq!(row.inode, 424_242);
+        assert_eq!((row.uid, row.inode), (1000, 424_242));
         let v6 = "   0: 0000000000000000FFFF00000100007F:C5D4 0000000000000000FFFF00000100007F:13C3 01 00000000:00000000 00:00000000 00000000  1000        0 77 1 0000000000000000 20 4 30 10 -1";
         let row = parse_proc_net_tcp_line(v6).expect("a v6 row");
         if cfg!(target_endian = "little") {
@@ -1732,6 +2136,181 @@ mod tests {
         assert!(
             parse_proc_net_tcp_line("   3: 0100007F:ZZZZ 0100007F:13C3 01 0:0 00:0 0 0 0 1 1")
                 .is_none()
+        );
+    }
+
+    /// The owner of a loopback connection's client end is this process's
+    /// account, from the kernel and from the socket tables alike; an end no
+    /// socket has, and a peer off the loopback, name no one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_client_ends_owner_is_read_from_the_kernel() {
+        let uid = uzers::get_effective_uid();
+        for bind in ["127.0.0.1:0", "[::1]:0"] {
+            let Ok(listener) = std::net::TcpListener::bind(bind) else {
+                continue;
+            };
+            let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (accepted, peer) = listener.accept().unwrap();
+            let server_local = accepted.local_addr().unwrap();
+            let off_loopback: SocketAddr = "10.0.0.1:4000".parse().unwrap();
+            let nobody = SocketAddr::new(peer.ip(), 1);
+            assert_eq!(
+                client_end_uids(&[
+                    (server_local, peer),
+                    (server_local, nobody),
+                    (server_local, off_loopback)
+                ]),
+                vec![Some(uid), None, None],
+                "{bind}"
+            );
+            let mut asked = sock_diag::Client::open().expect("sock_diag opens");
+            assert_eq!(
+                asked.owner_of_client_end(server_local, peer).unwrap(),
+                Some(uid)
+            );
+            assert_eq!(
+                asked.owner_of_client_end(server_local, nobody).unwrap(),
+                None
+            );
+            let row = proc_net_tcp_rows()
+                .into_iter()
+                .find(|row| is_client_end(row.local, row.remote, server_local, peer))
+                .expect("the client end's row");
+            assert_eq!(row.uid, uid);
+            assert_eq!(
+                owner_in_rows(&proc_net_tcp_rows(), server_local, peer),
+                Some(uid)
+            );
+            // The client closes its end: no process holds it, whatever the
+            // kernel's uid column says (0), in both reads; the server's end
+            // stays open, then closes too (TIME_WAIT on the client's side).
+            drop(client);
+            for _ in 0..2 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                assert_eq!(
+                    client_end_uids(&[(server_local, peer)]),
+                    vec![None],
+                    "{bind}"
+                );
+                assert_eq!(
+                    asked.owner_of_client_end(server_local, peer).unwrap(),
+                    None,
+                    "{bind}"
+                );
+                assert_eq!(
+                    owner_in_rows(&proc_net_tcp_rows(), server_local, peer),
+                    None,
+                    "{bind}"
+                );
+            }
+            drop(accepted);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert_eq!(
+                client_end_uids(&[(server_local, peer)]),
+                vec![None],
+                "{bind}"
+            );
+            assert_eq!(
+                owner_in_rows(&proc_net_tcp_rows(), server_local, peer),
+                None,
+                "{bind}"
+            );
+        }
+    }
+
+    /// A row of `/proc/net/tcp` no process holds (inode 0, its uid column
+    /// 0) names no owner.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_closed_end_in_the_table_names_no_owner() {
+        let held = parse_proc_net_tcp_line("   1: 0100007F:C5D4 0100007F:13C3 01 00000000:00000000 00:00000000 00000000  1000        0 424242 1").unwrap();
+        let closed = parse_proc_net_tcp_line("   2: 0100007F:C5D5 0100007F:13C3 06 00000000:00000000 03:00000F9E 00000000     0        0 0 3").unwrap();
+        if cfg!(target_endian = "little") {
+            let server: SocketAddr = "127.0.0.1:5059".parse().unwrap();
+            let rows = [held, closed];
+            assert_eq!(
+                owner_in_rows(&rows, server, "127.0.0.1:50644".parse().unwrap()),
+                Some(1000)
+            );
+            assert_eq!(
+                owner_in_rows(&rows, server, "127.0.0.1:50645".parse().unwrap()),
+                None
+            );
+        }
+    }
+
+    /// An answer is read only for its own request and socket: another
+    /// sequence or port is skipped, a missing socket is told apart from an
+    /// error.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_sock_diag_answer_is_read_for_its_own_request() {
+        let server: SocketAddr = "127.0.0.1:5059".parse().unwrap();
+        let peer: SocketAddr = "127.0.0.1:50644".parse().unwrap();
+        let request = sock_diag::request(7, server, peer).unwrap();
+        assert_eq!(request.len(), 72);
+        assert_eq!(&request[24..26], &50644u16.to_be_bytes());
+        assert_eq!(&request[26..28], &5059u16.to_be_bytes());
+        assert_eq!(&request[28..32], &[127, 0, 0, 1]);
+        assert_eq!(&request[44..48], &[127, 0, 0, 1]);
+        assert!(sock_diag::request(7, server, "[::1]:1".parse().unwrap()).is_err());
+        let mut found = vec![0u8; 88];
+        found[0..4].copy_from_slice(&88u32.to_ne_bytes());
+        found[4..6].copy_from_slice(&20u16.to_ne_bytes());
+        found[8..12].copy_from_slice(&7u32.to_ne_bytes());
+        found[17] = 1; // ESTABLISHED
+        found[20..22].copy_from_slice(&50644u16.to_be_bytes());
+        found[80..84].copy_from_slice(&1000u32.to_ne_bytes());
+        found[84..88].copy_from_slice(&424_242u32.to_ne_bytes());
+        assert_eq!(
+            sock_diag::read_answer(&found, 7, 50644),
+            sock_diag::Answer::Owner(1000)
+        );
+        // A closed end: no inode (an orphan), or TIME_WAIT; uid 0 either way.
+        let mut closed = found.clone();
+        closed[80..84].copy_from_slice(&0u32.to_ne_bytes());
+        closed[84..88].copy_from_slice(&0u32.to_ne_bytes());
+        closed[17] = 4; // FIN_WAIT1
+        assert_eq!(
+            sock_diag::read_answer(&closed, 7, 50644),
+            sock_diag::Answer::Unheld
+        );
+        let mut time_wait = found.clone();
+        time_wait[17] = 6;
+        assert_eq!(
+            sock_diag::read_answer(&time_wait, 7, 50644),
+            sock_diag::Answer::Unheld
+        );
+        assert_eq!(
+            sock_diag::read_answer(&found[..86], 7, 50644),
+            sock_diag::Answer::Other
+        );
+        assert_eq!(
+            sock_diag::read_answer(&found, 6, 50644),
+            sock_diag::Answer::Other
+        );
+        assert_eq!(
+            sock_diag::read_answer(&found, 7, 50645),
+            sock_diag::Answer::Other
+        );
+        let mut error = vec![0u8; 36];
+        error[0..4].copy_from_slice(&36u32.to_ne_bytes());
+        error[4..6].copy_from_slice(&2u16.to_ne_bytes());
+        error[8..12].copy_from_slice(&7u32.to_ne_bytes());
+        error[16..20].copy_from_slice(&(-2i32).to_ne_bytes());
+        assert_eq!(
+            sock_diag::read_answer(&error, 7, 50644),
+            sock_diag::Answer::NoSuchSocket
+        );
+        error[16..20].copy_from_slice(&(-13i32).to_ne_bytes());
+        assert_eq!(
+            sock_diag::read_answer(&error, 7, 50644),
+            sock_diag::Answer::Error(13)
+        );
+        assert_eq!(
+            sock_diag::read_answer(&error[..10], 7, 50644),
+            sock_diag::Answer::Other
         );
     }
 
@@ -2019,6 +2598,23 @@ mod tests {
             kernel(vec![named(10, Some(within))]),
         ));
         assert_eq!(accepted.unresolved(), None);
+    }
+
+    /// A batch answers one record per pair, in order, and reads no table for
+    /// a pair off the loopback.
+    #[test]
+    fn a_batch_answers_each_pair_in_order() {
+        assert!(kernel_client_records(&[]).is_empty());
+        let loopback: SocketAddr = "127.0.0.1:4000".parse().unwrap();
+        let elsewhere: SocketAddr = "10.0.0.1:4000".parse().unwrap();
+        let records = kernel_client_records(&[(loopback, elsewhere), (elsewhere, loopback)]);
+        assert_eq!(
+            records,
+            vec![
+                KernelRecord::unmeasured("not a loopback connection"),
+                KernelRecord::unmeasured("not a loopback connection"),
+            ]
+        );
     }
 
     #[cfg(all(
@@ -2532,6 +3128,50 @@ time.sleep(30)
             }
             let accepted_peer = AcceptedPeer::read_at_accept(accepted.local_addr().unwrap(), peer);
             assert_eq!(accepted_peer.unresolved(), None, "{accepted_peer:?}");
+        }
+
+        /// One batch reads the records of several client ends, in order:
+        /// the records one read each gives, and an end off the loopback
+        /// unmeasured in its place (macOS and Windows: one read of the
+        /// socket table for the batch).
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[test]
+        #[serial_test::serial(local_peer_live)]
+        fn a_batch_reads_each_client_end_in_order() {
+            let (listener, server) = listener();
+            let clients: Vec<TcpStream> = (0..3)
+                .map(|_| TcpStream::connect(server).expect("connect"))
+                .collect();
+            let accepted: Vec<TcpStream> = (0..3)
+                .map(|_| listener.accept().expect("accept").0)
+                .collect();
+            let server_local = accepted[0].local_addr().unwrap();
+            let mut pairs: Vec<(SocketAddr, SocketAddr)> = clients
+                .iter()
+                .map(|client| (server_local, client.local_addr().unwrap()))
+                .collect();
+            pairs.insert(1, (server_local, "10.0.0.1:4000".parse().unwrap()));
+            let records = kernel_client_records(&pairs);
+            assert_eq!(records.len(), 4);
+            assert!(
+                matches!(records[1], KernelRecord::Unmeasured { .. }),
+                "{:?}",
+                records[1]
+            );
+            for (index, record) in records.iter().enumerate() {
+                if index == 1 {
+                    continue;
+                }
+                let KernelRecord::Named { processes } = record else {
+                    panic!("{index}: {record:?}");
+                };
+                assert_eq!(processes[0].pid, std::process::id());
+                assert_eq!(
+                    *record,
+                    kernel_client_record(pairs[index].0, pairs[index].1),
+                    "{index}"
+                );
+            }
         }
 
         /// A connection established before the eBPF program attached has no

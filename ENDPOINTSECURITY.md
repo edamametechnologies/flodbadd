@@ -74,7 +74,8 @@ user-space security clients. Flodbadd uses it for:
 
 The main client is created on a dedicated thread named `es-client`. A refused creation is
 retried on that thread, the wait doubling from 10 seconds up to 5 minutes, because what was
-missing can be granted while the daemon runs. Once the client has subscribed, the thread
+missing can be granted while the daemon runs. A refused subscription is retried the same way:
+the client is deleted and a new one asked for (`retry_until_configured`). Once the client has subscribed, the thread
 records the processes already running (the rundown, below) and parks. It wakes when the
 stores are published or withdrawn, and every 5 seconds, to bring the extended subscription
 in line with them.
@@ -551,17 +552,25 @@ from the main one because its target-path muting is **inverted**: only the opens
 target lies under a muted prefix are delivered. Inverting the main client's muting would
 starve its CREATE / WRITE / CLOSE stream.
 
-1. `invert_muting(ES_MUTE_INVERSION_TYPE_TARGET_PATH)`. If that fails, the client does not
-   subscribe.
-2. `credential_opens::kernel_watch_prefixes(&user_homes())` resolves the cold set's
+Each attempt to configure a client (`credential_open_configure`):
+
+1. `credential_opens::kernel_watch_prefixes(&user_homes())` resolves the cold set's
    home-relative locations under every home in `/Users`, plus `$HOME`. Each path component
    is matched case-insensitively against what is on disk, so a prefix compares equal to the
-   path the kernel reports. At most 1,024 prefixes across 64 homes.
+   path the kernel reports. At most 1,024 prefixes across 64 homes. The list is read again
+   at every attempt, so a client that waited days for Full Disk Access selects the homes and
+   the cold set of the attempt that succeeds. An attempt that reads no prefix keeps the last
+   list; with none when the thread starts, the client is not asked for at all and its state
+   reads `unknown`.
+2. `invert_muting(ES_MUTE_INVERSION_TYPE_TARGET_PATH)`.
 3. Each prefix is muted with `ES_MUTE_PATH_TYPE_TARGET_PREFIX`. If none could be set, the
    client does not subscribe. An inverted client with nothing muted would deliver nothing,
    never every open on the machine, so a failed mute fails closed.
 4. `subscribe(NOTIFY_OPEN)`. The handler calls
    `credential_opens::record_open(pid, euid, image, path)`.
+
+A refusal at step 2, 3 or 4 is a refused configuration: the client is deleted and a new one
+asked for, on the backoff of a refused creation (10 seconds doubling to 5 minutes).
 
 `record_open` ignores the recording process itself and any process running the same image
 (the observer opens these files too), checks the path against the cold set again, and takes
@@ -571,8 +580,9 @@ processes, each entry expiring after the published `credential_opens.open_ttl_se
 whose image changed loses what the previous image opened, so a reused pid inherits nothing.
 Nothing is written to disk.
 
-Readers call `credential_opens::recent_for_pid(pid, image)`. The prefixes are resolved
-once, when the client starts.
+Readers call `credential_opens::recent_for_pid(pid, image)`. Once the client is subscribed,
+its prefixes stay as the successful attempt resolved them: a home created later is watched
+after the next start of the process.
 
 ## Fixes landed in 2026
 
@@ -838,10 +848,11 @@ daemon's log shows the stream is alive.
 ### ES client creation fails
 
 ```
-ES client creation failed: <error> (needs the entitlement, root and Full Disk Access); retrying every 10s up to 5 min
+ES client creation failed (needs the entitlement, root and Full Disk Access): <error>; retrying every 10s up to 5 min
 ```
 
-The warning is logged once; later attempts log at debug level, and `l7_es::es_support()`
+The warning is logged once per reason; later attempts with the same reason log at debug
+level, and `l7_es::es_support()`
 reads `Disabled: ES client failed ...` with the last error until an attempt succeeds. A
 status of `Pending: ES client not subscribed yet ...` is not a failure: `es_new_client` has
 not returned.
@@ -895,18 +906,22 @@ an empty table points at the rundown or at the subscription. If ES reports avail
 ### ES events not delivered
 
 ```
-ES subscribe failed: <error>
+ES subscribe refused: process and file events stay off until a retry succeeds
 ```
 
 The kernel refused the subscription, for instance because an event type in the array is
-unavailable on this OS version. Unlike a refused creation, a failed subscription is not
-retried: the client thread ends and the status stays `Disabled`, with `subscribe:` in the
-error. The module requires macOS 13+ and builds against the `endpoint-sec` `macos_13_0_0`
-feature.
+unavailable on this OS version. That is what the product asks of macOS, so the line is an
+`error!` (once per reason; the error itself goes to debug level). The client is deleted and a
+new one asked for on the backoff of a refused creation; meanwhile the status reads `Disabled`
+with `subscribe:` in the error and `client_states()` reads `refused_configuration`. The
+module requires macOS 13+ and builds against the `endpoint-sec` `macos_13_0_0` feature.
 
-The credential-open client logs its own lines: "ES credential-open client: invert_muting
-failed", "no watch prefix could be set; not subscribing", or "subscribed to NOTIFY_OPEN on N
-cold credential prefixes".
+The credential-open client logs its own lines: "ES credential-open client creation failed"
+(a warning), the refused configurations as errors ("ES credential-open client: muting
+inversion refused", "ES credential-open client: no credential path could be selected", "ES
+credential-open subscribe refused: credential opens stay unrecorded until a retry succeeds"),
+"ES credential-open client: no credential path to watch; not subscribing" when the thread
+starts with none, or "subscribed to NOTIFY_OPEN on N cold credential prefixes".
 
 ## Build and test
 

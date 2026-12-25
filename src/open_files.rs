@@ -22,31 +22,88 @@ pub struct OpenFilesRead {
     /// waiting ([`MAX_WAITING_NAME_QUERIES_PER_PROCESS`]), its read had spent
     /// [`NAME_QUERY_PROCESS_BUDGET`], or the host-wide ceiling was reached
     /// (`capped`). Their files are missing from `paths`, which is then
-    /// partial, not complete. Always 0 on Linux and macOS, where naming an
-    /// open file does not wait on the file's I/O.
+    /// partial, not complete. On Linux: 1 when the process's descriptor
+    /// table could not be listed because the reading process ran out of
+    /// descriptors or memory (`EMFILE`, `ENFILE`, `ENOMEM`), nothing of it
+    /// measured; otherwise the descriptors whose holding was not decided
+    /// (`held_file`), whose paths are in `paths` and `without_read`, plus 1
+    /// when the read stopped before the end of the table
+    /// ([`MAX_DESCRIPTORS_PER_PROCESS`], its deadline). Always 0 on macOS.
     pub unanswered: usize,
-    /// Of `unanswered`, the handles not asked because
-    /// [`MAX_NAME_QUERY_THREADS`] name queries were already in flight or
+    /// Of `unanswered`, the handles not asked (on Linux, the paths not
+    /// walked) because [`MAX_NAME_QUERY_THREADS`] were already in flight or
     /// waiting on the host: no process could be named meanwhile.
     pub capped: usize,
+    /// Of `paths`, those not shown to be held through a descriptor opened to
+    /// read them, each once, sorted. The detector reads every path; the
+    /// content scan leaves these out.
+    pub without_read: Vec<String>,
 }
 
 impl From<Vec<String>> for OpenFilesRead {
-    /// A complete reading of `paths`.
+    /// A complete reading of `paths`, each held for reading.
     fn from(paths: Vec<String>) -> Self {
         Self {
             paths,
             unanswered: 0,
             capped: 0,
+            without_read: Vec::new(),
         }
     }
+}
+
+#[cfg(any(not(target_os = "windows"), test))]
+impl OpenFilesRead {
+    /// A complete reading of the descriptors in `opened`: the path each
+    /// names, and whether it holds that path's file for reading.
+    fn of_descriptors(opened: Vec<(String, bool)>) -> Self {
+        let without_read = paths_without_read(&opened);
+        Self {
+            paths: opened.into_iter().map(|(path, _)| path).collect(),
+            unanswered: 0,
+            capped: 0,
+            without_read,
+        }
+    }
+
+    /// A descriptor table that could not be listed for lack of descriptors
+    /// or memory in the reading process: no path, and one unanswered entry,
+    /// so that the reading counts as partial (nothing measured), not as a
+    /// process holding no file.
+    #[cfg(any(target_os = "linux", test))]
+    fn unlisted() -> Self {
+        Self {
+            paths: Vec::new(),
+            unanswered: 1,
+            capped: 0,
+            without_read: Vec::new(),
+        }
+    }
+}
+
+/// The paths of `opened` (a path, and whether that descriptor was opened to
+/// read the file's content) that no descriptor holds for reading: each
+/// once, sorted. A path held both ways is held for reading.
+fn paths_without_read(opened: &[(String, bool)]) -> Vec<String> {
+    let mut reads: HashMap<&str, bool> = HashMap::new();
+    for (path, readable) in opened {
+        *reads.entry(path.as_str()).or_insert(false) |= *readable;
+    }
+    let mut without: Vec<String> = reads
+        .into_iter()
+        .filter(|(_, readable)| !readable)
+        .map(|(path, _)| path.to_string())
+        .collect();
+    without.sort();
+    without
 }
 
 /// How long the name query of one open handle may take on Windows. Naming
 /// a file object waits for as long as a synchronous I/O is pending on it
 /// (its owner blocked in `LockFileEx` on it, for one): past this, the
 /// handle is reported unanswered ([`OpenFilesRead::unanswered`]) and its
-/// query is left to finish on its own thread.
+/// query is left to finish on its own thread. On Linux, the same bound on
+/// the walk of one descriptor's path.
 pub const NAME_QUERY_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// How long the name queries of one process's read may take in all
@@ -59,11 +116,12 @@ pub const NAME_QUERY_PROCESS_BUDGET: Duration = Duration::from_millis(1500);
 /// Name queries of one process that may wait at once (Windows). While one
 /// of its queries waits, its other disk handles read as unanswered without
 /// being asked: a process whose file blocks naming hides only its own files,
-/// never another process's.
+/// never another process's. On Linux, the walks of a path that may wait at
+/// once for one process or one mount.
 pub const MAX_WAITING_NAME_QUERIES_PER_PROCESS: usize = 1;
 
-/// Name queries in flight or waiting at once on the host, at most (Windows):
-/// one thread each. The slot is taken before a query is sent and given back
+/// Name queries in flight or waiting at once on the host, at most (Windows;
+/// on Linux the walks of a path): one thread each. The slot is taken before a query is sent and given back
 /// when it answers, or when its given-up thread returns. While all are taken
 /// no handle of any process is named ([`OpenFilesRead::capped`]): the last
 /// resort against many processes each blocking a query, reported in the
@@ -76,7 +134,11 @@ pub fn name_queries_abandoned_total() -> u64 {
     {
         win_handles::naming::abandoned_total()
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    {
+        path_resolution::abandoned_total()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         0
     }
@@ -88,7 +150,11 @@ pub fn name_queries_waiting() -> usize {
     {
         win_handles::naming::waiting()
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    {
+        path_resolution::waiting()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         0
     }
@@ -101,7 +167,11 @@ pub fn name_queries_capped_total() -> u64 {
     {
         win_handles::naming::capped_total()
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    {
+        path_resolution::capped_total()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         0
     }
@@ -1196,17 +1266,33 @@ pub fn get_open_file_paths_fresh(pid: u32) -> Vec<String> {
 
 /// [`get_open_file_paths_fresh`], and how many handles went unnamed
 /// ([`OpenFilesRead::unanswered`]). The reading refreshes the per-pid cache,
-/// a partial one with its count of unnamed handles.
+/// a partial one with its count of unnamed handles. On Linux it takes at
+/// most [`PROCESS_READ_BUDGET`].
 pub fn read_open_files_fresh(pid: u32) -> OpenFilesRead {
+    read_open_files_fresh_by(pid, Instant::now() + PROCESS_READ_BUDGET)
+}
+
+/// [`read_open_files_fresh`], with the moment the read must end:
+/// on Linux, the descriptors not read by then leave the reading partial.
+/// A batch gives each process a share of what is left of its budget
+/// (edamame_foundation's `process_open_files`), so that no process can
+/// spend the whole of it. Elsewhere the read is bounded otherwise: on
+/// Windows the name queries of one process by [`NAME_QUERY_PROCESS_BUDGET`]
+/// (the walk of the handle table, a few microseconds a handle, is not),
+/// on macOS by the size of the table ([`read_descriptors`]).
+pub fn read_open_files_fresh_by(pid: u32, deadline: Instant) -> OpenFilesRead {
     let fingerprint = live_fd_fingerprint(pid);
     #[cfg(target_os = "windows")]
-    let read = enumerate_open_files_with_max_age(
-        pid,
-        fingerprint,
-        win_handles::FRESH_SCAN_SNAPSHOT_MAX_AGE,
-    );
+    let read = {
+        let _ = deadline;
+        enumerate_open_files_with_max_age(
+            pid,
+            fingerprint,
+            win_handles::FRESH_SCAN_SNAPSHOT_MAX_AGE,
+        )
+    };
     #[cfg(not(target_os = "windows"))]
-    let read = OpenFilesRead::from(enumerate_open_file_paths(pid, fingerprint));
+    let read = read_descriptors(pid, fingerprint, deadline);
     OPEN_FILES_CACHE.insert(
         pid,
         CachedOpenFiles {
@@ -1227,7 +1313,29 @@ fn enumerate_open_files(pid: u32, fingerprint: Option<u64>) -> OpenFilesRead {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        OpenFilesRead::from(enumerate_open_file_paths(pid, fingerprint))
+        read_descriptors(pid, fingerprint, Instant::now() + PROCESS_READ_BUDGET)
+    }
+}
+
+/// The open files of `pid` from its descriptors (every platform but
+/// Windows). On Linux, a descriptor table this process could not list for
+/// lack of descriptors or memory is a reading with nothing measured
+/// ([`OpenFilesRead::unlisted`]), never an empty one: an empty list reads as
+/// "holds no file". The Linux read stops at `deadline`
+/// ([`enumerate_open_file_paths`]); the macOS one lists the table in one
+/// call and names each descriptor without walking a path or waiting on a
+/// file, bounded by the descriptors a process may hold
+/// (`kern.maxfilesperproc`).
+#[cfg(not(target_os = "windows"))]
+fn read_descriptors(pid: u32, fingerprint: Option<u64>, deadline: Instant) -> OpenFilesRead {
+    #[cfg(target_os = "linux")]
+    {
+        reading_of_listing(enumerate_open_file_paths(pid, fingerprint, deadline))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = deadline;
+        OpenFilesRead::of_descriptors(enumerate_open_file_paths(pid, fingerprint))
     }
 }
 
@@ -1239,32 +1347,608 @@ pub fn get_sensitive_open_file_paths_fresh(pid: u32) -> Vec<String> {
         .collect()
 }
 
+/// The disk-backed files `pid` holds open, one entry per descriptor: the
+/// path, and whether the descriptor holds that path's file for reading
+/// ([`descriptor_holding`]); with the descriptors left undecided
+/// ([`DescriptorListing::undecided`]). `Err` when the descriptor table could
+/// not be listed at all: the process is gone or may not be read, or this
+/// process ran out of descriptors or memory ([`listing_exhausted`]).
+///
+/// The read is bounded: it lists at most [`MAX_DESCRIPTORS_PER_PROCESS`]
+/// descriptors and stops at `deadline`, and the walk of a path is waited for
+/// at most [`NAME_QUERY_TIMEOUT`] (`path_resolution`). Past a bound the
+/// reading is partial.
 #[cfg(target_os = "linux")]
-fn enumerate_open_file_paths(pid: u32, _fingerprint: Option<u64>) -> Vec<String> {
+fn enumerate_open_file_paths(
+    pid: u32,
+    _fingerprint: Option<u64>,
+    deadline: Instant,
+) -> std::io::Result<DescriptorListing> {
     let fd_dir = format!("/proc/{}/fd", pid);
-    let entries = match std::fs::read_dir(&fd_dir) {
-        Ok(e) => e,
-        Err(_) => return Vec::new(),
-    };
+    let entries = std::fs::read_dir(&fd_dir)?;
 
-    let mut paths = Vec::new();
-    for entry in entries.flatten() {
-        if let Ok(target) = std::fs::read_link(entry.path()) {
-            let s = target.to_string_lossy().to_string();
-            if s.starts_with('/')
-                && !s.starts_with("/dev/")
-                && !s.starts_with("/proc/")
-                && should_keep_open_file_path(&s)
-            {
-                paths.push(s);
+    let mut listing = DescriptorListing::default();
+    let mut resolution = path_resolution::ProcessResolution::new(pid, deadline);
+    for (index, entry) in entries.enumerate() {
+        if index >= MAX_DESCRIPTORS_PER_PROCESS || Instant::now() >= deadline {
+            // The rest of the table is not read (how many it holds is not
+            // known): the reading is partial.
+            listing.undecided += 1;
+            break;
+        }
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if listing_exhausted(&error) => {
+                listing.undecided += 1;
+                break;
+            }
+            Err(_) => continue,
+        };
+        let target = match std::fs::read_link(entry.path()) {
+            Ok(target) => target,
+            Err(error) if listing_exhausted(&error) => {
+                listing.undecided += 1;
+                continue;
+            }
+            // Closed meanwhile.
+            Err(_) => continue,
+        };
+        let s = target.to_string_lossy().to_string();
+        if s.starts_with('/')
+            && !s.starts_with("/dev/")
+            && !s.starts_with("/proc/")
+            && should_keep_open_file_path(&s)
+        {
+            match descriptor_holding(pid, &entry.file_name(), &s, &mut resolution) {
+                Holding::Read => listing.opened.push((s, true)),
+                Holding::NotRead => listing.opened.push((s, false)),
+                Holding::Undecided => {
+                    listing.opened.push((s, false));
+                    listing.undecided += 1;
+                }
+                Holding::Capped => {
+                    listing.opened.push((s, false));
+                    listing.undecided += 1;
+                    listing.capped += 1;
+                }
             }
         }
     }
-    paths
+    Ok(listing)
 }
 
+/// Descriptors one Linux read of a process lists, at most. Past the cap the
+/// reading is partial ([`OpenFilesRead::unanswered`]): the process's
+/// sessions carry their open files as unmeasured. It also bounds the memory
+/// of one reading.
+pub const MAX_DESCRIPTORS_PER_PROCESS: usize = 16_384;
+
+/// How long one process's read may take when its caller sets no deadline
+/// ([`get_open_files`], [`read_open_files_fresh`]; Linux): past it the
+/// reading is partial.
+pub const PROCESS_READ_BUDGET: Duration = Duration::from_millis(1500);
+
+/// One Linux listing of a process's descriptor table.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Default, PartialEq, Eq)]
+struct DescriptorListing {
+    /// One entry per descriptor that names a disk-backed file: its path,
+    /// and whether the descriptor holds that path's file for reading.
+    opened: Vec<(String, bool)>,
+    /// Descriptors whose file, or whether they hold it for reading, was not
+    /// decided. Their paths, where read, are
+    /// among `opened` as not held for reading (the content scan reads none
+    /// of them); counted here, they make the reading partial, never a
+    /// measured "nothing to scan". One more when the listing stopped before
+    /// the end of the table (the cap, the deadline, an exhaustion).
+    undecided: usize,
+    /// Of `undecided`, the descriptors whose path was not walked because
+    /// [`MAX_NAME_QUERY_THREADS`] walks were in flight or waiting on the
+    /// host ([`OpenFilesRead::capped`]).
+    capped: usize,
+}
+
+/// What one descriptor holds, as far as the listing could tell.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Holding {
+    /// The file its path names here, opened to read it.
+    Read,
+    /// Not that file for reading.
+    NotRead,
+    /// Not decided.
+    Undecided,
+    /// Not decided: the path was not walked, every walk slot of the host
+    /// being taken.
+    #[cfg(target_os = "linux")]
+    Capped,
+}
+
+/// The reading a Linux descriptor-table listing gives: its descriptors,
+/// partial by those it left undecided ([`DescriptorListing::undecided`]);
+/// unmeasured ([`OpenFilesRead::unlisted`]) when the table could not be
+/// listed because this process ran out of descriptors or memory (`EMFILE`,
+/// `ENFILE`, `ENOMEM`), which says nothing of the process listed; and
+/// nothing for any other failure (the process is gone, or may not be read).
+#[cfg(any(target_os = "linux", test))]
+fn reading_of_listing(listing: std::io::Result<DescriptorListing>) -> OpenFilesRead {
+    match listing {
+        Ok(listing) => {
+            let mut read = OpenFilesRead::of_descriptors(listing.opened);
+            read.unanswered = listing.undecided;
+            read.capped = listing.capped;
+            read
+        }
+        Err(error) if listing_exhausted(&error) => OpenFilesRead::unlisted(),
+        Err(_) => OpenFilesRead::default(),
+    }
+}
+
+/// Whether a listing failed because this process ran out of descriptors or
+/// memory: `ENOMEM` (12), `ENFILE` (23), `EMFILE` (24), the same numbers
+/// on every Linux architecture.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn listing_exhausted(error: &std::io::Error) -> bool {
+    const ENOMEM: i32 = 12;
+    const ENFILE: i32 = 23;
+    const EMFILE: i32 = 24;
+    matches!(error.raw_os_error(), Some(ENOMEM | ENFILE | EMFILE))
+}
+
+/// One reading of `/proc/<pid>/fdinfo/<n>`: the descriptor's open flags,
+/// the mount it was opened through and its file's inode. The kernel prints
+/// the three from one `struct file` in one go, so they describe the same
+/// descriptor even if `n` is replaced meanwhile; a separate `lstat` of the
+/// fd link and `readlink` of it can each see another.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FdInfo {
+    pub(crate) flags: u32,
+    pub(crate) mnt_id: Option<u64>,
+    pub(crate) ino: Option<u64>,
+}
+
+/// The `flags:` (octal), `mnt_id:` and `ino:` lines of an fdinfo record.
+/// `None` without a readable `flags:` line. `ino:` is printed since Linux
+/// 5.14, `mnt_id:` since 3.15; a record without them cannot tie the
+/// descriptor to a path, which then reads as not held for reading.
+#[cfg(any(target_os = "linux", test))]
+fn parse_fdinfo(record: &str) -> Option<FdInfo> {
+    let mut flags = None;
+    let mut mnt_id = None;
+    let mut ino = None;
+    for line in record.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        match key {
+            "flags" => flags = u32::from_str_radix(value, 8).ok(),
+            "mnt_id" => mnt_id = value.parse().ok(),
+            "ino" => ino = value.parse().ok(),
+            _ => {}
+        }
+    }
+    Some(FdInfo {
+        flags: flags?,
+        mnt_id,
+        ino,
+    })
+}
+
+/// Linux open-flag bits ([`FdInfo::flags`]): the access mode and `O_PATH`.
+/// `O_PATH` differs on alpha, parisc and sparc; these are the values of
+/// x86, arm, arm64, powerpc and mips, which cover every architecture EDAMAME
+/// ships for.
+#[cfg(any(target_os = "linux", test))]
+const LINUX_O_ACCMODE: u32 = 0o3;
+#[cfg(any(target_os = "linux", test))]
+const LINUX_O_RDONLY: u32 = 0o0;
+#[cfg(any(target_os = "linux", test))]
+const LINUX_O_RDWR: u32 = 0o2;
+#[cfg(any(target_os = "linux", test))]
+const LINUX_O_PATH: u32 = 0o10000000;
+
+/// Whether open flags (an fdinfo record's, or `F_GETFL`'s) let the file's
+/// content be read: `O_RDONLY` or `O_RDWR`, and not `O_PATH` (whose access
+/// bits grant nothing).
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn opened_to_read(flags: u32) -> bool {
+    let access = flags & LINUX_O_ACCMODE;
+    (access == LINUX_O_RDONLY || access == LINUX_O_RDWR) && flags & LINUX_O_PATH == 0
+}
+
+/// `path` opened `O_PATH` in this process's own mount namespace, which reads
+/// nothing and needs no right on the file: `Ok(None)` when it names nothing.
+/// A final symbolic link is followed; the content scan opens no path through
+/// a link. The walk can wait on the file system: it runs only through
+/// `path_resolution`, which bounds it.
+#[cfg(target_os = "linux")]
+pub(crate) fn open_path(path: &str) -> std::io::Result<Option<std::fs::File>> {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::OpenOptionsExt;
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(LINUX_O_PATH as i32)
+        .open(path)
+    {
+        Ok(opened) => Ok(Some(opened)),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The fdinfo record at `path`.
+#[cfg(target_os = "linux")]
+fn record_at(path: &str) -> std::io::Result<FdInfo> {
+    parse_fdinfo(&std::fs::read_to_string(path)?)
+        .ok_or_else(|| std::io::Error::other("no open flags in the fdinfo record"))
+}
+
+/// The fdinfo record of descriptor `fd` of `pid`.
+#[cfg(target_os = "linux")]
+pub(crate) fn descriptor_record(pid: u32, fd: i32) -> std::io::Result<FdInfo> {
+    record_at(&format!("/proc/{pid}/fdinfo/{fd}"))
+}
+
+/// This process's own fdinfo record of `opened`, the same fields as another
+/// process's descriptor gives ([`FdInfo`]).
+#[cfg(target_os = "linux")]
+pub(crate) fn own_record(opened: &std::fs::File) -> std::io::Result<FdInfo> {
+    use std::os::fd::AsRawFd;
+    record_at(&format!("/proc/self/fdinfo/{}", opened.as_raw_fd()))
+}
+
+/// Whether the kernel this process runs on prints no inode, or no mount, in
+/// a descriptor's fdinfo record. The measuring side names it
+/// (`ProcessOpenFilesBatch::read_mode_hidden_by_kernel`). Probed once on this
+/// process's own descriptor; `false` where the probe could not run and on
+/// every other platform.
+pub fn kernel_hides_descriptor_inodes() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        static PRINTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if let Some(printed) = PRINTED.get() {
+            return !printed;
+        }
+        match open_path("/").and_then(|root| root.map(|root| own_record(&root)).transpose()) {
+            Ok(Some(record)) => {
+                let printed = record.ino.is_some() && record.mnt_id.is_some();
+                let _ = PRINTED.set(printed);
+                !printed
+            }
+            _ => false,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// What descriptor `fd` of `pid`, whose link named `path`, holds. The link
+/// names a path, not the file the descriptor holds. So the file is compared,
+/// not the name (`held_file`), for a descriptor whose record says it was
+/// opened to read.
+///
+/// - **Undecided** ([`Holding::Undecided`]) is what could not be shown either
+///   way, a reading or a walk that did not succeed among them
+///   (`path_resolution`): the reading counts it, and is partial.
+/// - A descriptor closed meanwhile is [`Holding::NotRead`].
+#[cfg(target_os = "linux")]
+fn descriptor_holding(
+    pid: u32,
+    fd: &std::ffi::OsStr,
+    path: &str,
+    resolution: &mut path_resolution::ProcessResolution,
+) -> Holding {
+    let Some(number) = fd.to_str().and_then(|fd| fd.parse::<i32>().ok()) else {
+        return Holding::NotRead;
+    };
+    match descriptor_record(pid, number) {
+        // The path is walked only for a descriptor opened to read, with an
+        // inode and a mount to compare.
+        Ok(FdInfo {
+            flags,
+            mnt_id: Some(mount),
+            ino: Some(_),
+        }) if opened_to_read(flags) => resolution.holding_of(path, number, mount),
+        Err(error) if listing_exhausted(&error) => Holding::Undecided,
+        _ => Holding::NotRead,
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod path_resolution {
+    //! The walk of one descriptor's path, and what is read of the file it
+    //! reaches and of the descriptor, bounded.
+    //!
+    //! The walk of a path can wait on the file system. So it runs on a
+    //! resolver thread and its caller waits at most `NAME_QUERY_TIMEOUT`, less
+    //! when the process's read is nearly out of time: the same bounds as the
+    //! Windows name query of a handle, and the same counters
+    //! (`name_queries_*`).
+    //!
+    //! - A walk not answered in time is given up on: its thread is left to
+    //!   finish on its own, and the caller's next walk gets a new thread. The
+    //!   descriptor is undecided, and the rest of that process's read walks
+    //!   nothing more (the reading is partial).
+    //! - While a given-up walk waits, no descriptor of the same owner, and
+    //!   none held on the same mount, is walked
+    //!   (`MAX_WAITING_NAME_QUERIES_PER_PROCESS`).
+    //! - Every walk takes one of `MAX_NAME_QUERY_THREADS` slots before it is
+    //!   sent, in one atomic step, and gives it back when it answers or,
+    //!   given up, when its thread returns. With no slot free a descriptor is
+    //!   not walked, and is counted as capped.
+    //!
+    //! Each calling thread keeps one resolver thread, which exits with it.
+
+    use super::Holding;
+    use crate::held_file::{self, Descriptor, MountTable};
+    use crate::open_files::{MAX_NAME_QUERY_THREADS, MAX_WAITING_NAME_QUERIES_PER_PROCESS};
+    use once_cell::sync::Lazy;
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use undeadlock::CustomDashMap;
+
+    /// A walk is not sent with less time than this to wait for it.
+    const MIN_WALK_WAIT: Duration = Duration::from_millis(20);
+
+    const IN_FLIGHT: u8 = 0;
+    const ANSWERED: u8 = 1;
+    const ABANDONED: u8 = 2;
+
+    /// Slots taken: walks in flight, and given-up walks still waiting.
+    static SLOTS: AtomicUsize = AtomicUsize::new(0);
+    /// Given-up walks still waiting.
+    static WAITING: AtomicUsize = AtomicUsize::new(0);
+    /// Walks given up on, over the process's life.
+    static ABANDONED_TOTAL: AtomicU64 = AtomicU64::new(0);
+    /// Descriptors not walked for want of a slot, over the process's life.
+    static CAPPED_TOTAL: AtomicU64 = AtomicU64::new(0);
+    static NEXT_WALK: AtomicU64 = AtomicU64::new(0);
+    /// The given-up walks still waiting (walk id, (owner pid, the holder's
+    /// mount id)). At most `MAX_NAME_QUERY_THREADS` entries.
+    static WAITED_ON: Lazy<CustomDashMap<u64, (u32, u64)>> =
+        Lazy::new(|| CustomDashMap::new("open_files_path_walks_waiting"));
+
+    /// A path the walk waits on in tests, as on a FUSE mount whose server
+    /// does not answer: this long, for a path that contains it.
+    #[cfg(test)]
+    pub(in crate::open_files) const SLOW_WALK_MARKER_FOR_TESTS: &str = "edamame-slow-walk-test";
+    #[cfg(test)]
+    pub(in crate::open_files) const SLOW_WALK_FOR_TESTS: Duration = Duration::from_millis(2500);
+
+    pub(crate) fn waiting() -> usize {
+        WAITING.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn abandoned_total() -> u64 {
+        ABANDONED_TOTAL.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn capped_total() -> u64 {
+        CAPPED_TOTAL.load(Ordering::SeqCst)
+    }
+
+    fn take_slot() -> bool {
+        let mut taken = SLOTS.load(Ordering::SeqCst);
+        loop {
+            if taken >= MAX_NAME_QUERY_THREADS {
+                return false;
+            }
+            match SLOTS.compare_exchange_weak(taken, taken + 1, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return true,
+                Err(actual) => taken = actual,
+            }
+        }
+    }
+
+    fn give_slot() {
+        SLOTS.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// Whether a given-up walk of `owner`, or of a descriptor held on
+    /// `mount`, still waits.
+    fn waiting_for(owner: u32, mount: u64) -> bool {
+        WAITED_ON
+            .iter()
+            .filter(|entry| entry.value().0 == owner || entry.value().1 == mount)
+            .count()
+            >= MAX_WAITING_NAME_QUERIES_PER_PROCESS
+    }
+
+    type Answer = std::io::Result<Holding>;
+
+    struct Request {
+        path: String,
+        owner: u32,
+        fd: i32,
+        other_mounts: bool,
+        id: u64,
+        state: Arc<AtomicU8>,
+    }
+
+    struct Resolver {
+        requests: mpsc::Sender<Request>,
+        answers: mpsc::Receiver<Answer>,
+    }
+
+    thread_local! {
+        static RESOLVER: RefCell<Option<Resolver>> = const { RefCell::new(None) };
+    }
+
+    fn spawn_resolver() -> Option<Resolver> {
+        let (requests, incoming) = mpsc::channel::<Request>();
+        let (answer, answers) = mpsc::channel::<Answer>();
+        std::thread::Builder::new()
+            .name("open-files-path-walk".to_string())
+            .spawn(move || {
+                let mut mounts = MountTable::default();
+                for request in incoming {
+                    #[cfg(test)]
+                    if request.path.contains(SLOW_WALK_MARKER_FOR_TESTS) {
+                        std::thread::sleep(SLOW_WALK_FOR_TESTS);
+                    }
+                    let descriptor = Descriptor {
+                        owner: request.owner,
+                        fd: request.fd,
+                        path: &request.path,
+                        other_mounts: request.other_mounts,
+                    };
+                    let holding = held_file::holding_of(descriptor, &mut mounts);
+                    let answered = request
+                        .state
+                        .compare_exchange(IN_FLIGHT, ANSWERED, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok();
+                    if !answered {
+                        // Its caller gave up on it: this thread is replaced
+                        // already, and gives back what the walk held.
+                        WAITED_ON.remove(&request.id);
+                        WAITING.fetch_sub(1, Ordering::SeqCst);
+                        give_slot();
+                        return;
+                    }
+                    if answer.send(holding).is_err() {
+                        return;
+                    }
+                }
+            })
+            .ok()?;
+        Some(Resolver { requests, answers })
+    }
+
+    /// The walks of one process's read: they share its deadline, and the
+    /// first one given up on ends them.
+    pub(in crate::open_files) struct ProcessResolution {
+        owner: u32,
+        deadline: Instant,
+        given_up: bool,
+        /// Whether the owner sees other mounts than this process, once asked.
+        other_mounts: Option<bool>,
+    }
+
+    /// Whether `owner` is in another mount namespace than this process. One
+    /// that cannot be read counts as another; a process that is gone has none.
+    fn sees_other_mounts(owner: u32) -> bool {
+        let namespace = |of: &str| std::fs::read_link(format!("/proc/{of}/ns/mnt"));
+        match (namespace(&owner.to_string()), namespace("self")) {
+            (Ok(theirs), Ok(ours)) => theirs != ours,
+            (Err(error), _) => error.kind() != std::io::ErrorKind::NotFound,
+            _ => true,
+        }
+    }
+
+    impl ProcessResolution {
+        pub(in crate::open_files) fn new(owner: u32, deadline: Instant) -> Self {
+            Self {
+                owner,
+                deadline,
+                given_up: false,
+                other_mounts: None,
+            }
+        }
+
+        /// What descriptor `fd` of the owner, opened to read on its mount
+        /// `holder_mount` and whose link named `path`, holds.
+        pub(in crate::open_files) fn holding_of(
+            &mut self,
+            path: &str,
+            fd: i32,
+            holder_mount: u64,
+        ) -> Holding {
+            if self.given_up {
+                return Holding::Undecided;
+            }
+            let left = self.deadline.saturating_duration_since(Instant::now());
+            if left < MIN_WALK_WAIT || waiting_for(self.owner, holder_mount) {
+                self.given_up = true;
+                return Holding::Undecided;
+            }
+            let other_mounts = *self
+                .other_mounts
+                .get_or_insert_with(|| sees_other_mounts(self.owner));
+            if !take_slot() {
+                CAPPED_TOTAL.fetch_add(1, Ordering::SeqCst);
+                return Holding::Capped;
+            }
+            let wait = left.min(crate::open_files::NAME_QUERY_TIMEOUT);
+            let answer = RESOLVER.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                if slot.is_none() {
+                    *slot = spawn_resolver();
+                }
+                let Some(resolver) = slot.as_ref() else {
+                    give_slot();
+                    return None;
+                };
+                let id = NEXT_WALK.fetch_add(1, Ordering::SeqCst);
+                let state = Arc::new(AtomicU8::new(IN_FLIGHT));
+                let request = Request {
+                    path: path.to_string(),
+                    owner: self.owner,
+                    fd,
+                    other_mounts,
+                    id,
+                    state: state.clone(),
+                };
+                if resolver.requests.send(request).is_err() {
+                    *slot = None;
+                    give_slot();
+                    return None;
+                }
+                match resolver.answers.recv_timeout(wait) {
+                    Ok(answer) => {
+                        give_slot();
+                        answer.ok()
+                    }
+                    Err(_) => {
+                        // Recorded before the state changes, so that the
+                        // thread, when it returns, finds it to remove.
+                        WAITED_ON.insert(id, (self.owner, holder_mount));
+                        WAITING.fetch_add(1, Ordering::SeqCst);
+                        if state
+                            .compare_exchange(
+                                IN_FLIGHT,
+                                ABANDONED,
+                                Ordering::SeqCst,
+                                Ordering::SeqCst,
+                            )
+                            .is_ok()
+                        {
+                            // Given up: the thread keeps the slot until it
+                            // returns; the next walk gets a new thread.
+                            ABANDONED_TOTAL.fetch_add(1, Ordering::SeqCst);
+                            *slot = None;
+                            self.given_up = true;
+                            None
+                        } else {
+                            // It answered just now.
+                            WAITED_ON.remove(&id);
+                            WAITING.fetch_sub(1, Ordering::SeqCst);
+                            give_slot();
+                            resolver.answers.recv().ok().and_then(Result::ok)
+                        }
+                    }
+                }
+            });
+            // No answer in time, no thread to ask, or a reading that failed.
+            answer.unwrap_or(Holding::Undecided)
+        }
+    }
+}
+
+/// The disk-backed files `pid` holds open, one entry per descriptor: the
+/// path, and whether the descriptor was opened to read the file's content
+/// (`FREAD` in its open flags: not for `O_WRONLY` or `O_EXEC`).
 #[cfg(target_os = "macos")]
-fn enumerate_open_file_paths(pid: u32, _fingerprint: Option<u64>) -> Vec<String> {
+fn enumerate_open_file_paths(pid: u32, _fingerprint: Option<u64>) -> Vec<(String, bool)> {
     use std::mem;
 
     #[allow(non_camel_case_types)]
@@ -1342,6 +2026,9 @@ fn enumerate_open_file_paths(pid: u32, _fingerprint: Option<u64>) -> Vec<String>
     const PROC_PIDLISTFDS: i32 = 1;
     const PROC_PIDFDVNODEPATHINFO: i32 = 2;
     const PROX_FDTYPE_VNODE: u32 = 1;
+    /// `<sys/fcntl.h>`: the descriptor may read (`fi_openflags` holds the
+    /// file's `fg_flag`, `FFLAGS` of the open flags).
+    const FREAD: u32 = 0x0000_0001;
 
     extern "C" {
         fn proc_pidinfo(
@@ -1409,7 +2096,7 @@ fn enumerate_open_file_paths(pid: u32, _fingerprint: Option<u64>) -> Vec<String>
             .unwrap_or(path_bytes.len());
         let s = String::from_utf8_lossy(&path_bytes[..nul_pos]).to_string();
         if s.starts_with('/') && !s.starts_with("/dev/") && should_keep_open_file_path(&s) {
-            paths.push(s);
+            paths.push((s, vpath.pfi.fi_openflags & FREAD != 0));
         }
     }
     paths
@@ -1437,6 +2124,44 @@ mod handle_table {
     /// [`resolvable`]).
     pub(super) fn grants_writer_access(access: u32) -> bool {
         access & WRITER_ACCESS != 0
+    }
+
+    /// FILE_READ_DATA (FILE_LIST_DIRECTORY on a directory): the right to
+    /// read the file's content through the handle. FILE_GENERIC_READ and
+    /// GENERIC_READ (mapped in the table) carry it.
+    pub(super) const READ_DATA_ACCESS: u32 = 0x0000_0001;
+
+    /// Whether a handle granted `access` may read its file's content. One
+    /// holding only FILE_READ_ATTRIBUTES, FILE_READ_EA, FILE_EXECUTE,
+    /// READ_CONTROL or SYNCHRONIZE may not
+    /// ([`super::OpenFilesRead::without_read`]).
+    pub(super) fn grants_read_data(access: u32) -> bool {
+        access & READ_DATA_ACCESS != 0
+    }
+
+    /// What to do with the duplicate of a handle about to be named, from the
+    /// access granted to the duplicate itself (`DUPLICATE_SAME_ACCESS`: the
+    /// source handle's, now). Not from the table snapshot the handle was
+    /// chosen from: that is up to `FRESH_SCAN_SNAPSHOT_MAX_AGE` (5 s) old,
+    /// and a handle value freed meanwhile is handed out again.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum DuplicateUse {
+        /// Held with a writer's rights now ([`grants_writer_access`]):
+        /// closed at once, never named, as the snapshot would have left it.
+        Close,
+        /// Named; `reads_data`: whether it may read the file's content
+        /// ([`grants_read_data`]). An access that could not be read is no.
+        Name { reads_data: bool },
+    }
+
+    pub(super) fn duplicate_use(granted_access: Option<u32>) -> DuplicateUse {
+        match granted_access {
+            Some(access) if grants_writer_access(access) => DuplicateUse::Close,
+            Some(access) => DuplicateUse::Name {
+                reads_data: grants_read_data(access),
+            },
+            None => DuplicateUse::Name { reads_data: false },
+        }
     }
 
     /// PROCESS_HANDLE_TABLE_ENTRY_INFO (stable NT ABI). Unlike the
@@ -1658,7 +2383,7 @@ mod win_handles {
     //! most `NAME_QUERY_TIMEOUT` ([`naming`]): the query waits behind any
     //! synchronous I/O pending on the file object, without bound.
 
-    use super::handle_table::{self, HandleBuckets, ProcessHandleEntry};
+    use super::handle_table::{self, DuplicateUse, HandleBuckets, ProcessHandleEntry};
     use super::OpenFilesRead;
     use arc_swap::ArcSwapOption;
     use std::ffi::c_void;
@@ -1716,6 +2441,44 @@ mod win_handles {
             len: u32,
             ret_len: *mut u32,
         ) -> NTSTATUS;
+        fn NtQueryObject(
+            handle: HANDLE,
+            class: u32,
+            info: *mut c_void,
+            len: u32,
+            ret_len: *mut u32,
+        ) -> NTSTATUS;
+    }
+
+    /// `ObjectBasicInformation`.
+    const OBJECT_BASIC_INFORMATION_CLASS: u32 = 0;
+
+    /// PUBLIC_OBJECT_BASIC_INFORMATION (stable NT ABI, 56 bytes).
+    #[repr(C)]
+    #[derive(Default)]
+    struct ObjectBasicInformation {
+        attributes: u32,
+        granted_access: u32,
+        handle_count: u32,
+        pointer_count: u32,
+        reserved: [u32; 10],
+    }
+
+    /// The access granted to `handle`, a handle of this process, as the
+    /// object manager holds it now; `None` when the query fails.
+    fn granted_access_of(handle: HANDLE) -> Option<u32> {
+        let mut info = ObjectBasicInformation::default();
+        let mut returned: u32 = 0;
+        let status = unsafe {
+            NtQueryObject(
+                handle,
+                OBJECT_BASIC_INFORMATION_CLASS,
+                (&mut info as *mut ObjectBasicInformation).cast(),
+                std::mem::size_of::<ObjectBasicInformation>() as u32,
+                &mut returned,
+            )
+        };
+        (status == STATUS_SUCCESS).then_some(info.granted_access)
     }
 
     extern "system" {
@@ -1949,7 +2712,7 @@ mod win_handles {
     }
 
     /// Resolve the disk-backed file paths behind `handles` owned by `pid`
-    /// (the handle values of the system-wide snapshot).
+    /// (the handles of the system-wide snapshot).
     pub(super) fn resolve_paths(pid: u32, handles: &[usize]) -> OpenFilesRead {
         let proc_handle = unsafe { OpenProcess(PROCESS_DUP_HANDLE, 0, pid) };
         if proc_handle.is_null() {
@@ -1961,7 +2724,8 @@ mod win_handles {
     }
 
     /// The disk-backed file paths behind `handles`, held by `owner`, which
-    /// `proc_handle` was opened on (with `PROCESS_DUP_HANDLE`).
+    /// `proc_handle` was opened on (with `PROCESS_DUP_HANDLE`), and those of
+    /// them no handle may read (`OpenFilesRead::without_read`).
     fn resolve_with(
         owner: u32,
         proc_handle: HANDLE,
@@ -1969,6 +2733,7 @@ mod win_handles {
     ) -> OpenFilesRead {
         let current = unsafe { GetCurrentProcess() };
         let mut read = OpenFilesRead::default();
+        let mut opened: Vec<(String, bool)> = Vec::new();
         // One budget for the name queries of this read: a process whose file
         // answers each query just inside the timeout costs this, not one
         // timeout per handle.
@@ -1991,6 +2756,17 @@ mod win_handles {
                 continue;
             }
 
+            // What the duplicate may do, from the duplicate: the handle value
+            // may name another object than the snapshot's. The
+            // basic information query does not wait on the file.
+            let reads_data = match handle_table::duplicate_use(granted_access_of(dup)) {
+                DuplicateUse::Close => {
+                    unsafe { CloseHandle(dup) };
+                    continue;
+                }
+                DuplicateUse::Name { reads_data } => reads_data,
+            };
+
             // Only disk-backed files are named: GetFileType answers without
             // waiting on the file object, the name query does not (`naming`).
             if unsafe { GetFileType(dup) } != FILE_TYPE_DISK {
@@ -2007,7 +2783,7 @@ mod win_handles {
             }
             let wait = remaining.min(crate::open_files::NAME_QUERY_TIMEOUT);
             match naming::name_of(owner, dup, wait) {
-                naming::Name::Answered(Some(path)) => read.paths.push(path),
+                naming::Name::Answered(Some(path)) => opened.push((path, reads_data)),
                 naming::Name::Answered(None) => {}
                 naming::Name::Unanswered => read.unanswered += 1,
                 naming::Name::Capped => {
@@ -2016,6 +2792,8 @@ mod win_handles {
                 }
             }
         }
+        read.without_read = super::paths_without_read(&opened);
+        read.paths = opened.into_iter().map(|(path, _)| path).collect();
         read
     }
 
@@ -2395,6 +3173,52 @@ mod win_handles {
             assert!(!names(&paths, &write_path), "{paths:?}");
             drop((read_handle, written));
             let _ = std::fs::remove_dir_all(read_path.parent().unwrap());
+        }
+
+        /// A file this process holds through a handle opened
+        /// with FILE_READ_ATTRIBUTES only is named, and listed as held
+        /// without read (`OpenFilesRead::without_read`); a file it holds for
+        /// reading is not listed there, nor one held both ways. Written for
+        /// Windows; not run on Windows at the time of writing.
+        #[test]
+        fn a_handle_without_read_data_names_its_file_as_held_without_read() {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+            let (read_path, read_handle) = held_sentinel("read-data");
+            let attributes_path = read_path.with_file_name("attributes.txt");
+            std::fs::write(&attributes_path, b"attributes").unwrap();
+            let attributes_only = std::fs::OpenOptions::new()
+                .access_mode(FILE_READ_ATTRIBUTES)
+                .open(&attributes_path)
+                .unwrap();
+            // The read sentinel is also held through an attributes-only
+            // handle: a path held for reading through any handle is read.
+            let second = std::fs::OpenOptions::new()
+                .access_mode(FILE_READ_ATTRIBUTES)
+                .open(&read_path)
+                .unwrap();
+            let me = std::process::id();
+            let TableRead::Read(OpenFilesRead {
+                paths,
+                without_read,
+                ..
+            }) = read_process_table(me, handle_count(me))
+            else {
+                panic!("this process's table is readable");
+            };
+            drop((read_handle, attributes_only, second));
+            let seen = (
+                names(&paths, &attributes_path),
+                names(&without_read, &attributes_path),
+                names(&paths, &read_path),
+                names(&without_read, &read_path),
+            );
+            let _ = std::fs::remove_dir_all(read_path.parent().unwrap());
+            assert_eq!(
+                seen,
+                (true, true, true, false),
+                "{paths:?} {without_read:?}"
+            );
         }
 
         /// A handle value above 0xFFFF is read in full from the process's
@@ -3571,7 +4395,7 @@ fn enumerate_from_shared_snapshot(
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-fn enumerate_open_file_paths(_pid: u32, _fingerprint: Option<u64>) -> Vec<String> {
+fn enumerate_open_file_paths(_pid: u32, _fingerprint: Option<u64>) -> Vec<(String, bool)> {
     Vec::new()
 }
 
@@ -3587,6 +4411,478 @@ mod tests {
 
     fn fresh_cache() -> CustomDashMap<u32, CachedOpenFiles> {
         CustomDashMap::new("open_files_cache_test")
+    }
+
+    /// A path is held without read only when no descriptor
+    /// holds it for reading; each such path once, sorted.
+    #[test]
+    fn a_path_is_held_without_read_only_when_no_descriptor_reads_it() {
+        let opened: Vec<(String, bool)> = [
+            ("/b", false),
+            ("/a", false),
+            ("/c", true),
+            ("/b", false),
+            ("/d", false),
+            ("/d", true),
+        ]
+        .iter()
+        .map(|(path, reads)| (path.to_string(), *reads))
+        .collect();
+        assert_eq!(paths_without_read(&opened), vec!["/a", "/b"]);
+        assert!(paths_without_read(&[]).is_empty());
+        // A reading built from paths alone holds each for reading.
+        assert!(OpenFilesRead::from(vec!["/a".to_string()])
+            .without_read
+            .is_empty());
+    }
+
+    /// This process's own descriptors, read as the live scan
+    /// reads another process's. Every file is named; those held only
+    /// through a descriptor opened `O_PATH` (Linux), write-only or
+    /// `O_EXEC` (macOS, where the open is allowed) are held without read;
+    /// those opened for reading, alone or beside an `O_PATH` descriptor,
+    /// are not. Linux reads the flags of the descriptor's fdinfo record,
+    /// macOS its `FREAD` flag.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    #[serial_test::serial(open_files_os_state)]
+    fn descriptors_not_opened_for_reading_are_held_without_read() {
+        use std::fs::OpenOptions;
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"held").unwrap();
+            path.canonicalize().unwrap()
+        };
+        let read_only = file("read_only");
+        let read_write = file("read_write");
+        let write_only = file("write_only");
+        let mut held = vec![
+            std::fs::File::open(&read_only).unwrap(),
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&read_write)
+                .unwrap(),
+            OpenOptions::new().write(true).open(&write_only).unwrap(),
+        ];
+        let mut unread = vec![write_only];
+        #[cfg(target_os = "linux")]
+        {
+            const O_PATH: i32 = 0o10000000;
+            let path_only = file("path_only");
+            let by_path = |path: &std::path::Path| {
+                OpenOptions::new()
+                    .read(true)
+                    .custom_flags(O_PATH)
+                    .open(path)
+                    .unwrap()
+            };
+            held.push(by_path(&path_only));
+            held.push(by_path(&read_only));
+            unread.push(path_only);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            const O_EXEC: i32 = 0x4000_0000;
+            let exec_only = file("exec_only");
+            std::fs::set_permissions(&exec_only, std::fs::Permissions::from_mode(0o700)).unwrap();
+            match OpenOptions::new()
+                .read(true)
+                .custom_flags(O_EXEC)
+                .open(&exec_only)
+            {
+                Ok(opened) => {
+                    held.push(opened);
+                    unread.push(exec_only);
+                }
+                Err(e) => eprintln!("O_EXEC case not run: {e}"),
+            }
+        }
+        let reading = read_open_files_fresh(std::process::id());
+        drop(held);
+        let text = |path: &std::path::Path| path.to_string_lossy().to_string();
+        for path in [&read_only, &read_write].into_iter().chain(unread.iter()) {
+            assert!(reading.paths.contains(&text(path)), "{path:?} {reading:?}");
+        }
+        for path in &unread {
+            assert!(
+                reading.without_read.contains(&text(path)),
+                "{path:?} {reading:?}"
+            );
+        }
+        for path in [&read_only, &read_write] {
+            assert!(
+                !reading.without_read.contains(&text(path)),
+                "{path:?} {reading:?}"
+            );
+        }
+    }
+
+    /// An fdinfo record gives the flags, the mount and the inode of one
+    /// descriptor; an older kernel's gives fewer. Pure: runs on every
+    /// platform.
+    #[test]
+    fn an_fdinfo_record_gives_a_descriptors_flags_inode_and_mount() {
+        let record = "pos:\t0\nflags:\t0100000\nmnt_id:\t31\nino:\t8952102\n";
+        assert_eq!(
+            parse_fdinfo(record),
+            Some(FdInfo {
+                flags: 0o100000,
+                mnt_id: Some(31),
+                ino: Some(8952102)
+            })
+        );
+        let old = parse_fdinfo("pos:\t0\nflags:\t0100000\nmnt_id:\t31\n").unwrap();
+        assert_eq!((old.mnt_id, old.ino), (Some(31), None));
+        assert!(parse_fdinfo("pos:\t0\nmnt_id:\t31\n").is_none());
+        // O_RDONLY and O_RDWR read; O_WRONLY and O_PATH (whatever its access
+        // bits) do not.
+        assert!(opened_to_read(0o100000) && opened_to_read(0o2));
+        for flags in [0o1, 0o3, 0o10000000, 0o10000002] {
+            assert!(!opened_to_read(flags), "{flags:o}");
+        }
+    }
+
+    /// A descriptor table this process could not list for lack of
+    /// descriptors or memory reads as unmeasured (a partial reading), never
+    /// as a process holding no file. Pure: runs on every platform.
+    #[test]
+    fn an_exhausted_listing_is_unmeasured_not_empty() {
+        for errno in [12, 23, 24] {
+            let reading = reading_of_listing(Err(std::io::Error::from_raw_os_error(errno)));
+            assert!(reading.paths.is_empty(), "{errno}");
+            assert_eq!(reading.unanswered, 1, "{errno}");
+        }
+        // The process gone (ENOENT, ESRCH) or not readable (EACCES): none.
+        for errno in [2, 3, 13] {
+            assert_eq!(
+                reading_of_listing(Err(std::io::Error::from_raw_os_error(errno))),
+                OpenFilesRead::default(),
+                "{errno}"
+            );
+        }
+        let listed = reading_of_listing(Ok(DescriptorListing {
+            opened: vec![("/a".to_string(), false)],
+            ..DescriptorListing::default()
+        }));
+        assert_eq!(listed.unanswered, 0);
+        assert_eq!(listed.without_read, vec!["/a".to_string()]);
+        // Descriptors left undecided mid-listing make the reading partial:
+        // their paths are listed, not held for reading, and counted.
+        let undecided = reading_of_listing(Ok(DescriptorListing {
+            opened: vec![("/a".to_string(), true), ("/b".to_string(), false)],
+            undecided: 2,
+            capped: 1,
+        }));
+        assert_eq!(undecided.unanswered, 2);
+        assert_eq!(undecided.capped, 1);
+        assert_eq!(undecided.paths.len(), 2);
+        assert_eq!(undecided.without_read, vec!["/b".to_string()]);
+    }
+
+    /// A read that is out of time before its first descriptor
+    /// lists nothing and reads partial, never complete and empty.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_read_out_of_time_is_partial() {
+        let reading = read_open_files_fresh_by(std::process::id(), Instant::now());
+        assert!(reading.paths.is_empty(), "{reading:?}");
+        assert_eq!(reading.unanswered, 1);
+    }
+
+    /// The probe agrees with the release of the kernel the tests run on, and
+    /// says it again from its cache.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_kernel_probe_reads_this_kernels_fdinfo() {
+        let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+        let mut numbers = release
+            .trim()
+            .split(|c: char| !c.is_ascii_digit())
+            .filter_map(|part| part.parse::<u32>().ok());
+        let (major, minor) = (numbers.next().unwrap_or(0), numbers.next().unwrap_or(0));
+        let expected = (major, minor) < (5, 14);
+        assert_eq!(kernel_hides_descriptor_inodes(), expected, "{release}");
+        assert_eq!(kernel_hides_descriptor_inodes(), expected, "{release}");
+    }
+
+    /// A process holding more descriptors than
+    /// [`MAX_DESCRIPTORS_PER_PROCESS`] reads partial: the first ones are
+    /// listed, the rest are not, and the read stays well inside its budget.
+    /// Needs `python3` and a hard descriptor limit above the cap.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial_test::serial(open_files_os_state)]
+    fn a_process_past_the_descriptor_cap_reads_partial() {
+        use std::io::BufRead;
+        let dir = tempfile::tempdir().unwrap();
+        let held = dir.path().join("held");
+        std::fs::write(&held, b"held").unwrap();
+        let count = MAX_DESCRIPTORS_PER_PROCESS + 600;
+        let script = format!(
+            "import os, resource, sys\n\
+             soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)\n\
+             want = {count} + 64\n\
+             if hard != resource.RLIM_INFINITY and hard < want:\n    print('low', flush=True); sys.exit(0)\n\
+             resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))\n\
+             fd = os.open(sys.argv[1], os.O_RDONLY)\n\
+             kept = [os.dup(fd) for _ in range({count})]\n\
+             print('ready', flush=True)\n\
+             sys.stdin.read()\n"
+        );
+        let mut holder = match std::process::Command::new("python3")
+            .args(["-c", &script])
+            .arg(&held)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(e) => {
+                eprintln!("descriptor cap case not run: no python3 ({e})");
+                return;
+            }
+        };
+        let mut ready = String::new();
+        std::io::BufReader::new(holder.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        if ready.trim() != "ready" {
+            let _ = holder.kill();
+            let _ = holder.wait();
+            eprintln!("descriptor cap case not run: hard limit below the cap ({ready:?})");
+            return;
+        }
+        let started = Instant::now();
+        let reading =
+            read_open_files_fresh_by(holder.id(), Instant::now() + Duration::from_secs(30));
+        let took = started.elapsed();
+        let _ = holder.kill();
+        let _ = holder.wait();
+        assert!(
+            reading.paths.len() <= MAX_DESCRIPTORS_PER_PROCESS,
+            "{}",
+            reading.paths.len()
+        );
+        assert!(
+            reading.paths.len() > MAX_DESCRIPTORS_PER_PROCESS / 2,
+            "{}",
+            reading.paths.len()
+        );
+        assert_eq!(reading.unanswered, 1, "the rest of the table, once");
+        eprintln!(
+            "descriptor cap: {} paths listed of {} descriptors in {took:?}",
+            reading.paths.len(),
+            count + 4
+        );
+    }
+
+    /// A walk of a path that does not answer (stood in for by a path the test
+    /// resolver sleeps on) costs one [`NAME_QUERY_TIMEOUT`]: the descriptor is
+    /// undecided and listed without read, the read is partial, the next read
+    /// of the same process walks nothing while the walk waits, and the
+    /// thread gives its slot back when the walk returns.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial_test::serial(open_files_os_state)]
+    fn a_walk_that_does_not_answer_costs_one_timeout() {
+        use std::io::BufRead;
+        let dir = tempfile::tempdir().unwrap();
+        let slow = dir.path().join(path_resolution::SLOW_WALK_MARKER_FOR_TESTS);
+        std::fs::write(&slow, b"held").unwrap();
+        let slow = slow.canonicalize().unwrap();
+        let other = dir.path().join("other");
+        std::fs::write(&other, b"held").unwrap();
+        let other = other.canonicalize().unwrap();
+        let script = "import os, sys\n\
+                      a = os.open(sys.argv[1], os.O_RDONLY)\n\
+                      b = os.open(sys.argv[2], os.O_RDONLY)\n\
+                      print('ready', flush=True)\n\
+                      sys.stdin.read()\n";
+        let mut holder = match std::process::Command::new("python3")
+            .args(["-c", script])
+            .arg(&slow)
+            .arg(&other)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(e) => {
+                eprintln!("slow walk case not run: no python3 ({e})");
+                return;
+            }
+        };
+        let mut ready = String::new();
+        std::io::BufReader::new(holder.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        assert_eq!(ready.trim(), "ready");
+        let slow_text = slow.to_string_lossy().to_string();
+        let abandoned_before = name_queries_abandoned_total();
+        let started = Instant::now();
+        let first = read_open_files_fresh(holder.id());
+        let first_took = started.elapsed();
+        let started = Instant::now();
+        let second = read_open_files_fresh(holder.id());
+        let second_took = started.elapsed();
+        let waiting_meanwhile = name_queries_waiting();
+        std::thread::sleep(path_resolution::SLOW_WALK_FOR_TESTS + Duration::from_millis(500));
+        let waiting_after = name_queries_waiting();
+        let _ = holder.kill();
+        let _ = holder.wait();
+        assert!(first.paths.contains(&slow_text), "{first:?}");
+        assert!(first.without_read.contains(&slow_text), "{first:?}");
+        assert!(first.unanswered >= 1, "{first:?}");
+        assert!(first_took >= NAME_QUERY_TIMEOUT, "{first_took:?}");
+        assert!(first_took < NAME_QUERY_TIMEOUT * 2, "{first_took:?}");
+        assert_eq!(name_queries_abandoned_total(), abandoned_before + 1);
+        assert!(second.unanswered >= 1, "{second:?}");
+        assert!(second_took < NAME_QUERY_TIMEOUT / 2, "{second_took:?}");
+        assert!(waiting_meanwhile >= 1);
+        assert_eq!(waiting_after, 0);
+    }
+
+    /// The mode and the file come from one record, whatever the process does
+    /// with the descriptor meanwhile. Needs `python3`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial_test::serial(open_files_os_state)]
+    fn a_descriptor_that_changes_during_a_reading_is_read_as_one_file() {
+        use std::io::BufRead;
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"held").unwrap();
+            path.canonicalize().unwrap()
+        };
+        let target = file("target");
+        let own = file("own");
+        let script = "import os, sys\n\
+                      p = os.open(sys.argv[1], os.O_PATH)\n\
+                      r = os.open(sys.argv[2], os.O_RDONLY)\n\
+                      slot = os.dup(p)\n\
+                      print('ready', flush=True)\n\
+                      while True:\n    os.dup2(p, slot)\n    os.dup2(r, slot)\n";
+        let mut swapper = match std::process::Command::new("python3")
+            .args(["-c", script])
+            .arg(&target)
+            .arg(&own)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(e) => {
+                eprintln!("swap case not run: no python3 ({e})");
+                return;
+            }
+        };
+        let mut ready = String::new();
+        std::io::BufReader::new(swapper.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        assert_eq!(ready.trim(), "ready");
+        let target_text = target.to_string_lossy().to_string();
+        let own_text = own.to_string_lossy().to_string();
+        let (mut named, mut read_target, mut read_own) = (0, 0, 0);
+        for _ in 0..3000 {
+            let reading = read_open_files_fresh(swapper.id());
+            if reading.paths.contains(&target_text) {
+                named += 1;
+                if !reading.without_read.contains(&target_text) {
+                    read_target += 1;
+                }
+            }
+            if reading.paths.contains(&own_text) && !reading.without_read.contains(&own_text) {
+                read_own += 1;
+            }
+        }
+        let _ = swapper.kill();
+        let _ = swapper.wait();
+        assert_eq!(read_target, 0, "of {named} readings naming the target");
+        assert!(named > 0);
+        // The holder's own file, which it does read, still reads.
+        assert!(read_own > 0);
+    }
+
+    /// A path that names another file for its holder than it does here is not
+    /// held for reading, and is counted.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial_test::serial(open_files_os_state)]
+    fn a_path_that_names_another_file_for_its_holder_is_held_without_read() {
+        use std::io::Read;
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, content: &[u8]| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, content).unwrap();
+            path.canonicalize().unwrap()
+        };
+        let target = file("target", b"the host's file");
+        let own = file("own", b"the holder's file");
+        let script = format!(
+            "mount --bind '{}' '{}' && exec sleep 30 < '{}'",
+            own.display(),
+            target.display(),
+            target.display()
+        );
+        let root = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|status| {
+                status
+                    .lines()
+                    .find(|line| line.starts_with("Uid:"))
+                    .map(|line| line.split_whitespace().nth(2) == Some("0"))
+            })
+            .unwrap_or(false);
+        let mut command = std::process::Command::new("unshare");
+        if !root {
+            command.args(["--user", "--map-root-user"]);
+        }
+        let mut holder = match command
+            .args(["--mount", "--propagation", "private", "--", "sh", "-c"])
+            .arg(&script)
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(e) => {
+                eprintln!("bind-mount case not run: no unshare ({e})");
+                return;
+            }
+        };
+        let target_text = target.to_string_lossy().to_string();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let reading = loop {
+            if let Ok(Some(status)) = holder.try_wait() {
+                let mut why = String::new();
+                let _ = holder.stderr.take().unwrap().read_to_string(&mut why);
+                eprintln!(
+                    "bind-mount case not run: the namespace was refused ({status}: {})",
+                    why.trim()
+                );
+                return;
+            }
+            let reading = read_open_files_fresh(holder.id());
+            if reading.paths.contains(&target_text) {
+                break reading;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the holder never opened the path"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let _ = holder.kill();
+        let _ = holder.wait();
+        assert!(
+            reading.without_read.contains(&target_text),
+            "{target_text} held for reading: {reading:?}"
+        );
+        assert_eq!(reading.unanswered, 1, "{reading:?}");
     }
 
     // --- locks-held memo (the Restart Manager read behind locks_held_by) ---
@@ -3714,6 +5010,7 @@ mod tests {
                 paths: vec!["C:\\Users\\u\\a.txt".to_string()],
                 unanswered: 2,
                 capped: 1,
+                without_read: Vec::new(),
             }
         };
         let first = cached_open_files_read_with(&cache, 3, t0, ttl, Some(8), enumerate);
@@ -4729,6 +6026,67 @@ mod tests {
         assert_eq!(
             handle_table::file_handles_to_resolve(&entries, None),
             vec![0x10, 0x20, 0x4_0010]
+        );
+    }
+
+    /// A handle is named whatever its read rights, but only
+    /// one carrying FILE_READ_DATA reads its file's content. One holding
+    /// FILE_READ_ATTRIBUTES alone, FILE_READ_EA, FILE_EXECUTE, READ_CONTROL
+    /// or SYNCHRONIZE does not: its path goes to
+    /// `OpenFilesRead::without_read`.
+    /// The right is the duplicate's, read when it is named, not the
+    /// table snapshot's: a handle value can name another object by then. A
+    /// duplicate held with a writer's rights now is closed unnamed, and an
+    /// access that could not be read reads nothing. Pure: runs on every
+    /// platform (the Windows read itself was not run here).
+    #[test]
+    fn only_a_handle_carrying_read_data_reads_its_file() {
+        use handle_table::DuplicateUse;
+        const FILE: u32 = 42;
+        const FILE_READ_DATA: u32 = 0x0001;
+        const FILE_WRITE_DATA: u32 = 0x0002;
+        const FILE_READ_EA: u32 = 0x0008;
+        const FILE_EXECUTE: u32 = 0x0020;
+        const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+        const READ_CONTROL: u32 = 0x0002_0000;
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        const FILE_GENERIC_READ: u32 = 0x0012_0089;
+        let cases = [
+            (FILE_GENERIC_READ, true),
+            (FILE_READ_DATA | SYNCHRONIZE, true),
+            (FILE_READ_ATTRIBUTES | SYNCHRONIZE, false),
+            (FILE_READ_ATTRIBUTES, false),
+            (FILE_READ_EA | READ_CONTROL, false),
+            (FILE_EXECUTE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, false),
+            (READ_CONTROL | SYNCHRONIZE, false),
+            (0, false),
+        ];
+        for (access, reads) in cases {
+            assert_eq!(handle_table::grants_read_data(access), reads, "{access:#x}");
+            assert_eq!(
+                handle_table::duplicate_use(Some(access)),
+                DuplicateUse::Name { reads_data: reads },
+                "{access:#x}"
+            );
+        }
+        assert_eq!(
+            handle_table::duplicate_use(None),
+            DuplicateUse::Name { reads_data: false }
+        );
+        assert_eq!(
+            handle_table::duplicate_use(Some(FILE_GENERIC_READ | FILE_WRITE_DATA)),
+            DuplicateUse::Close
+        );
+        // The snapshot still chooses which handles are duplicated: every
+        // handle without a writer's rights, whatever its read right then.
+        let entries = [
+            handle_entry(0x10, FILE_GENERIC_READ, FILE),
+            handle_entry(0x18, FILE_READ_ATTRIBUTES, FILE),
+            handle_entry(0x30, FILE_GENERIC_READ | FILE_WRITE_DATA, FILE),
+        ];
+        assert_eq!(
+            handle_table::file_handles_to_resolve(&entries, Some(FILE)),
+            vec![0x10, 0x18]
         );
     }
 

@@ -474,8 +474,8 @@ fn adopt_one(
 }
 
 /// The kernel's creation time of the process holding `pid` now (the file
-/// monitor's tests).
-#[cfg(all(test, target_os = "windows", feature = "fim"))]
+/// monitor's ETW tests, the only callers).
+#[cfg(all(test, target_os = "windows", feature = "fim", feature = "etw"))]
 pub(crate) fn created_of_pid(pid: u32) -> Option<u64> {
     windows_pin::created_of_pid(pid)
 }
@@ -602,7 +602,7 @@ mod windows_pin {
     }
 
     /// The kernel's creation time of the process holding `pid` now.
-    #[cfg(all(test, feature = "fim"))]
+    #[cfg(all(test, feature = "fim", feature = "etw"))]
     pub(super) fn created_of_pid(pid: u32) -> Option<u64> {
         open_pid(pid)?.created()
     }

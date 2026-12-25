@@ -367,9 +367,9 @@ with it only on a rename the session read (`FileAccesses::rename_asked`,
 `FileAccesses::rename_resolved`, see 2026-12-15 below). Which operations
 write and which use an object is
 `etw_fileio_payload::read_operation`: FileIo/Read, QueryInfo and FSControl
-are decoded for it (`FileIoAction::Access`), and a paging write is read like
-any other write (it names no path in the measured sequences, and in the
-record it is an operation of its issuer through the object).
+are decoded for it (`FileIoAction::Access`). A paging write is an operation of
+its issuer through the object, and a write of the file unless the System
+process issued it (since 2.4.0, see 2026-12-22 below).
 
 An open names its file by path. Every other event carries the file's key
 (`FileKey`), which every object of the file shares and a rename keeps: a key
@@ -506,10 +506,41 @@ and lock-dropped events):
 
 | Kind | Source | Payload specifics |
 |---|---|---|
-| `Exec` | Session A, Process/Start | `process_path`; `parent_process_path` from the kernel's current holder of the parent pid when it is no younger than the child, else from the table; `argv_sha256` over the command line (raw argv never enters the ring); `process_start_ms`; `creator_verified` |
-| `Running` | Session A, Process/DCStart | A process already running when the session started: `process_path`, `argv_sha256`, `process_start_ms`; `ppid` and `parent_process_path` only for a verified parent |
+| `Exec` | Session A, Process/Start | `process_path`, the path Windows gives for the image, with `image_verified` (see "The image path" below); `parent_process_path` from the kernel's current holder of the parent pid when it is no younger than the child, else from the table; `argv_sha256` over the command line (raw argv never enters the ring); `process_start_ms`; `creator_verified` |
+| `Running` | Session A, Process/DCStart | A process already running when the session started: `process_path` and `image_verified` as above, `argv_sha256`, `process_start_ms`; `ppid` and `parent_process_path` only for a verified parent |
 | `Exit` | Session A, Process/End | Identity copied out of the process table entry being removed |
 | `TaskAccess` | Session B, PsOpenProcess | `target_pid`, `target_process_path`, `task_access_mode`, `task_access_mask` (the raw `DesiredAccess`), `platform_path_marked` |
+
+**The image path.** Process/Start and Process/DCStart name the image by its bare
+file name. Its path comes from Windows only, in this order:
+
+1. `QueryFullProcessImageNameW` on the process, when the process holding the pid
+   was created as the event was logged (`live_process`: creation time and image
+   through one handle);
+2. the Image/Load record of the image mapped as the process was created
+   (`program_image_for`), when it is already in;
+3. for a start, the Image/Load event still to come: the start waits for it in
+   `etw_start_hold`, and the process events read after it wait behind it, so the
+   ring keeps their order. An event waits until the session vouches for its time
+   (`SESSION_DELIVERY_SLACK_MS`), at most 2 s from its own arrival, and at most
+   4096 events wait; past a bound the event goes as it is.
+
+A path is taken only when it is rooted and its file name is the one the event
+gives. The event's name is in the system's ANSI code page, which has no byte, one
+or two for a character outside ASCII: such a name is compared by its ASCII head
+and tail (`names_started_image`). An event without a name takes the image of a
+program (`.exe`), never a library's (`names_mapped_image`). An image record read
+late still names the process it belongs to, one that has ended included, and the
+writer of a file and the target of an open whose table entry has only a name are
+named by the image mapped before the operation. A held event is stamped with the
+time it is pushed, so that a consumer reading on from the last time it saw finds
+it.
+
+Without a path the event says so (`image_verified: Some(false)`): `process_path`
+is then the path the command line names (`path_named_by_command_line`), else the
+bare name, for a consumer that raises on a location. The process table never holds that path: it
+has the bare name, so file writers, session owners, parents and requesters read
+from the table carry a path only when Windows gave it.
 
 `Fork` and `NetConnect` have no Windows producer. `signing_id`, `team_id`,
 `uid`, `argv_len`, `is_platform_binary` and `runtime_switches` (no environment
@@ -711,10 +742,8 @@ Linux, that decodes MOF `Process_V3` / `Process_V4`: pointer size from
 whose length follows from `SubAuthorityCount`), then `ImageFileName` (ANSI) and
 `CommandLine` (UTF-16LE).
 
-`ImageFileName` is usually a bare `image.exe`, so the full path comes from the
-command line's first token when that token's basename matches the image name
-(`image_path_from_command_line`), or from `QueryFullProcessImageNameW` while the
-process is still alive. The old printable-run heuristics remain as a fallback
+`ImageFileName` is usually a bare `image.exe`; "The image path" above says where
+the full path comes from. The old printable-run heuristics remain as a fallback
 for layouts not yet seen. After the fix the same host reports `exec_with_path` =
 8 of 8 and task-access targets resolve.
 
@@ -1010,11 +1039,9 @@ tables. macOS and Linux feed the same table from their own sensors. See
 
 ### 2026-10-07 -- a bare image name takes its program image path
 
-`Process/Start` names an image by its bare `ImageFileName`. The full path came
-from the command line's first token or from a live kernel query, so a process
-started by bare name (`wmic ...`) and gone before its Start event was handled
-kept `WMIC.exe`: its opens reached the ring under a bare name, with no path
-to say which program it was.
+`Process/Start` names an image by its bare `ImageFileName`. A process gone before
+its Start event was handled could keep `WMIC.exe`: its opens reached the ring
+under a bare name, with no path to say which program it was.
 
 Session A now takes `EVENT_TRACE_FLAG_IMAGE_LOAD`. The first program image
 (`.exe`) mapped into a process is its own, logged as the process is created,
@@ -1219,9 +1246,11 @@ monitor's own probe names the file.
 
 A real write by another process is unchanged: its FileIo/Create or
 FileIo/Write is recorded under the file's name and read by Tier 1 or by the
-deferred lookup. Paging writes do not reach the write table in the measured
-sequences (they go through an object no open names); they are read like any
-other write.
+deferred lookup. Paging writes do not reach the write table in the sequences
+measured on Windows Server 2025 (they go through an object no open names).
+Until 2.4.0 they were read like any other write when an open did name their
+object; since then the System process's are no one's write (2026-12-22
+below).
 
 ### 2026-11-25 -- settled on delivered data; the closer arbitrates
 
@@ -1633,6 +1662,39 @@ ends without a writer leaves the event unmeasured
 (`a_lookup_that_ends_without_a_writer_leaves_the_event_unmeasured`). Not
 measured on a host yet.
 
+### 2026-12-22 -- the System process's paging writes are no one's write
+
+A browser's own store files read "modified by System", as a measured writer.
+On a Windows 10 host, over 2 h 40 min of the file monitor's events
+(2026-12-22, 9,600 events), fourteen modifications of six files of a
+browser's store were credited to System (pid 4), each 0.7 to 2.5 s after the
+browser had created the file. The create is a record of the write table, kept
+30 s, so a nearer record had to name System: the lazy writer, which runs in
+System, writes the file out about a second later, and there its paging write
+goes through the browser's own file object, which an open names. The host
+kept no kernel trace; the reading rests on those times and on the table's
+rules, not on a recorded sequence. On Windows Server 2025 the same write goes
+through an object no open names (2026-11-23 above).
+
+| Change | Where |
+|---|---|
+| A FileIo/Write carries whether it is a paging write (`IoFlags`, `IRP_PAGING_IO`) | `etw_fileio_payload::FileIoAction::Write` |
+| The System process's paging write is not recorded in the write table; the write of the process that dirtied the pages stays the nearest | `etw_fileio_payload::read_operation` |
+| System is not read as holding a file it only operated on through an object another process owns, whether or not a handle is still open | `etw_fileio_payload::PathAccesses::standing` |
+
+Unchanged: a flush in its caller's own context is that process's write; a
+write System makes itself (a kernel component, the SMB server for a remote
+client) is not a paging write and is recorded; a file System opened itself is
+its own. A paging write with no earlier write in the table names nobody, and
+the event is settled on the file's holders and on the process that closed it
+last, or stays unmeasured. The store-writer record
+(`store_writers::record`) still reads System's paging writes as System's:
+that record asks who may have changed a file.
+
+A rename carries the requester's write only when it is the nearest before
+the request, so a file the cache had written out before it was moved had no
+writer under its new name; it now keeps it.
+
 ### 2026-11-29 -- a reported check is taken over on its identity; each removal measured again
 
 A third pass (2026-11-29) reads the creator only from the start record of
@@ -1794,7 +1856,8 @@ has to re-derive that from `EnableFlags`, not as a roadmap.
 - **A write through a mapped view is often not attributed.** Its pages reach
   the file as paging writes through the object the file's section was created
   with, which is the first opener's (or one the file system made without an
-  open) and is no longer in the table once that opener closed it. Measured on
+  open) and is no longer in the table once that opener closed it, and those
+  the System process issues are no one's write in any case. Measured on
   Windows Server 2025: a process that mapped an existing store, wrote its view
   and flushed it (or left the flush to the system) produced no write record,
   and no file monitor event either.

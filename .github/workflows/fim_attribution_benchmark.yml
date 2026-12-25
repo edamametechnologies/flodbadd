@@ -18,16 +18,10 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  EDAMAME_TARGET: ${{ secrets.EDAMAME_TARGET }}
-  EDAMAME_SERVER: ${{ secrets.EDAMAME_SERVER }}
-  EDAMAME_SERVER_PEM: ${{ secrets.EDAMAME_SERVER_PEM }}
-  EDAMAME_SERVER_KEY: ${{ secrets.EDAMAME_SERVER_KEY }}
-  EDAMAME_CA_PEM: ${{ secrets.EDAMAME_CA_PEM }}
-  EDAMAME_CLIENT_PEM: ${{ secrets.EDAMAME_CLIENT_PEM }}
-  EDAMAME_CLIENT_KEY: ${{ secrets.EDAMAME_CLIENT_KEY }}
-  EDAMAME_CLIENT_CA_PEM: ${{ secrets.EDAMAME_CLIENT_CA_PEM }}
-  LAMBDA_SIGNATURE: ${{ secrets.LAMBDA_SIGNATURE }}
   EDAMAME_LOG_LEVEL: debug
+
+permissions:
+  contents: read
 
 jobs:
   benchmark-macos:
@@ -43,11 +37,21 @@ jobs:
           edamame_pin: ${{ secrets.EDAMAME_POSTURE_PIN }}
           edamame_id: ${{ github.run_id }}-fim
           checkout: true
+          persist_credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@nightly
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: nightly
           targets: aarch64-apple-darwin
+
+      # rust-toolchain.toml names the toolchain: install it (components and
+      # targets included) before any other rustup or cargo command. rustup's
+      # implicit install is deprecated (rustup#4836); `rustup show
+      # active-toolchain` installs it on a rustup older than 1.28.
+      - name: Install the pinned Rust toolchain
+        shell: bash
+        run: rustup toolchain install || rustup show active-toolchain
 
       - name: Set Rust toolchain
         shell: bash
@@ -61,10 +65,12 @@ jobs:
         run: brew install protobuf
 
       - name: Install ES provisioning profile
+        env:
+          APPLE_ES_HELPER_PROVISIONING_PROFILE: ${{ secrets.APPLE_ES_HELPER_PROVISIONING_PROFILE }}
         shell: bash
         run: |
           mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
-          echo "${{ secrets.APPLE_ES_HELPER_PROVISIONING_PROFILE }}" | base64 --decode > "$HOME/Library/MobileDevice/Provisioning Profiles/EDAMAME_Helper.provisionprofile"
+          echo "${APPLE_ES_HELPER_PROVISIONING_PROFILE}" | base64 --decode > "$HOME/Library/MobileDevice/Provisioning Profiles/EDAMAME_Helper.provisionprofile"
 
       - name: Build and codesign FIM benchmark with ES entitlement
         shell: bash
@@ -73,7 +79,7 @@ jobs:
           # longer writes test binaries to target/debug/deps (they are under
           # target/debug/build/<package>/<hash>/out/), and a glob on deps
           # found nothing, so the ES run never ran.
-          BENCH_BIN=$(cargo test --features endpointsecurity,fim --test fim_attribution_benchmark_test --no-run --message-format=json \
+          BENCH_BIN=$(cargo test --locked --features endpointsecurity,fim --test fim_attribution_benchmark_test --no-run --message-format=json \
             | jq -r 'select(.reason == "compiler-artifact" and .profile.test and .target.name == "fim_attribution_benchmark_test") | .executable // empty' \
             | tail -1)
           if [ -z "$BENCH_BIN" ] || [ ! -x "$BENCH_BIN" ]; then
@@ -98,6 +104,7 @@ jobs:
       - name: FIM benchmark with Endpoint Security
         id: benchmark_with_es
         shell: bash
+        # soft: judged-elsewhere, 'Fail the job if a check failed (the Slack notify job reports it)' fails the job on its outcome
         continue-on-error: true
         run: |
           echo "Running signed binary: $BENCH_BIN"
@@ -106,6 +113,7 @@ jobs:
       - name: FIM benchmark without Endpoint Security
         id: benchmark_no_es
         shell: bash
+        # soft: judged-elsewhere, 'Fail the job if a check failed (the Slack notify job reports it)' fails the job on its outcome
         continue-on-error: true
         run: |
           make macos_fim_benchmark_no_es 2>&1 | tee fim_benchmark_no_es.log
@@ -128,7 +136,7 @@ jobs:
 
       - name: Upload benchmark artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: fim-benchmark-macos-${{ github.run_id }}
           path: |
@@ -145,7 +153,7 @@ jobs:
     name: Slack alert
     needs: [benchmark-macos]
     if: always() && github.event_name != 'pull_request'
-    uses: edamametechnologies/.github/.github/workflows/slack-notify.yml@main
+    uses: edamametechnologies/.github/.github/workflows/slack-notify.yml@24e8d74517ab68d1b7fc794340da06c92831fe90 # main
     with:
       results: ${{ toJSON(needs) }}
     secrets:

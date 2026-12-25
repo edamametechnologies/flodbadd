@@ -1384,6 +1384,12 @@ impl DeviceInfo {
         !uaa1.is_empty() && !uaa2.is_empty() && uaa1.is_disjoint(&uaa2)
     }
 
+    /// Both records have carried the same burned-in MAC: one NIC, one maker.
+    fn shares_universal_mac(device1: &DeviceInfo, device2: &DeviceInfo) -> bool {
+        !Self::universal_mac_identity_set(device1)
+            .is_disjoint(&Self::universal_mac_identity_set(device2))
+    }
+
     // Check if two devices have characteristics that suggest they shouldn't be merged
     fn has_conflicting_characteristics(device1: &DeviceInfo, device2: &DeviceInfo) -> bool {
         let hostname_match = !device1.hostname.is_empty()
@@ -1394,9 +1400,14 @@ impl DeviceInfo {
             !device.device_vendor.is_empty() && device.device_vendor != "Unknown"
         };
 
+        // The vendor is read from the MAC, so two names for one burned-in MAC
+        // are two spellings of one maker: a record saved by an earlier release
+        // or shared by a peer on another one carries the name its vendor table
+        // had.
         let vendor_conflict = vendor_known(device1)
             && vendor_known(device2)
-            && device1.device_vendor != device2.device_vendor;
+            && device1.device_vendor != device2.device_vendor
+            && !Self::shares_universal_mac(device1, device2);
 
         let mac_conflict = if safe_hostname_match {
             // A specific hostname explains away a MAC that could have rotated
@@ -5489,6 +5500,53 @@ mod tests {
             2,
             "Vendor conflict should block merge even with IPv6 overlap"
         );
+    }
+
+    /// A record saved by an earlier release, or shared by a peer on another
+    /// one, names the vendor as that release's table did.
+    #[test]
+    fn test_a_renamed_vendor_does_not_split_a_device() {
+        let time = Utc.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).unwrap();
+        let burned_in = MacAddr6::new(0x00, 0x18, 0x82, 0x01, 0x02, 0x03);
+        let record = |vendor: &str, mac: MacAddr6, time| {
+            let mut device = DeviceInfo::new(Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 40))));
+            device.device_vendor = vendor.to_string();
+            device.set_mac_address_with_timestamp(mac, vec![], time);
+            device.last_seen = time;
+            device
+        };
+        let saved = record("Example Networks Ltd", burned_in, time);
+        let scanned = record(
+            "Example Holdings Ltd",
+            burned_in,
+            time + chrono::Duration::hours(1),
+        );
+
+        let mut devices = vec![saved.clone()];
+        DeviceInfo::merge_vec(&mut devices, &vec![scanned.clone()]);
+        assert_eq!(devices.len(), 1, "one burned-in MAC, one device");
+        assert_eq!(devices[0].device_vendor, "Example Holdings Ltd");
+
+        let mut devices = vec![saved.clone(), scanned.clone()];
+        DeviceInfo::dedup_vec(&mut devices);
+        assert_eq!(devices.len(), 1);
+
+        // Another NIC at the same address, or a MAC that can rotate, keeps
+        // the conflict.
+        for other in [
+            MacAddr6::new(0x00, 0x18, 0x82, 0x01, 0x02, 0x04),
+            MacAddr6::new(0x02, 0x18, 0x82, 0x01, 0x02, 0x03),
+        ] {
+            let stranger = record("Example Holdings Ltd", other, time);
+            assert!(DeviceInfo::has_conflicting_characteristics(
+                &saved, &stranger
+            ));
+        }
+        let local = MacAddr6::new(0x02, 0x18, 0x82, 0x01, 0x02, 0x03);
+        assert!(DeviceInfo::has_conflicting_characteristics(
+            &record("Example Networks Ltd", local, time),
+            &record("Example Holdings Ltd", local, time),
+        ));
     }
 
     #[test]

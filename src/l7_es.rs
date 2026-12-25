@@ -487,6 +487,908 @@ mod task_access_coalescing_tests {
     }
 }
 
+/// The state of one macOS Endpoint Security client, as the coverage record
+/// reads it ([`client_states`]): beside the [`es_support`] line, the reason
+/// a sensor that never delivered is off, and so what fixes it.
+///
+/// Serialized by name ([`EsClientState::as_str`]) and read by name, so that
+/// a state a newer process sends (the helper's, through the coverage
+/// snapshot) reads as [`EsClientState::Unknown`] and never fails the record
+/// it arrives in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EsClientState {
+    /// macOS older than 13: the client is never created.
+    Unsupported,
+    /// `es_new_client` has not returned yet. Its Full Disk Access preflight
+    /// can take minutes after an install (behind Gatekeeper's assessment of
+    /// a freshly installed binary): not yet is not refused.
+    Pending,
+    /// Subscribed: the client delivers.
+    Running,
+    /// Endpoint Security refused the client, for this reason. A refused
+    /// `es_new_client` is retried (every 5 minutes at most), so the state
+    /// follows the host when the cause is fixed.
+    Refused(EsRefusal),
+    /// Not known: a state a newer process sent, a client whose thread could
+    /// not be started, or a client whose thread left after it ran (a panic:
+    /// [`RunningMark`]). Says nothing either way.
+    Unknown,
+}
+
+/// Why Endpoint Security refused a client: the `es_new_client` result
+/// (`es_new_client_result_t`), or a refusal after the client was created.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EsRefusal {
+    /// `ES_NEW_CLIENT_RESULT_ERR_NOT_PERMITTED`: TCC refused the process, which
+    /// has no Full Disk Access.
+    NotPermitted,
+    /// `ES_NEW_CLIENT_RESULT_ERR_NOT_ENTITLED`: the binary is not signed with
+    /// the `com.apple.developer.endpoint-security.client` entitlement.
+    NotEntitled,
+    /// `ES_NEW_CLIENT_RESULT_ERR_NOT_PRIVILEGED`: the process does not run as
+    /// root.
+    NotPrivileged,
+    /// `ES_NEW_CLIENT_RESULT_ERR_TOO_MANY_CLIENTS`: the system's limit of
+    /// Endpoint Security clients is reached.
+    TooManyClients,
+    /// `ES_NEW_CLIENT_RESULT_ERR_INTERNAL`: an error inside Endpoint Security.
+    Internal,
+    /// Another `es_new_client` result: `ES_NEW_CLIENT_RESULT_ERR_INVALID_ARGUMENT`,
+    /// or a code this build does not know.
+    Other,
+    /// The client was created, but Endpoint Security refused its
+    /// configuration: the event subscription, or for the credential-open
+    /// client the inversion of its path muting or every path it selects
+    /// (`es_mute_path` failed for each). The client is deleted and a new
+    /// one asked for, with the refusals' backoff ([`retry_until_configured`]).
+    Configuration,
+}
+
+impl EsRefusal {
+    /// Whether the refusal is the product's own fault, logged as an error.
+    /// A configuration is refused after `es_new_client` succeeded, so TCC,
+    /// root and the entitlement passed: macOS refused what the product asked
+    /// of it (an event it subscribes to, a path it selects), and every helper
+    /// on that macOS fails the same way. A refusal of `es_new_client` is a
+    /// condition of the host, a warning.
+    #[cfg_attr(
+        not(all(target_os = "macos", feature = "endpointsecurity")),
+        allow(dead_code)
+    )]
+    fn is_product_fault(self) -> bool {
+        matches!(self, EsRefusal::Configuration)
+    }
+}
+
+/// The level a client thread logs a refusal at (`log_refusal`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(all(target_os = "macos", feature = "endpointsecurity")),
+    allow(dead_code)
+)]
+enum RefusalLevel {
+    /// A product fault, the first time ([`EsRefusal::is_product_fault`]):
+    /// one Sentry event, with a constant text.
+    Error,
+    /// A condition of the host, the first time: the user's own log only.
+    Warn,
+    /// A refusal that is not news ([`RefusalLog`]).
+    Debug,
+}
+
+/// How a refusal is logged: only news is logged above `debug!`, a product
+/// fault as an `error!`, a refusal of `es_new_client` as a `warn!`.
+#[cfg_attr(
+    not(all(target_os = "macos", feature = "endpointsecurity")),
+    allow(dead_code)
+)]
+fn refusal_level(reason: EsRefusal, news: bool) -> RefusalLevel {
+    if !news {
+        RefusalLevel::Debug
+    } else if reason.is_product_fault() {
+        RefusalLevel::Error
+    } else {
+        RefusalLevel::Warn
+    }
+}
+
+const ES_CLIENT_STATE_NAMES: &[(EsClientState, &str)] = &[
+    (EsClientState::Unsupported, "unsupported"),
+    (EsClientState::Pending, "pending"),
+    (EsClientState::Running, "running"),
+    (
+        EsClientState::Refused(EsRefusal::NotPermitted),
+        "refused_not_permitted",
+    ),
+    (
+        EsClientState::Refused(EsRefusal::NotEntitled),
+        "refused_not_entitled",
+    ),
+    (
+        EsClientState::Refused(EsRefusal::NotPrivileged),
+        "refused_not_privileged",
+    ),
+    (
+        EsClientState::Refused(EsRefusal::TooManyClients),
+        "refused_too_many_clients",
+    ),
+    (
+        EsClientState::Refused(EsRefusal::Internal),
+        "refused_internal",
+    ),
+    (EsClientState::Refused(EsRefusal::Other), "refused_other"),
+    (
+        EsClientState::Refused(EsRefusal::Configuration),
+        "refused_configuration",
+    ),
+    (EsClientState::Unknown, "unknown"),
+];
+
+impl EsClientState {
+    /// Stable name, for the coverage snapshot and logs.
+    pub fn as_str(self) -> &'static str {
+        ES_CLIENT_STATE_NAMES
+            .iter()
+            .find(|(state, _)| *state == self)
+            .map_or("unknown", |(_, name)| name)
+    }
+
+    /// The state a name stands for; [`EsClientState::Unknown`] for a name
+    /// this build does not know.
+    pub fn from_name(name: &str) -> Self {
+        ES_CLIENT_STATE_NAMES
+            .iter()
+            .find(|(_, known)| *known == name)
+            .map_or(EsClientState::Unknown, |(state, _)| *state)
+    }
+
+    /// The code the client threads store (`0`: no client asked for yet).
+    #[cfg_attr(
+        not(all(target_os = "macos", feature = "endpointsecurity")),
+        allow(dead_code)
+    )]
+    fn code(self) -> u8 {
+        ES_CLIENT_STATE_NAMES
+            .iter()
+            .position(|(state, _)| *state == self)
+            .map_or(u8::MAX, |index| index as u8 + 1)
+    }
+
+    /// The state a stored code stands for; `None` before a client was asked
+    /// for.
+    #[cfg_attr(
+        not(all(target_os = "macos", feature = "endpointsecurity")),
+        allow(dead_code)
+    )]
+    fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => None,
+            code => Some(
+                ES_CLIENT_STATE_NAMES
+                    .get(usize::from(code) - 1)
+                    .map_or(EsClientState::Unknown, |(state, _)| *state),
+            ),
+        }
+    }
+}
+
+impl serde::Serialize for EsClientState {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for EsClientState {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        Ok(EsClientState::from_name(&name))
+    }
+}
+
+/// The two Endpoint Security clients of this process, which feed different
+/// sensors and are refused or admitted separately.
+///
+/// Only a state's NAME is tolerant: a name this build does not know reads as
+/// [`EsClientState::Unknown`]. A state sent as anything but a string, or a
+/// missing client field, fails the whole snapshot it arrives in, on purpose:
+/// that is not this type's shape, so the sender is broken, and a snapshot
+/// that names no client's state is read as unmeasured, never as quiet. Both
+/// fields stay for good; a new client of the process is a new field, which an
+/// older reader ignores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EsClientStates {
+    /// The main client: the process events (fork, exec, exit, the start
+    /// rundown), task-port access, and the file events the file monitor's
+    /// writer attribution reads.
+    pub process_file: EsClientState,
+    /// The cold credential-file open client (`crate::credential_opens`).
+    pub credential_open: EsClientState,
+}
+
+/// The state of this process's Endpoint Security clients, read from two
+/// atomics: cheap enough for any cadence. `None` where no client exists:
+/// another platform, a build without `endpointsecurity`, or before anything
+/// asked for the clients (the capture or the file monitor starts them).
+pub fn client_states() -> Option<EsClientStates> {
+    if let Some(states) = TEST_CLIENT_STATES.with(std::cell::Cell::get) {
+        return Some(states);
+    }
+
+    #[cfg(all(target_os = "macos", feature = "endpointsecurity"))]
+    {
+        macos::client_states()
+    }
+
+    #[cfg(not(all(target_os = "macos", feature = "endpointsecurity")))]
+    {
+        None
+    }
+}
+
+// A test's own client states, read before the clients' (`client_states_for_tests`):
+// a consumer's test reads a state through its own collection path. Per thread,
+// as the process table's, so parallel tests never see each other's; compiled
+// in every build and on every platform, like the other test hooks.
+thread_local! {
+    static TEST_CLIENT_STATES: std::cell::Cell<Option<EsClientStates>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Test hook: until the guard drops, [`client_states`] on this thread reads
+/// `states`, on every platform, instead of the clients' own.
+pub fn client_states_for_tests(states: EsClientStates) -> ClientStatesGuard {
+    TEST_CLIENT_STATES.with(|cell| cell.set(Some(states)));
+    ClientStatesGuard(std::marker::PhantomData)
+}
+
+/// Ends this thread's client states (`client_states_for_tests`):
+///
+/// ```
+/// use flodbadd::l7_es::{client_states, client_states_for_tests, EsClientState, EsClientStates};
+/// let states = EsClientStates {
+///     process_file: EsClientState::Pending,
+///     credential_open: EsClientState::Pending,
+/// };
+/// let guard = client_states_for_tests(states);
+/// assert_eq!(client_states(), Some(states));
+/// drop(guard);
+/// assert_ne!(client_states(), Some(states));
+/// ```
+///
+/// Not `Send`: dropped on another thread, it would clear that thread's
+/// states and leave the setter's.
+///
+/// ```compile_fail
+/// use flodbadd::l7_es::{client_states_for_tests, EsClientState, EsClientStates};
+/// let states = EsClientStates {
+///     process_file: EsClientState::Pending,
+///     credential_open: EsClientState::Pending,
+/// };
+/// let guard = client_states_for_tests(states);
+/// std::thread::spawn(move || drop(guard));
+/// ```
+pub struct ClientStatesGuard(std::marker::PhantomData<*const ()>);
+
+impl Drop for ClientStatesGuard {
+    fn drop(&mut self) {
+        TEST_CLIENT_STATES.with(|cell| cell.set(None));
+    }
+}
+
+/// Whether a client's refusal is news for the log. A refused client is
+/// retried every 5 minutes at most: the first refusal and each change of
+/// reason are news, a repeat is not, and a client that was created and
+/// configured forgets the reason, so a refusal after it is news again.
+#[derive(Debug, Default)]
+#[cfg_attr(
+    not(all(target_os = "macos", feature = "endpointsecurity")),
+    allow(dead_code)
+)]
+struct RefusalLog {
+    last: Option<EsRefusal>,
+}
+
+#[cfg_attr(
+    not(all(target_os = "macos", feature = "endpointsecurity")),
+    allow(dead_code)
+)]
+impl RefusalLog {
+    /// Records the outcome; `true` when it is a refusal to log (at warn, or
+    /// at error for a product fault: [`EsRefusal::is_product_fault`]).
+    fn is_news(&mut self, outcome: Result<(), EsRefusal>) -> bool {
+        match outcome {
+            Ok(()) => {
+                self.last = None;
+                false
+            }
+            Err(refusal) => self.last.replace(refusal) != Some(refusal),
+        }
+    }
+}
+
+/// One refused attempt at a client: the reason, the constant line that names
+/// it in the log, and the error's own words (logged beside the line, never
+/// in an `error!`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    not(all(target_os = "macos", feature = "endpointsecurity")),
+    allow(dead_code)
+)]
+struct Refusal {
+    reason: EsRefusal,
+    cause: &'static str,
+    error: String,
+}
+
+/// The first wait after a refusal, and the longest: the wait doubles from
+/// the one to the other.
+#[cfg_attr(
+    not(all(target_os = "macos", feature = "endpointsecurity")),
+    allow(dead_code)
+)]
+const RETRY_FIRST: std::time::Duration = std::time::Duration::from_secs(10);
+#[cfg_attr(
+    not(all(target_os = "macos", feature = "endpointsecurity")),
+    allow(dead_code)
+)]
+const RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// The retry loop of a client thread, apart from Endpoint Security so that a
+/// test drives it. `create` asks for a client (`es_new_client`), `configure`
+/// subscribes it and selects its paths. A refusal of either is retried
+/// after `pause`, the wait doubling from [`RETRY_FIRST`] to [`RETRY_MAX`]; a
+/// client whose configuration was refused is dropped first (which deletes
+/// it, `es_delete_client`), and the next attempt asks for a new one. `store`
+/// takes each refusal's state, `report` each refusal with whether it is news
+/// ([`RefusalLog`]) and the wait before the next attempt. Returns the
+/// configured client.
+#[cfg_attr(
+    not(all(target_os = "macos", feature = "endpointsecurity")),
+    allow(dead_code)
+)]
+fn retry_until_configured<C>(
+    mut create: impl FnMut() -> Result<C, Refusal>,
+    mut configure: impl FnMut(&mut C) -> Result<(), Refusal>,
+    mut store: impl FnMut(EsClientState),
+    mut report: impl FnMut(&Refusal, bool, std::time::Duration),
+    mut pause: impl FnMut(std::time::Duration),
+) -> C {
+    let mut wait = RETRY_FIRST;
+    let mut logged = RefusalLog::default();
+    loop {
+        let refusal = match create() {
+            Err(refusal) => refusal,
+            Ok(mut client) => match configure(&mut client) {
+                Ok(()) => {
+                    logged.is_news(Ok(()));
+                    return client;
+                }
+                Err(refusal) => {
+                    drop(client);
+                    refusal
+                }
+            },
+        };
+        store(EsClientState::Refused(refusal.reason));
+        let news = logged.is_news(Err(refusal.reason));
+        report(&refusal, news, wait);
+        pause(wait);
+        wait = (wait * 2).min(RETRY_MAX);
+    }
+}
+
+/// What the credential-open client's configuration asks of Endpoint
+/// Security (`es_invert_muting`, `es_mute_path`, `es_subscribe`), apart from
+/// it so that a test drives [`credential_open_configure`] with a fake
+/// client. An error is the call's own words.
+#[cfg_attr(
+    not(all(target_os = "macos", feature = "endpointsecurity")),
+    allow(dead_code)
+)]
+trait CredentialOpenSelection {
+    /// Inverts target-path muting: only the muted paths are delivered.
+    fn invert_path_muting(&mut self) -> Result<(), String>;
+    /// Selects the opens under `prefix` (a target-path prefix mute).
+    fn select_prefix(&mut self, prefix: &str) -> Result<(), String>;
+    /// Subscribes to `NOTIFY_OPEN`.
+    fn subscribe_opens(&mut self) -> Result<(), String>;
+}
+
+/// The credential-open client's `configure` for [`retry_until_configured`].
+/// The paths are read again at every attempt (`prefixes`): a client that
+/// waits days for Full Disk Access is configured with the homes and the
+/// cold catalog of the attempt that succeeds, not of the thread's start. An
+/// attempt that reads no path keeps the last list (`last`, first the list
+/// the thread started with; the thread does not ask for a client without
+/// one). `selected` takes the number of paths the last attempt selected.
+/// With no path selected the inverted client would deliver nothing, so that
+/// attempt is a refused configuration, never a subscription.
+#[cfg_attr(
+    not(all(target_os = "macos", feature = "endpointsecurity")),
+    allow(dead_code)
+)]
+fn credential_open_configure<'a, C: CredentialOpenSelection>(
+    mut prefixes: impl FnMut() -> Vec<String> + 'a,
+    mut last: Vec<String>,
+    selected: &'a mut usize,
+) -> impl FnMut(&mut C) -> Result<(), Refusal> + 'a {
+    let refused = |cause: &'static str, error: String| Refusal {
+        reason: EsRefusal::Configuration,
+        cause,
+        error,
+    };
+    move |client: &mut C| {
+        let read = prefixes();
+        if !read.is_empty() {
+            last = read;
+        }
+        client.invert_path_muting().map_err(|error| {
+            refused("ES credential-open client: muting inversion refused", error)
+        })?;
+        *selected = 0;
+        for prefix in &last {
+            match client.select_prefix(prefix) {
+                Ok(()) => *selected += 1,
+                Err(error) => {
+                    tracing::debug!("ES credential-open: mute_path {} failed: {}", prefix, error)
+                }
+            }
+        }
+        if *selected == 0 {
+            return Err(refused(
+                "ES credential-open client: no credential path could be selected",
+                format!("{} path(s) refused", last.len()),
+            ));
+        }
+        client.subscribe_opens().map_err(|error| {
+            refused(
+                "ES credential-open subscribe refused: credential opens stay unrecorded until a retry succeeds",
+                error,
+            )
+        })
+    }
+}
+
+/// A client thread's `running` state: stored when the client subscribed,
+/// and turned [`EsClientState::Unknown`] when the thread leaves it, by a
+/// return or a panic. A client thread that ran parks for good, so only a
+/// panic gets there; the record then reads the sensor by its counts again
+/// instead of naming a dead client running. Only `running` is turned: a
+/// state another write stored meanwhile stays.
+#[cfg_attr(
+    not(all(target_os = "macos", feature = "endpointsecurity")),
+    allow(dead_code)
+)]
+struct RunningMark(&'static std::sync::atomic::AtomicU8);
+
+#[cfg_attr(
+    not(all(target_os = "macos", feature = "endpointsecurity")),
+    allow(dead_code)
+)]
+impl RunningMark {
+    fn set(client: &'static std::sync::atomic::AtomicU8) -> Self {
+        client.store(
+            EsClientState::Running.code(),
+            std::sync::atomic::Ordering::Release,
+        );
+        RunningMark(client)
+    }
+}
+
+impl Drop for RunningMark {
+    fn drop(&mut self) {
+        let _ = self.0.compare_exchange(
+            EsClientState::Running.code(),
+            EsClientState::Unknown.code(),
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        );
+    }
+}
+
+#[cfg(test)]
+mod client_state_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    #[test]
+    fn a_refusal_is_logged_once_per_reason() {
+        let mut log = RefusalLog::default();
+        assert!(
+            log.is_news(Err(EsRefusal::NotPermitted)),
+            "the first refusal"
+        );
+        assert!(
+            !log.is_news(Err(EsRefusal::NotPermitted)),
+            "the same reason again"
+        );
+        assert!(log.is_news(Err(EsRefusal::TooManyClients)), "a new reason");
+        assert!(
+            log.is_news(Err(EsRefusal::NotPermitted)),
+            "the earlier reason again, after another"
+        );
+        assert!(!log.is_news(Ok(())), "a created client logs no refusal");
+        assert!(
+            log.is_news(Err(EsRefusal::NotPermitted)),
+            "a refusal after a created client"
+        );
+    }
+
+    /// A refused client is asked for again after the wait; a client whose
+    /// configuration was refused is dropped (deleted) before the next one is
+    /// asked for. Each refusal's state is stored and reported once per
+    /// reason, the wait doubling to its cap.
+    #[test]
+    fn a_refused_configuration_deletes_the_client_and_asks_for_a_new_one() {
+        use std::cell::RefCell;
+        struct Fake<'a> {
+            id: u32,
+            log: &'a RefCell<Vec<String>>,
+        }
+        impl Drop for Fake<'_> {
+            fn drop(&mut self) {
+                self.log.borrow_mut().push(format!("drop {}", self.id));
+            }
+        }
+        let refusal = |reason| Refusal {
+            reason,
+            cause: "test",
+            error: String::new(),
+        };
+        let log = RefCell::new(Vec::<String>::new());
+        let mut creates = [
+            Err(EsRefusal::NotPermitted),
+            Err(EsRefusal::NotPermitted),
+            Ok(1),
+            Ok(2),
+        ]
+        .into_iter();
+        let mut configures = [false, true].into_iter();
+        let mut states = Vec::new();
+        let mut reports = Vec::new();
+        let client = retry_until_configured(
+            || match creates.next().unwrap() {
+                Ok(id) => {
+                    log.borrow_mut().push(format!("create {id}"));
+                    Ok(Fake { id, log: &log })
+                }
+                Err(reason) => {
+                    log.borrow_mut().push("refused".to_string());
+                    Err(refusal(reason))
+                }
+            },
+            |client: &mut Fake<'_>| {
+                log.borrow_mut().push(format!("configure {}", client.id));
+                if configures.next().unwrap() {
+                    Ok(())
+                } else {
+                    Err(refusal(EsRefusal::Configuration))
+                }
+            },
+            |state| states.push(state),
+            |refused, news, wait| reports.push((refused.reason, news, wait.as_secs())),
+            |wait| log.borrow_mut().push(format!("pause {}", wait.as_secs())),
+        );
+        assert_eq!(client.id, 2);
+        assert_eq!(
+            states,
+            [
+                EsClientState::Refused(EsRefusal::NotPermitted),
+                EsClientState::Refused(EsRefusal::NotPermitted),
+                EsClientState::Refused(EsRefusal::Configuration),
+            ]
+        );
+        assert_eq!(
+            reports,
+            [
+                (EsRefusal::NotPermitted, true, 10),
+                (EsRefusal::NotPermitted, false, 20),
+                (EsRefusal::Configuration, true, 40),
+            ]
+        );
+        assert_eq!(
+            *log.borrow(),
+            [
+                "refused",
+                "pause 10",
+                "refused",
+                "pause 20",
+                "create 1",
+                "configure 1",
+                "drop 1",
+                "pause 40",
+                "create 2",
+                "configure 2",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_wait_between_attempts_doubles_to_five_minutes() {
+        let mut left = 7;
+        let mut waits = Vec::new();
+        retry_until_configured(
+            || {
+                if left == 0 {
+                    return Ok(());
+                }
+                left -= 1;
+                Err(Refusal {
+                    reason: EsRefusal::Configuration,
+                    cause: "test",
+                    error: String::new(),
+                })
+            },
+            |_: &mut ()| Ok(()),
+            |_| {},
+            |_, _, _| {},
+            |wait| waits.push(wait.as_secs()),
+        );
+        assert_eq!(waits, [10, 20, 40, 80, 160, 300, 300]);
+    }
+
+    /// The credential-open client reads its paths at each attempt: a home
+    /// created while it waited for Full Disk Access, or a published catalog,
+    /// is selected by the attempt that succeeds. An attempt that reads no
+    /// path keeps the last list; a client that could select none is refused
+    /// and never subscribed.
+    #[test]
+    fn each_configuration_attempt_reads_the_credential_paths_again() {
+        use std::cell::RefCell;
+        struct Fake<'a> {
+            id: u32,
+            log: &'a RefCell<Vec<String>>,
+            selects: bool,
+            subscribes: bool,
+        }
+        impl CredentialOpenSelection for Fake<'_> {
+            fn invert_path_muting(&mut self) -> Result<(), String> {
+                self.log.borrow_mut().push(format!("invert {}", self.id));
+                Ok(())
+            }
+            fn select_prefix(&mut self, prefix: &str) -> Result<(), String> {
+                self.log
+                    .borrow_mut()
+                    .push(format!("select {} {prefix}", self.id));
+                if self.selects {
+                    Ok(())
+                } else {
+                    Err("refused".to_string())
+                }
+            }
+            fn subscribe_opens(&mut self) -> Result<(), String> {
+                self.log.borrow_mut().push(format!("subscribe {}", self.id));
+                if self.subscribes {
+                    Ok(())
+                } else {
+                    Err("refused".to_string())
+                }
+            }
+        }
+        let a = "/Users/a/.ssh/".to_string();
+        let b = "/Users/b/.ssh/".to_string();
+        let log = RefCell::new(Vec::<String>::new());
+        let mut reads = [vec![a.clone()], vec![], vec![a.clone(), b.clone()]].into_iter();
+        let mut ids = 0;
+        let mut selected = 0;
+        let mut states = Vec::new();
+        let client = retry_until_configured(
+            || {
+                ids += 1;
+                Ok(Fake {
+                    id: ids,
+                    log: &log,
+                    selects: true,
+                    subscribes: ids == 3,
+                })
+            },
+            credential_open_configure(|| reads.next().unwrap(), vec![a.clone()], &mut selected),
+            |state| states.push(state),
+            |_, _, _| {},
+            |_| {},
+        );
+        assert_eq!(client.id, 3);
+        assert_eq!(selected, 2);
+        assert_eq!(
+            states,
+            [EsClientState::Refused(EsRefusal::Configuration); 2]
+        );
+        assert_eq!(
+            *log.borrow(),
+            [
+                "invert 1",
+                "select 1 /Users/a/.ssh/",
+                "subscribe 1",
+                "invert 2",
+                "select 2 /Users/a/.ssh/",
+                "subscribe 2",
+                "invert 3",
+                "select 3 /Users/a/.ssh/",
+                "select 3 /Users/b/.ssh/",
+                "subscribe 3",
+            ]
+        );
+
+        log.borrow_mut().clear();
+        let mut none = 0;
+        let mut refusing = Fake {
+            id: 4,
+            log: &log,
+            selects: false,
+            subscribes: true,
+        };
+        let refusal = credential_open_configure(|| vec![a.clone()], vec![a.clone()], &mut none)(
+            &mut refusing,
+        )
+        .unwrap_err();
+        assert_eq!(refusal.reason, EsRefusal::Configuration);
+        assert_eq!(
+            refusal.cause,
+            "ES credential-open client: no credential path could be selected"
+        );
+        assert_eq!(*log.borrow(), ["invert 4", "select 4 /Users/a/.ssh/"]);
+        assert_eq!(none, 0);
+    }
+
+    /// Only a refused configuration is the product's fault (an error); a
+    /// refused `es_new_client` is a condition of the host (a warning). A
+    /// repeat of either is not news (debug).
+    #[test]
+    fn only_a_refused_configuration_is_a_product_fault() {
+        for refusal in [
+            EsRefusal::NotPermitted,
+            EsRefusal::NotEntitled,
+            EsRefusal::NotPrivileged,
+            EsRefusal::TooManyClients,
+            EsRefusal::Internal,
+            EsRefusal::Other,
+        ] {
+            assert!(!refusal.is_product_fault(), "{refusal:?}");
+            assert_eq!(refusal_level(refusal, true), RefusalLevel::Warn);
+            assert_eq!(refusal_level(refusal, false), RefusalLevel::Debug);
+        }
+        assert!(EsRefusal::Configuration.is_product_fault());
+        assert_eq!(
+            refusal_level(EsRefusal::Configuration, true),
+            RefusalLevel::Error
+        );
+        assert_eq!(
+            refusal_level(EsRefusal::Configuration, false),
+            RefusalLevel::Debug
+        );
+    }
+
+    #[test]
+    fn a_client_thread_that_leaves_after_it_ran_is_no_longer_running() {
+        static CLIENT: AtomicU8 = AtomicU8::new(0);
+        let read = || EsClientState::from_code(CLIENT.load(Ordering::Acquire));
+
+        let mark = RunningMark::set(&CLIENT);
+        assert_eq!(read(), Some(EsClientState::Running));
+        drop(mark);
+        assert_eq!(read(), Some(EsClientState::Unknown), "a return");
+
+        let unwound = std::panic::catch_unwind(|| {
+            let _mark = RunningMark::set(&CLIENT);
+            assert_eq!(read(), Some(EsClientState::Running));
+            panic!("the client thread panics");
+        });
+        assert!(unwound.is_err());
+        assert_eq!(read(), Some(EsClientState::Unknown), "a panic");
+
+        // A state another write stored meanwhile stays.
+        let mark = RunningMark::set(&CLIENT);
+        CLIENT.store(
+            EsClientState::Refused(EsRefusal::Internal).code(),
+            Ordering::Release,
+        );
+        drop(mark);
+        assert_eq!(read(), Some(EsClientState::Refused(EsRefusal::Internal)));
+    }
+
+    #[test]
+    fn a_test_reads_the_states_it_set_on_its_own_thread() {
+        // A pair no process holds: an unsupported macOS stops both clients.
+        let states = EsClientStates {
+            process_file: EsClientState::Running,
+            credential_open: EsClientState::Unsupported,
+        };
+        let guard = client_states_for_tests(states);
+        assert_eq!(client_states(), Some(states));
+        std::thread::spawn(move || assert_ne!(client_states(), Some(states)))
+            .join()
+            .unwrap();
+        drop(guard);
+        assert_ne!(client_states(), Some(states));
+    }
+
+    /// Only a state's name is tolerant: another JSON type or a missing
+    /// client fails the snapshot.
+    #[test]
+    fn a_state_that_is_no_name_or_a_missing_client_fails_the_states() {
+        assert!(serde_json::from_value::<EsClientStates>(serde_json::json!({
+            "process_file": 3,
+            "credential_open": "running",
+        }))
+        .is_err());
+        assert!(serde_json::from_value::<EsClientStates>(serde_json::json!({
+            "process_file": "running",
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn every_state_has_a_distinct_name_and_code_that_read_back() {
+        let mut names = std::collections::HashSet::new();
+        for (state, name) in ES_CLIENT_STATE_NAMES {
+            assert!(names.insert(*name), "duplicate name {name}");
+            assert_eq!(state.as_str(), *name);
+            assert_eq!(EsClientState::from_name(name), *state);
+            assert_ne!(state.code(), 0, "0 is no client asked for");
+            assert_eq!(EsClientState::from_code(state.code()), Some(*state));
+        }
+        assert_eq!(EsClientState::from_code(0), None);
+    }
+
+    /// A state a newer process sends reads as unknown, and never fails the
+    /// snapshot it arrives in.
+    #[test]
+    fn a_state_from_a_newer_process_reads_as_unknown() {
+        let states: EsClientStates = serde_json::from_value(serde_json::json!({
+            "process_file": "refused_not_permitted",
+            "credential_open": "refused_by_a_later_reason",
+        }))
+        .unwrap();
+        assert_eq!(
+            states.process_file,
+            EsClientState::Refused(EsRefusal::NotPermitted)
+        );
+        assert_eq!(states.credential_open, EsClientState::Unknown);
+        assert_eq!(
+            serde_json::to_value(states).unwrap(),
+            serde_json::json!({
+                "process_file": "refused_not_permitted",
+                "credential_open": "unknown",
+            })
+        );
+    }
+
+    /// Each `es_new_client` result code names its refusal, through the
+    /// crate's own reading of the code (`es_new_client_result_t::ok`).
+    #[test]
+    #[cfg(all(target_os = "macos", feature = "endpointsecurity"))]
+    fn each_new_client_result_names_its_refusal() {
+        use endpoint_sec::sys::es_new_client_result_t as Code;
+        for (code, refusal) in [
+            (
+                Code::ES_NEW_CLIENT_RESULT_ERR_NOT_PERMITTED,
+                EsRefusal::NotPermitted,
+            ),
+            (
+                Code::ES_NEW_CLIENT_RESULT_ERR_NOT_ENTITLED,
+                EsRefusal::NotEntitled,
+            ),
+            (
+                Code::ES_NEW_CLIENT_RESULT_ERR_NOT_PRIVILEGED,
+                EsRefusal::NotPrivileged,
+            ),
+            (
+                Code::ES_NEW_CLIENT_RESULT_ERR_TOO_MANY_CLIENTS,
+                EsRefusal::TooManyClients,
+            ),
+            (Code::ES_NEW_CLIENT_RESULT_ERR_INTERNAL, EsRefusal::Internal),
+            (
+                Code::ES_NEW_CLIENT_RESULT_ERR_INVALID_ARGUMENT,
+                EsRefusal::Other,
+            ),
+            (Code(99), EsRefusal::Other),
+        ] {
+            let error = code.ok().expect_err("a refusal code");
+            assert_eq!(super::macos::refusal_of(error), refusal, "{code:?}");
+        }
+    }
+}
+
 #[cfg(all(target_os = "macos", feature = "endpointsecurity"))]
 mod macos {
     use super::es_lineage::{self, extract_process_name, ExecKernelFacts, KnownProcess};
@@ -498,13 +1400,97 @@ mod macos {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
     use std::panic::AssertUnwindSafe;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
     use std::sync::Arc;
     use std::time::Instant;
     use tracing::{debug, error, warn};
     use undeadlock::{CustomMutex, CustomMutexExt};
 
     use crate::process_events as proc_events;
+
+    /// The clients' states ([`super::client_states`]), as
+    /// [`EsClientState::code`]s: `0` until `FlodbaddL7Es::init` asks for the
+    /// clients.
+    static PROCESS_FILE_CLIENT: AtomicU8 = AtomicU8::new(0);
+    static CREDENTIAL_OPEN_CLIENT: AtomicU8 = AtomicU8::new(0);
+
+    fn set_state(client: &AtomicU8, state: EsClientState) {
+        client.store(state.code(), Ordering::Release);
+    }
+
+    pub(super) fn client_states() -> Option<EsClientStates> {
+        let process_file = EsClientState::from_code(PROCESS_FILE_CLIENT.load(Ordering::Acquire))?;
+        let credential_open =
+            EsClientState::from_code(CREDENTIAL_OPEN_CLIENT.load(Ordering::Acquire))
+                .unwrap_or(EsClientState::Unknown);
+        Some(EsClientStates {
+            process_file,
+            credential_open,
+        })
+    }
+
+    /// The refusal an `es_new_client` result stands for.
+    pub(super) fn refusal_of(error: endpoint_sec::sys::NewClientError) -> EsRefusal {
+        use endpoint_sec::sys::NewClientError;
+        match error {
+            NewClientError::NotPermitted => EsRefusal::NotPermitted,
+            NewClientError::NotEntitled => EsRefusal::NotEntitled,
+            NewClientError::NotPrivileged => EsRefusal::NotPrivileged,
+            NewClientError::TooManyClients => EsRefusal::TooManyClients,
+            NewClientError::Internal => EsRefusal::Internal,
+            NewClientError::InvalidArgument
+            | NewClientError::Unknown(_)
+            | NewClientError::ApiUnavailable => EsRefusal::Other,
+        }
+    }
+
+    /// Logs a refusal the retry loop reports: news once per reason, a
+    /// product fault (a refused configuration) at `error!` with its constant
+    /// line and the error at debug, a condition of the host (a refused
+    /// `es_new_client`) at `warn!` (the Error Reports rule).
+    fn log_refusal(refusal: &Refusal, news: bool, wait: std::time::Duration) {
+        match refusal_level(refusal.reason, news) {
+            RefusalLevel::Debug => debug!(
+                "{} again ({}); retrying in {}s",
+                refusal.cause,
+                refusal.error,
+                wait.as_secs()
+            ),
+            RefusalLevel::Error => {
+                error!("{}", refusal.cause);
+                debug!("{}: {}", refusal.cause, refusal.error);
+            }
+            RefusalLevel::Warn => warn!(
+                "{}: {}; retrying every {}s up to 5 min",
+                refusal.cause,
+                refusal.error,
+                wait.as_secs()
+            ),
+        }
+    }
+
+    impl CredentialOpenSelection for Client<'_> {
+        fn invert_path_muting(&mut self) -> Result<(), String> {
+            use endpoint_sec::sys::es_mute_inversion_type_t;
+            self.invert_muting(es_mute_inversion_type_t::ES_MUTE_INVERSION_TYPE_TARGET_PATH)
+                .map_err(|e| format!("{:?}", e))
+        }
+
+        fn select_prefix(&mut self, prefix: &str) -> Result<(), String> {
+            use endpoint_sec::sys::es_mute_path_type_t;
+            self.mute_path(
+                OsStr::new(prefix),
+                es_mute_path_type_t::ES_MUTE_PATH_TYPE_TARGET_PREFIX,
+            )
+            .map_err(|e| format!("{:?}", e))
+        }
+
+        fn subscribe_opens(&mut self) -> Result<(), String> {
+            use endpoint_sec::sys::es_event_type_t;
+            self.subscribe(&[es_event_type_t::ES_EVENT_TYPE_NOTIFY_OPEN])
+                .map_err(|e| format!("{:?}", e))
+        }
+    }
 
     /// One `TaskAccess` event per (requester, target, mode) per window
     /// (`task_access_repeats`): the repeats a process monitor produces every
@@ -815,6 +1801,8 @@ mod macos {
                         major, minor
                     );
                     warn!("ES disabled: {}", msg);
+                    set_state(&PROCESS_FILE_CLIENT, EsClientState::Unsupported);
+                    set_state(&CREDENTIAL_OPEN_CLIENT, EsClientState::Unsupported);
                     return Self {
                         process_table: Arc::new(DashMap::new()),
                         file_attribution_table: Arc::new(DashMap::new()),
@@ -845,6 +1833,10 @@ mod macos {
                 Arc::new(arc_swap::ArcSwapOption::empty());
             let last_error_for_thread = Arc::clone(&last_error);
 
+            // Before the threads start: a thread's own state is never
+            // overwritten by this one.
+            set_state(&PROCESS_FILE_CLIENT, EsClientState::Pending);
+            set_state(&CREDENTIAL_OPEN_CLIENT, EsClientState::Pending);
             if let Err(e) = std::thread::Builder::new()
                 .name("es-client".into())
                 .spawn(move || {
@@ -859,12 +1851,14 @@ mod macos {
                 })
             {
                 error!("Failed to spawn ES client thread: {}", e);
+                set_state(&PROCESS_FILE_CLIENT, EsClientState::Unknown);
             }
             if let Err(e) = std::thread::Builder::new()
                 .name("es-credential-open".into())
                 .spawn(Self::run_credential_open_client)
             {
                 error!("Failed to spawn ES credential-open client thread: {}", e);
+                set_state(&CREDENTIAL_OPEN_CLIENT, EsClientState::Unknown);
             }
 
             // Give the ES thread a moment to start and report status
@@ -1169,10 +2163,10 @@ mod macos {
             // stream with the rundown after it: the mark is withheld until
             // then (`process_events::rundown_finished` below).
             crate::process_events::rundown_started();
-            let mut backoff = std::time::Duration::from_secs(10);
             // A refused client (no Full Disk Access yet, say) is retried:
-            // the operator may grant it while the daemon runs.
-            let mut client = loop {
+            // the operator may grant it while the daemon runs. So is a
+            // refused configuration (`retry_until_configured`).
+            let create = || {
                 let table_for_handler = AssertUnwindSafe(Arc::clone(&table));
                 let file_table_for_handler = AssertUnwindSafe(Arc::clone(&file_table));
                 let file_counter_for_handler = AssertUnwindSafe(Arc::clone(&file_counter));
@@ -1909,24 +2903,14 @@ mod macos {
 
                 // A new client numbers its messages from its own start.
                 LAST_GLOBAL_SEQ.store(u64::MAX, Ordering::Relaxed);
-                match Client::new(handler) {
-                    Ok(client) => break client,
-                    Err(e) => {
-                        let first = last_error.load().is_none();
-                        last_error.store(Some(Arc::new(format!("{:?}", e))));
-                        if first {
-                            warn!(
-                            "ES client creation failed: {:?} (needs the entitlement, root and Full Disk Access); retrying every {}s up to 5 min",
-                            e,
-                            backoff.as_secs()
-                        );
-                        } else {
-                            debug!("ES client creation failed again: {:?}", e);
-                        }
-                        std::thread::sleep(backoff);
-                        backoff = (backoff * 2).min(std::time::Duration::from_secs(300));
+                Client::new(handler).map_err(|e| {
+                    last_error.store(Some(Arc::new(format!("{:?}", e))));
+                    Refusal {
+                        reason: refusal_of(e),
+                        cause: "ES client creation failed (needs the entitlement, root and Full Disk Access)",
+                        error: format!("{:?}", e),
                     }
-                }
+                })
             };
 
             use endpoint_sec::sys::es_event_type_t;
@@ -1950,11 +2934,23 @@ mod macos {
                 es_event_type_t::ES_EVENT_TYPE_NOTIFY_RENAME,
                 es_event_type_t::ES_EVENT_TYPE_NOTIFY_UNLINK,
             ];
-            if let Err(e) = client.subscribe(&events) {
-                last_error.store(Some(Arc::new(format!("subscribe: {:?}", e))));
-                error!("ES subscribe failed: {:?}", e);
-                return;
-            }
+            let configure = |client: &mut Client<'_>| {
+                client.subscribe(&events).map_err(|e| {
+                    last_error.store(Some(Arc::new(format!("subscribe: {:?}", e))));
+                    Refusal {
+                        reason: EsRefusal::Configuration,
+                        cause: "ES subscribe refused: process and file events stay off until a retry succeeds",
+                        error: format!("{:?}", e),
+                    }
+                })
+            };
+            let mut client = retry_until_configured(
+                create,
+                configure,
+                |state| set_state(&PROCESS_FILE_CLIENT, state),
+                |refusal, news, wait| log_refusal(refusal, news, wait),
+                std::thread::sleep,
+            );
 
             // The operations that change a file's content or names without
             // a write, for the store-writer record: asked for while stores
@@ -1973,6 +2969,8 @@ mod macos {
 
             last_error.store(None);
             available.store(true, Ordering::Release);
+            // Held while the thread parks below: only a panic drops it.
+            let _running = RunningMark::set(&PROCESS_FILE_CLIENT);
             info!(
                 "ES client subscribed to FORK/EXEC/EXIT + GET_TASK(_READ) + CREATE/WRITE/CLOSE/RENAME/UNLINK"
             );
@@ -2050,12 +3048,20 @@ mod macos {
         /// would deliver nothing, never every open on the machine, so a
         /// failed mute fails closed.
         fn run_credential_open_client() {
-            use endpoint_sec::sys::{
-                es_event_type_t, es_mute_inversion_type_t, es_mute_path_type_t,
+            let watch_prefixes = || {
+                crate::credential_opens::kernel_watch_prefixes(
+                    &crate::credential_opens::user_homes(),
+                )
             };
-
-            let mut backoff = std::time::Duration::from_secs(10);
-            let mut client = loop {
+            let prefixes = watch_prefixes();
+            if prefixes.is_empty() {
+                // No prefix to watch is no refusal: the record keeps reading
+                // the client by its counts.
+                set_state(&CREDENTIAL_OPEN_CLIENT, EsClientState::Unknown);
+                warn!("ES credential-open client: no credential path to watch; not subscribing");
+                return;
+            }
+            let create = || {
                 let handler = |_client: &mut Client<'_>, msg: endpoint_sec::Message| {
                     if let Some(Event::NotifyOpen(open)) = msg.event() {
                         let process = msg.process();
@@ -2070,46 +3076,23 @@ mod macos {
                         );
                     }
                 };
-                match Client::new(handler) {
-                    Ok(client) => break client,
-                    Err(e) => {
-                        warn!(
-                            "ES credential-open client creation failed: {:?}; retrying in {}s",
-                            e,
-                            backoff.as_secs()
-                        );
-                        std::thread::sleep(backoff);
-                        backoff = (backoff * 2).min(std::time::Duration::from_secs(300));
-                    }
-                }
+                Client::new(handler).map_err(|e| Refusal {
+                    reason: refusal_of(e),
+                    cause: "ES credential-open client creation failed",
+                    error: format!("{:?}", e),
+                })
             };
-            if let Err(e) =
-                client.invert_muting(es_mute_inversion_type_t::ES_MUTE_INVERSION_TYPE_TARGET_PATH)
-            {
-                warn!("ES credential-open client: invert_muting failed: {:?}", e);
-                return;
-            }
-            let prefixes = crate::credential_opens::kernel_watch_prefixes(
-                &crate::credential_opens::user_homes(),
-            );
             let mut muted = 0usize;
-            for prefix in &prefixes {
-                match client.mute_path(
-                    OsStr::new(prefix),
-                    es_mute_path_type_t::ES_MUTE_PATH_TYPE_TARGET_PREFIX,
-                ) {
-                    Ok(()) => muted += 1,
-                    Err(e) => debug!("ES credential-open: mute_path {} failed: {:?}", prefix, e),
-                }
-            }
-            if muted == 0 {
-                warn!("ES credential-open client: no watch prefix could be set; not subscribing");
-                return;
-            }
-            if let Err(e) = client.subscribe(&[es_event_type_t::ES_EVENT_TYPE_NOTIFY_OPEN]) {
-                error!("ES credential-open subscribe failed: {:?}", e);
-                return;
-            }
+            let _client = retry_until_configured(
+                create,
+                // The paths are read again at each attempt.
+                credential_open_configure(watch_prefixes, prefixes, &mut muted),
+                |state| set_state(&CREDENTIAL_OPEN_CLIENT, state),
+                |refusal, news, wait| log_refusal(refusal, news, wait),
+                std::thread::sleep,
+            );
+            // Held while the thread parks below: only a panic drops it.
+            let _running = RunningMark::set(&CREDENTIAL_OPEN_CLIENT);
             info!(
                 "ES credential-open client subscribed to NOTIFY_OPEN on {} cold credential prefixes",
                 muted

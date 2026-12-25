@@ -36,16 +36,61 @@ impl fmt::Display for FimEventType {
 /// in the seconds after the event.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayoutHashMeasurement {
+    /// The image the two values below were taken from: the writer's, as the
+    /// event named it then. A later lookup can name another writer, and the
+    /// values say nothing of that one: the store drops them when the writer's
+    /// image changes, and a reader that holds the event and its measurement
+    /// from two reads compares this path with the writer it reads
+    /// ([`Self::is_about`]). `None`: no image measured.
+    pub writer_image_path: Option<String>,
     /// The content hash (blake3, as `hash`) of the writer's own image. With
     /// `hash`, it tells a copy of the writer from another program. `None`:
     /// not measured (the image gone, larger than the scope's bound,
     /// unreadable, or the writer unknown).
     pub writer_image_hash: Option<String>,
-    /// While set, the monitor may still be taking the two hashes, until
+    /// The write is the engine copy its writer's image makes of itself, and
+    /// this many of its bytes changed value. A WiX Burn bundle copies its
+    /// engine into its clean room: the first part of its own file, without
+    /// the containers attached after it, with the signature fields its
+    /// headers kept put back. The headers give the copy's length and every
+    /// rewritten value, so the copy is known byte for byte and nothing else
+    /// has a count (`burn_engine`), nor has a copy with more changed bytes
+    /// than the scope's `max_patched_bytes`. `Some(0)` too when the write's
+    /// content equals the whole image (`hash` equals `writer_image_hash`).
+    /// `None`: another content, or not compared (a file gone or unreadable
+    /// before the comparison, the writer unknown).
+    pub writer_image_prefix_patched_bytes: Option<u64>,
+    /// While set, the monitor may still be taking the two values, until
     /// this time at the latest: a reader that grades the write by them waits
-    /// for it. `None`: the measurement is over, and a hash still missing is
-    /// unmeasured.
+    /// for it. Set again when a lookup names another writer before
+    /// `measurable_until`. `None`: the measurement is over, and a value still
+    /// missing is unmeasured.
     pub pending_until: Option<DateTime<Utc>>,
+    /// The end of the time the monitor gives this write's measurement;
+    /// `None` once it looks no more. The monitor's own: a payload does not
+    /// carry it.
+    #[serde(skip)]
+    pub measurable_until: Option<DateTime<Utc>>,
+}
+
+impl LayoutHashMeasurement {
+    /// Whether the measured image is the one at `process_path` (an event's
+    /// writer).
+    pub fn is_about(&self, process_path: Option<&str>) -> bool {
+        match (self.writer_image_path.as_deref(), process_path) {
+            (Some(measured), Some(writer)) => {
+                windows_path_key(measured) == windows_path_key(writer)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// A Windows path as two sources of it compare: lowercased, `/` separators.
+/// The layout hash scope is Windows paths, where the kernel session and the
+/// directory notification name one file with another case and separators.
+pub(crate) fn windows_path_key(path: &str) -> String {
+    path.trim().replace('\\', "/").to_ascii_lowercase()
 }
 
 /// One file event. The helper ships these to the app in a positional
@@ -135,6 +180,33 @@ impl FimEvent {
         );
         let hash = blake3::hash(input.as_bytes());
         hash.to_hex()[..24].to_string()
+    }
+
+    /// Name the event's writer. What was measured of another image than this
+    /// writer's says nothing of it and is dropped; the monitor measures the
+    /// new one while the write's time lasts, and a reader waits for it
+    /// ([`LayoutHashMeasurement::pending_until`]). After that it stays
+    /// unmeasured.
+    fn set_writer(&mut self, name: Option<String>, path: Option<String>, pid: Option<u32>) {
+        self.process_name = name;
+        self.process_path = path;
+        self.process_pid = pid;
+        let Some(measurement) = self.layout_hash.as_mut() else {
+            return;
+        };
+        if measurement.writer_image_path.is_none()
+            || measurement.is_about(self.process_path.as_deref())
+        {
+            return;
+        }
+        measurement.writer_image_path = None;
+        measurement.writer_image_hash = None;
+        measurement.writer_image_prefix_patched_bytes = None;
+        if measurement.pending_until.is_none() {
+            measurement.pending_until = measurement
+                .measurable_until
+                .filter(|until| *until > Utc::now());
+        }
     }
 }
 
@@ -680,36 +752,93 @@ impl FimEventStore {
     }
 
     /// The writer's image path as the event holds it now (attribution may
-    /// have been backfilled since it was inserted).
-    pub fn writer_image_path(&self, uid: &str) -> Option<String> {
-        self.events
-            .get(uid)
-            .and_then(|event| event.process_path.clone())
-            .filter(|path| !path.trim().is_empty())
+    /// have been backfilled since it was inserted), and whether that writer
+    /// is only a guess ([`FimEvent::writer_inferred`]).
+    pub fn writer_image(&self, uid: &str) -> Option<(String, bool)> {
+        let event = self.events.get(uid)?;
+        let path = event
+            .process_path
+            .clone()
+            .filter(|path| !path.trim().is_empty())?;
+        Some((path, event.writer_inferred))
     }
 
-    /// Record the hash of the writer's image on an event in the layout hash
-    /// scope ([`LayoutHashMeasurement::writer_image_hash`]).
-    pub fn record_writer_image_hash(&self, uid: &str, hash: String) {
-        if let Some(mut event) = self.events.get_mut(uid) {
-            let Some(measurement) = event.layout_hash.as_mut() else {
-                return;
-            };
-            if measurement.writer_image_hash.is_none() {
-                measurement.writer_image_hash = Some(hash);
-                event.last_modified = Utc::now();
-            }
+    /// Record the hash of the writer's image `image` on an event in the
+    /// layout hash scope ([`LayoutHashMeasurement::writer_image_hash`]).
+    /// Nothing is recorded of an image that is no longer the event's
+    /// writer's; the first hash recorded of one image stays.
+    pub fn record_writer_image_hash(&self, uid: &str, image: &str, hash: String) {
+        let Some(mut event) = self.events.get_mut(uid) else {
+            return;
+        };
+        let measured = LayoutHashMeasurement {
+            writer_image_path: Some(image.to_string()),
+            ..Default::default()
+        };
+        if !measured.is_about(event.process_path.as_deref()) {
+            return;
+        }
+        let Some(measurement) = event.layout_hash.as_mut() else {
+            return;
+        };
+        if measurement.is_about(Some(image)) {
+            return;
+        }
+        measurement.writer_image_path = measured.writer_image_path;
+        measurement.writer_image_hash = Some(hash);
+        measurement.writer_image_prefix_patched_bytes = None;
+        event.last_modified = Utc::now();
+    }
+
+    /// Record how many bytes the engine copy `image` makes of itself has
+    /// rewritten, on the event of that copy
+    /// ([`LayoutHashMeasurement::writer_image_prefix_patched_bytes`]).
+    /// Nothing is recorded when the image measured for the event is another
+    /// one; the first count recorded of one image stays.
+    pub fn record_writer_image_prefix(&self, uid: &str, image: &str, patched_bytes: u64) {
+        let Some(mut event) = self.events.get_mut(uid) else {
+            return;
+        };
+        let Some(measurement) = event.layout_hash.as_mut() else {
+            return;
+        };
+        if !measurement.is_about(Some(image))
+            || measurement.writer_image_prefix_patched_bytes.is_some()
+        {
+            return;
+        }
+        measurement.writer_image_prefix_patched_bytes = Some(patched_bytes);
+        event.last_modified = Utc::now();
+    }
+
+    /// The monitor has measured this write and the image `image`: the
+    /// measurement is over ([`LayoutHashMeasurement::pending_until`]), unless
+    /// that image is no longer the event's writer's, or its writer is only a
+    /// guess ([`FimEvent::writer_inferred`]) a later lookup may replace.
+    pub fn settle_layout_hash(&self, uid: &str, image: &str) {
+        let Some(mut event) = self.events.get_mut(uid) else {
+            return;
+        };
+        if event.writer_inferred {
+            return;
+        }
+        let Some(measurement) = event.layout_hash.as_mut() else {
+            return;
+        };
+        if measurement.is_about(Some(image)) && measurement.pending_until.take().is_some() {
+            event.last_modified = Utc::now();
         }
     }
 
-    /// The monitor is done measuring this write
-    /// ([`LayoutHashMeasurement::pending_until`]): what it could not hash
-    /// stays unmeasured.
+    /// The monitor does not look at this write any more
+    /// ([`LayoutHashMeasurement::pending_until`]): what it could not measure
+    /// stays unmeasured, also for a writer named later.
     pub fn finish_layout_hash(&self, uid: &str) {
         if let Some(mut event) = self.events.get_mut(uid) {
             let Some(measurement) = event.layout_hash.as_mut() else {
                 return;
             };
+            measurement.measurable_until = None;
             if measurement.pending_until.take().is_some() {
                 event.last_modified = Utc::now();
             }
@@ -741,9 +870,7 @@ impl FimEventStore {
         if name.is_none() && path.is_none() {
             return false;
         }
-        event.process_name = name;
-        event.process_path = path;
-        event.process_pid = Some(process_pid).filter(|pid| *pid > 0);
+        event.set_writer(name, path, Some(process_pid).filter(|pid| *pid > 0));
         event.writer_inferred = false;
         event.writer_unmeasured = false;
         event.last_modified = Utc::now();
@@ -778,9 +905,7 @@ impl FimEventStore {
         {
             return false;
         }
-        event.process_name = name;
-        event.process_path = path;
-        event.process_pid = pid;
+        event.set_writer(name, path, pid);
         event.writer_inferred = false;
         event.writer_unmeasured = false;
         event.last_modified = Utc::now();
@@ -818,9 +943,7 @@ impl FimEventStore {
         {
             return false;
         }
-        event.process_name = name;
-        event.process_path = path;
-        event.process_pid = pid;
+        event.set_writer(name, path, pid);
         event.writer_inferred = inferred;
         if !inferred {
             event.writer_unmeasured = false;
@@ -861,9 +984,7 @@ impl FimEventStore {
             return false;
         }
         let was_measured = !event.writer_inferred && !process_attribution_missing(&event);
-        event.process_name = name;
-        event.process_path = path;
-        event.process_pid = pid;
+        event.set_writer(name, path, pid);
         event.writer_inferred = !measured;
         if measured {
             event.writer_unmeasured = false;
@@ -899,9 +1020,7 @@ impl FimEventStore {
         if name.is_none() && path.is_none() {
             return false;
         }
-        event.process_name = name;
-        event.process_path = path;
-        event.process_pid = Some(process_pid).filter(|pid| *pid > 0);
+        event.set_writer(name, path, Some(process_pid).filter(|pid| *pid > 0));
         event.writer_inferred = inferred;
         // The measured holder it replaces was the measurement.
         event.writer_unmeasured = inferred;
@@ -957,9 +1076,7 @@ impl FimEventStore {
         {
             return false;
         }
-        event.process_name = name;
-        event.process_path = path;
-        event.process_pid = pid;
+        event.set_writer(name, path, pid);
         event.writer_inferred = true;
         event.last_modified = Utc::now();
         true
@@ -1761,22 +1878,23 @@ mod tests {
         assert!(!older.writer_unmeasured);
     }
 
-    /// The layout hash measurement on an event: recorded and ended through
-    /// the store, each change stamped for the incremental fetch, and listed
-    /// only for the events the monitor put in its scope.
-    #[test]
-    fn test_layout_hash_measurement_is_recorded_and_ended() {
-        let store = FimEventStore::new();
+    /// An event at `path` handled five seconds ago, by the program `writer`,
+    /// with what the monitor measured of it.
+    fn layout_event(
+        path: &str,
+        writer: Option<&str>,
+        layout_hash: Option<LayoutHashMeasurement>,
+    ) -> FimEvent {
         let ts = Utc::now() - ChronoDuration::seconds(5);
-        let event = |path: &str, layout_hash: Option<LayoutHashMeasurement>| FimEvent {
+        FimEvent {
             path: path.to_string(),
             event_type: FimEventType::Create,
             timestamp: ts,
             size: Some(10),
             hash: None,
-            process_name: None,
-            process_path: None,
-            process_pid: None,
+            process_name: writer.map(|_| "writer.exe".to_string()),
+            process_path: writer.map(str::to_string),
+            process_pid: writer.map(|_| 42),
             writer_inferred: false,
             writer_unmeasured: false,
             layout_hash,
@@ -1786,43 +1904,262 @@ mod tests {
             labels: vec![],
             uid: FimEvent::compute_uid(path, &FimEventType::Create, &ts),
             last_modified: ts,
-        };
-        let pending = LayoutHashMeasurement {
-            writer_image_hash: None,
-            pending_until: Some(ts + ChronoDuration::seconds(10)),
-        };
-        let measured = event("/t/a.exe", Some(pending.clone()));
-        let plain = event("/t/b.txt", None);
+        }
+    }
+
+    fn being_measured() -> LayoutHashMeasurement {
+        let until = Utc::now() + ChronoDuration::seconds(5);
+        LayoutHashMeasurement {
+            pending_until: Some(until),
+            measurable_until: Some(until),
+            ..Default::default()
+        }
+    }
+
+    const BUNDLE: &str = r"C:\Users\a\Downloads\Bundle.exe";
+    const BUNDLE_SEEN_ELSEWHERE: &str = "c:/users/a/downloads/bundle.exe";
+    const SCANNER: &str = r"C:\Program Files\Scanner\scanner.exe";
+
+    /// The layout hash measurement on an event: recorded and ended through
+    /// the store, each change stamped for the incremental fetch, and listed
+    /// only for the events the monitor put in its scope.
+    #[test]
+    fn test_layout_hash_measurement_is_recorded_and_ended() {
+        let store = FimEventStore::new();
+        let pending = being_measured();
+        let measured = layout_event("/t/a.exe", Some(BUNDLE), Some(pending.clone()));
+        let plain = layout_event("/t/b.txt", Some(BUNDLE), None);
         let (uid, plain_uid) = (measured.uid.clone(), plain.uid.clone());
+        let (ts, plain_ts) = (measured.last_modified, plain.last_modified);
         store.insert(measured);
         store.insert(plain);
         let uids = vec![uid.clone(), plain_uid.clone(), "gone".to_string()];
+        let last_modified =
+            |uid: &String| store.events_by_uids(std::slice::from_ref(uid))[0].last_modified;
         assert_eq!(
             store.layout_hash_measurements(&uids),
             vec![(uid.clone(), pending.clone())]
         );
 
-        store.record_writer_image_hash(&uid, "aa".to_string());
+        // A count of an image not measured, and an image that is not the
+        // writer's: nothing recorded, nothing ended.
+        store.record_writer_image_prefix(&uid, BUNDLE, 15);
+        store.record_writer_image_hash(&uid, SCANNER, "cc".to_string());
+        store.settle_layout_hash(&uid, BUNDLE);
+        assert_eq!(store.layout_hash_measurements(&uids)[0].1, pending);
+        assert_eq!(last_modified(&uid), ts);
+
+        store.record_writer_image_hash(&uid, BUNDLE_SEEN_ELSEWHERE, "aa".to_string());
+        // The first hash of one image stays.
+        store.record_writer_image_hash(&uid, BUNDLE, "bb".to_string());
         // An event outside the scope takes no measurement.
-        store.record_writer_image_hash(&plain_uid, "aa".to_string());
+        store.record_writer_image_hash(&plain_uid, BUNDLE, "aa".to_string());
+        store.record_writer_image_prefix(&plain_uid, BUNDLE, 15);
+        store.settle_layout_hash(&plain_uid, BUNDLE);
         store.finish_layout_hash(&plain_uid);
         let recorded = store.layout_hash_measurements(&uids);
         assert_eq!(recorded.len(), 1);
         assert_eq!(recorded[0].1.writer_image_hash.as_deref(), Some("aa"));
         assert_eq!(recorded[0].1.pending_until, pending.pending_until);
-        let after_hash = store.events_by_uids(std::slice::from_ref(&uid))[0].last_modified;
+        assert!(recorded[0].1.is_about(Some(BUNDLE)));
+        let after_hash = last_modified(&uid);
         assert!(
             after_hash > ts,
             "a recorded hash is a new version of the event"
         );
 
-        store.finish_layout_hash(&uid);
+        // The count, the first one recorded staying; none of another image.
+        store.record_writer_image_prefix(&uid, SCANNER, 7);
+        store.record_writer_image_prefix(&uid, BUNDLE, 15);
+        store.record_writer_image_prefix(&uid, BUNDLE, 3);
+        let compared = store.layout_hash_measurements(&uids);
+        assert_eq!(compared[0].1.writer_image_prefix_patched_bytes, Some(15));
+        assert!(last_modified(&uid) >= after_hash);
+
+        store.settle_layout_hash(&uid, SCANNER);
+        assert!(store.layout_hash_measurements(&uids)[0]
+            .1
+            .pending_until
+            .is_some());
+        store.settle_layout_hash(&uid, BUNDLE);
         let ended = store.layout_hash_measurements(&uids);
         assert_eq!(ended[0].1.pending_until, None);
         assert_eq!(ended[0].1.writer_image_hash.as_deref(), Some("aa"));
+        assert_eq!(ended[0].1.writer_image_prefix_patched_bytes, Some(15));
+        assert_eq!(last_modified(&plain_uid), plain_ts);
+
+        // The end of the monitor's time ends one that measured nothing.
+        let unmeasured = layout_event("/t/c.exe", None, Some(being_measured()));
+        let uid = unmeasured.uid.clone();
+        store.insert(unmeasured);
+        store.finish_layout_hash(&uid);
+        let ended = store.layout_hash_measurements(&[uid]);
+        assert_eq!(ended[0].1.pending_until, None);
+        assert_eq!(ended[0].1.writer_image_hash, None);
+    }
+
+    /// Whatever names another writer drops what was measured of the first
+    /// one's image, and re-opens the measurement while its time lasts; the
+    /// same image under another spelling keeps it.
+    #[test]
+    fn test_another_writer_does_not_keep_the_measurement_of_the_first() {
+        type Naming = fn(&FimEventStore, &str, &str) -> bool;
+        // (the lookup, whether the writer it replaces was a guess)
+        let namings: [(&str, bool, Naming); 7] = [
+            ("attribute_measured_actor", true, |store, uid, path| {
+                store.attribute_measured_actor(uid, "o.exe".into(), path.into(), 7)
+            }),
+            ("supersede_actor", false, |store, uid, path| {
+                store.supersede_actor(uid, "o.exe".into(), path.into(), 7)
+            }),
+            ("settle_holder", true, |store, uid, path| {
+                store.settle_holder(uid, Some("o.exe".into()), Some(path.into()), 7, false)
+            }),
+            ("settle_holder, a guess", true, |store, uid, path| {
+                store.settle_holder(uid, Some("o.exe".into()), Some(path.into()), 7, true)
+            }),
+            ("name_closer", false, |store, uid, path| {
+                store.name_closer(uid, Some("o.exe".into()), Some(path.into()), 7, true)
+            }),
+            ("revise_holder", false, |store, uid, path| {
+                store.revise_holder(uid, 42, Some("o.exe".into()), Some(path.into()), 7, false)
+            }),
+            ("infer_writer", true, |store, uid, path| {
+                store.infer_writer(uid, Some("o.exe".into()), Some(path.into()), 7)
+            }),
+        ];
+        for (what, was_guessed, name) in namings {
+            for (path, time_left, kept) in [
+                (SCANNER, true, false),
+                (SCANNER, false, false),
+                (BUNDLE_SEEN_ELSEWHERE, true, true),
+                ("", true, false),
+            ] {
+                let store = FimEventStore::new();
+                let until = if time_left { 5 } else { -1 };
+                let mut event = layout_event(
+                    "/t/a.exe",
+                    Some(BUNDLE),
+                    Some(LayoutHashMeasurement {
+                        writer_image_path: Some(BUNDLE.to_string()),
+                        writer_image_hash: Some("aa".to_string()),
+                        writer_image_prefix_patched_bytes: Some(15),
+                        pending_until: None,
+                        measurable_until: Some(Utc::now() + ChronoDuration::seconds(until)),
+                    }),
+                );
+                event.writer_inferred = was_guessed;
+                let uid = event.uid.clone();
+                store.insert(event);
+                assert!(name(&store, &uid, path), "{what}: named");
+                let event = store.events_by_uids(std::slice::from_ref(&uid)).remove(0);
+                let measurement = event.layout_hash.expect("in scope");
+                if kept {
+                    assert_eq!(measurement.writer_image_hash.as_deref(), Some("aa"));
+                    assert_eq!(measurement.writer_image_prefix_patched_bytes, Some(15));
+                    assert_eq!(measurement.pending_until, None, "{what}");
+                } else {
+                    assert_eq!(measurement.writer_image_path, None, "{what}");
+                    assert_eq!(measurement.writer_image_hash, None, "{what}");
+                    assert_eq!(measurement.writer_image_prefix_patched_bytes, None);
+                    assert_eq!(
+                        measurement.pending_until,
+                        measurement.measurable_until.filter(|_| time_left),
+                        "{what}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The end the monitor gave an unfinished measurement is not moved by a
+    /// later name, and a writer that is only a guess leaves it open.
+    #[test]
+    fn test_a_guessed_writers_measurement_stays_open() {
+        let store = FimEventStore::new();
+        let pending = being_measured();
+        let mut event = layout_event("/t/a.exe", Some(SCANNER), Some(pending.clone()));
+        event.writer_inferred = true;
+        let uid = event.uid.clone();
+        store.insert(event);
+        let measurement = || {
+            store
+                .layout_hash_measurements(std::slice::from_ref(&uid))
+                .remove(0)
+                .1
+        };
+        assert_eq!(store.writer_image(&uid), Some((SCANNER.to_string(), true)));
+        store.record_writer_image_hash(&uid, SCANNER, "cc".to_string());
+        store.settle_layout_hash(&uid, SCANNER);
+        assert_eq!(measurement().pending_until, pending.pending_until);
+
+        assert!(store.attribute_measured_actor(&uid, "b.exe".into(), BUNDLE.into(), 7));
+        assert_eq!(measurement(), pending, "nothing of the scanner's stays");
+        assert_eq!(store.writer_image(&uid), Some((BUNDLE.to_string(), false)));
+        // A look that read the scanner's image before the name changed.
+        store.record_writer_image_hash(&uid, SCANNER, "cc".to_string());
+        assert_eq!(measurement(), pending);
+        store.record_writer_image_hash(&uid, BUNDLE, "aa".to_string());
+        store.record_writer_image_prefix(&uid, SCANNER, 0);
+        assert_eq!(measurement().writer_image_prefix_patched_bytes, None);
+        store.settle_layout_hash(&uid, BUNDLE);
+        assert_eq!(measurement().pending_until, None);
+
+        // Settled, another name opens it again; ended, none does.
+        assert!(store.supersede_actor(&uid, "s.exe".into(), SCANNER.into(), 8));
+        assert_eq!(measurement(), pending);
+        store.record_writer_image_hash(&uid, SCANNER, "cc".to_string());
+        store.finish_layout_hash(&uid);
+        assert!(store.supersede_actor(&uid, "b.exe".into(), BUNDLE.into(), 7));
+        assert_eq!(measurement(), LayoutHashMeasurement::default());
+    }
+
+    /// A reader that holds an event and a measurement from two reads tells
+    /// whether they are of one writer.
+    #[test]
+    fn test_a_measurement_names_the_image_it_is_about() {
+        let measurement = LayoutHashMeasurement {
+            writer_image_path: Some(BUNDLE.to_string()),
+            ..Default::default()
+        };
+        assert!(measurement.is_about(Some(BUNDLE)));
+        assert!(measurement.is_about(Some(BUNDLE_SEEN_ELSEWHERE)));
+        assert!(!measurement.is_about(Some(SCANNER)));
+        assert!(!measurement.is_about(None));
+        let unmeasured = LayoutHashMeasurement::default();
+        assert!(!unmeasured.is_about(Some(BUNDLE)));
+        assert!(!unmeasured.is_about(None));
+    }
+
+    /// The path travels to the reader; the monitor's own clock does not.
+    #[test]
+    fn test_a_layout_measurement_travels_with_its_image() {
+        let measurement = LayoutHashMeasurement {
+            writer_image_path: Some(BUNDLE.to_string()),
+            writer_image_hash: Some("aa".to_string()),
+            writer_image_prefix_patched_bytes: Some(15),
+            pending_until: Some(Utc::now()),
+            measurable_until: Some(Utc::now()),
+        };
+        let value = serde_json::to_value(&measurement).expect("serialize");
+        let mut keys: Vec<_> = value.as_object().expect("object").keys().collect();
+        keys.sort();
         assert_eq!(
-            store.events_by_uids(std::slice::from_ref(&plain_uid))[0].last_modified,
-            ts
+            keys,
+            [
+                "pending_until",
+                "writer_image_hash",
+                "writer_image_path",
+                "writer_image_prefix_patched_bytes",
+            ]
+        );
+        let read: LayoutHashMeasurement = serde_json::from_value(value).expect("deserialize");
+        assert_eq!(
+            read,
+            LayoutHashMeasurement {
+                measurable_until: None,
+                ..measurement
+            }
         );
     }
 

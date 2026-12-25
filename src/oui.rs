@@ -4,19 +4,18 @@ use macaddr::MacAddr6;
 use std::collections::HashMap;
 use undeadlock::CustomDashMap;
 
-// TODO load from the cloud regularly and store locally
-
-/// The Wireshark `manuf` prefix lengths actually present in the embedded
-/// database, longest first. A MAC is probed against each in turn so a
-/// 36-bit MA-S assignment wins over the 24-bit OUI that contains it.
+/// The lengths of the blocks the IEEE assigns (MA-S and IAB, MA-M, MA-L and
+/// CID), longest first. A MAC is probed against each in turn so a 36-bit MA-S
+/// assignment wins over the 24-bit OUI that contains it.
 const PREFIX_BITS: [u8; 3] = [36, 28, 24];
 
-/// Vendor lookup over the embedded Wireshark `manuf` table.
+/// Vendor lookup over the embedded table of the IEEE's public assignment
+/// listings (`oui_db.rs`, written by `update-oui.sh`).
 ///
 /// Replaces the `oui` crate, which was last published in 2021, pulls
 /// `failure` (RUSTSEC type-confusion advisories GHSA-jq66-xh47-j9f3 and
-/// GHSA-r98r-j25q-rmpr), and answered each query with a linear scan of all
-/// 48k entries. Lookups here are three hash probes and the table borrows its
+/// GHSA-r98r-j25q-rmpr), and answered each query with a linear scan of the
+/// whole table. Lookups here are three hash probes and the table borrows its
 /// names straight out of `OUI_DB`, so it copies nothing at startup.
 struct OuiTable {
     /// `(prefix length in bits, MAC masked to that length)` -> vendor name.
@@ -72,27 +71,14 @@ impl OuiTable {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let mut fields = line.split('\t').filter(|f| !f.is_empty());
-            let Some(spec) = fields.next() else {
+            let Some((spec, name)) = line.split_once('\t') else {
                 continue;
             };
-            let Some(key) = parse_prefix(spec.trim()) else {
+            let Some(key) = parse_prefix(spec) else {
                 continue;
             };
-            let name_short = fields.next().unwrap_or("").trim();
-            let name_long = fields.next().unwrap_or("").trim();
-            // The long name is the descriptive one ("Xerox Corporation");
-            // fall back to the short one ("Xerox") when the row has none.
-            let name = if !name_long.is_empty() {
-                name_long
-            } else {
-                name_short
-            };
-            if name.is_empty() {
-                continue;
-            }
-            // First row wins, matching the manuf file's own precedence.
-            entries.entry(key).or_insert(name);
+            // One row per block (tools/build_oui_db.py).
+            entries.insert(key, name);
         }
         Self { entries }
     }
@@ -111,7 +97,7 @@ lazy_static! {
     /// Keyed on the full address. The previous implementation also kept a
     /// cache keyed on the first three octets, which answered every MAC
     /// sharing an OUI with whatever vendor the first one resolved to -- wrong
-    /// for the 14.7k MA-M/MA-S assignments that subdivide an OUI at 28 or 36
+    /// for the MA-M, MA-S and IAB assignments that subdivide an OUI at 28 or 36
     /// bits. A three-probe lookup does not need that cache.
     static ref VENDOR_CACHE: CustomDashMap<String, String> = CustomDashMap::new("vendor_cache");
 }
@@ -162,11 +148,15 @@ mod tests {
     #[test]
     fn the_embedded_table_parses_every_prefix_length() {
         let table = OuiTable::parse(OUI_DB);
-        assert!(
-            table.entries.len() > 40_000,
-            "parsed only {} entries",
-            table.entries.len()
-        );
+        // Every row is an entry: none is skipped as unreadable, none repeats
+        // another's block.
+        let rows = OUI_DB.lines().filter(|line| !line.is_empty()).count();
+        assert_eq!(table.entries.len(), rows);
+        assert!(rows > 55_000, "only {rows} rows");
+        assert!(table
+            .entries
+            .values()
+            .all(|name| !name.is_empty() && *name == name.trim() && !name.contains('\t')));
         for bits in PREFIX_BITS {
             assert!(
                 table.entries.keys().any(|(b, _)| *b == bits),
@@ -182,6 +172,28 @@ mod tests {
         assert!(vendor("00:1B:63:00:00:01").await.contains("Apple"));
         // Unassigned space resolves to empty rather than to a wrong vendor.
         assert_eq!(vendor("02:00:00:00:00:01").await, "");
+        // The virtual NICs of QEMU and libvirt: a prefix no registry lists.
+        assert_eq!(vendor("52:54:00:12:34:56").await, "QEMU");
+    }
+
+    /// The registry writes many names in capitals; the table spells them as
+    /// the published vendor list does, which is matched by exact name.
+    #[tokio::test]
+    async fn vendor_names_are_spelled_as_the_vulnerability_list_spells_them() {
+        for (mac, name) in [
+            ("00:18:82:00:00:01", "Huawei Technologies Co.,Ltd"),
+            ("00:09:5B:00:00:01", "Netgear"),
+            ("00:00:85:00:00:01", "Canon Inc."),
+        ] {
+            let found = vendor(mac).await;
+            assert_eq!(found, name);
+            assert!(
+                !crate::vendor_vulns::get_vulns_of_vendor(&found)
+                    .await
+                    .is_empty(),
+                "{found} matches no vendor of the vulnerability list"
+            );
+        }
     }
 
     #[tokio::test]

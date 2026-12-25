@@ -713,9 +713,9 @@ impl FlodbaddL7 {
                             .await
                         {
                             trace!(
-                                "L7 exact match (indexed) for {:?}: {:?}",
+                                "L7 exact match (indexed) for {:?}: {}",
                                 connection,
-                                l7_fast
+                                l7_fast.log_identity()
                             );
                             // Read from the sysinfo table: as old as its listing.
                             let read_at = listed_since
@@ -779,9 +779,9 @@ impl FlodbaddL7 {
 
                         if let Some((session_l7_data, source, owned_end)) = from_host_cache {
                             trace!(
-                                "Successfully L7 resolved connection {:?} from host cache: {:?}",
+                                "Successfully L7 resolved connection {:?} from host cache: {}",
                                 connection,
-                                session_l7_data
+                                session_l7_data.log_identity()
                             );
 
                             Self::update_port_process_cache(
@@ -860,9 +860,9 @@ impl FlodbaddL7 {
 
                         if let Some((l7_data, process_start_time, owned_end)) = l7_data_and_time {
                             trace!(
-                                "Successfully L7 resolved connection {:?}: {:?}",
+                                "Successfully L7 resolved connection {:?}: {}",
                                 connection,
-                                l7_data
+                                l7_data.log_identity()
                             );
                             // A cache hit is not re-cached: rewriting its
                             // entry from the hit carried start time 0, which
@@ -990,9 +990,9 @@ impl FlodbaddL7 {
                                     immediate_retry_result
                                 {
                                     trace!(
-                                        "Immediate retry succeeded for {:?}: {:?}",
+                                        "Immediate retry succeeded for {:?}: {}",
                                         connection,
-                                        l7_data
+                                        l7_data.log_identity()
                                     );
                                     Self::update_port_process_cache(
                                         &connection,
@@ -1033,9 +1033,9 @@ impl FlodbaddL7 {
                                     continue; // Success, move to next connection
                                 } else if let Some((l7_data, source)) = cache_retry_result {
                                     trace!(
-                                        "Immediate retry succeeded via cache for {:?}: {:?}",
+                                        "Immediate retry succeeded via cache for {:?}: {}",
                                         connection,
-                                        l7_data
+                                        l7_data.log_identity()
                                     );
                                     // Not re-cached: see the first attempt.
                                     let mut l7_data = l7_data;
@@ -1533,7 +1533,12 @@ impl FlodbaddL7 {
                     resolved_at,
                 },
             );
-            debug!("Cached L7 data for port {:?}: {:?}", cache_key, l7_data);
+            // Never the whole `SessionL7`: its argv can carry a credential.
+            debug!(
+                "Cached L7 data for port {:?}: {}",
+                cache_key,
+                l7_data.log_identity()
+            );
         }
     }
 

@@ -17,16 +17,10 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  EDAMAME_TARGET: ${{ secrets.EDAMAME_TARGET }}
-  EDAMAME_SERVER: ${{ secrets.EDAMAME_SERVER }}
-  EDAMAME_SERVER_PEM: ${{ secrets.EDAMAME_SERVER_PEM }}
-  EDAMAME_SERVER_KEY: ${{ secrets.EDAMAME_SERVER_KEY }}
-  EDAMAME_CA_PEM: ${{ secrets.EDAMAME_CA_PEM }}
-  EDAMAME_CLIENT_PEM: ${{ secrets.EDAMAME_CLIENT_PEM }}
-  EDAMAME_CLIENT_KEY: ${{ secrets.EDAMAME_CLIENT_KEY }}
-  EDAMAME_CLIENT_CA_PEM: ${{ secrets.EDAMAME_CLIENT_CA_PEM }}
-  LAMBDA_SIGNATURE: ${{ secrets.LAMBDA_SIGNATURE }}
   EDAMAME_LOG_LEVEL: debug
+
+permissions:
+  contents: read
 
 jobs:
   benchmark-linux:
@@ -42,11 +36,21 @@ jobs:
           edamame_pin: ${{ secrets.EDAMAME_POSTURE_PIN }}
           edamame_id: ${{ github.run_id }}
           checkout: true
+          persist_credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@nightly
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: nightly
           targets: x86_64-unknown-linux-gnu
+
+      # rust-toolchain.toml names the toolchain: install it (components and
+      # targets included) before any other rustup or cargo command. rustup's
+      # implicit install is deprecated (rustup#4836); `rustup show
+      # active-toolchain` installs it on a rustup older than 1.28.
+      - name: Install the pinned Rust toolchain
+        shell: bash
+        run: rustup toolchain install || rustup show active-toolchain
 
       - name: Set Rust toolchain
         shell: bash
@@ -71,6 +75,7 @@ jobs:
       - name: L7 benchmark with eBPF
         id: benchmark_with_ebpf
         shell: bash
+        # soft: judged-elsewhere, 'Fail the job if a check failed (the Slack notify job reports it)' fails the job on its outcome
         continue-on-error: true
         run: |
           make linux_benchmark 2>&1 | tee benchmark_with_ebpf.log
@@ -78,6 +83,7 @@ jobs:
       - name: L7 benchmark without eBPF
         id: benchmark_no_ebpf
         shell: bash
+        # soft: judged-elsewhere, 'Fail the job if a check failed (the Slack notify job reports it)' fails the job on its outcome
         continue-on-error: true
         run: |
           make linux_benchmark_no_ebpf 2>&1 | tee benchmark_no_ebpf.log
@@ -100,7 +106,7 @@ jobs:
 
       - name: Upload benchmark artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: l7-benchmark-linux-${{ github.run_id }}
           path: |
@@ -125,11 +131,21 @@ jobs:
           edamame_pin: ${{ secrets.EDAMAME_POSTURE_PIN }}
           edamame_id: ${{ github.run_id }}-macos
           checkout: true
+          persist_credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@nightly
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: nightly
           targets: aarch64-apple-darwin
+
+      # rust-toolchain.toml names the toolchain: install it (components and
+      # targets included) before any other rustup or cargo command. rustup's
+      # implicit install is deprecated (rustup#4836); `rustup show
+      # active-toolchain` installs it on a rustup older than 1.28.
+      - name: Install the pinned Rust toolchain
+        shell: bash
+        run: rustup toolchain install || rustup show active-toolchain
 
       - name: Set Rust toolchain
         shell: bash
@@ -149,7 +165,7 @@ jobs:
           # longer writes test binaries to target/debug/deps (they are under
           # target/debug/build/<package>/<hash>/out/), and a glob on deps
           # found nothing, so the ES run never ran.
-          BENCH_BIN=$(cargo test --features packetcapture,asyncpacketcapture,endpointsecurity --test l7_benchmark_test --no-run --message-format=json \
+          BENCH_BIN=$(cargo test --locked --features packetcapture,asyncpacketcapture,endpointsecurity --test l7_benchmark_test --no-run --message-format=json \
             | jq -r 'select(.reason == "compiler-artifact" and .profile.test and .target.name == "l7_benchmark_test") | .executable // empty' \
             | tail -1)
           if [ -z "$BENCH_BIN" ] || [ ! -x "$BENCH_BIN" ]; then
@@ -174,6 +190,7 @@ jobs:
       - name: L7 benchmark with Endpoint Security
         id: benchmark_with_es
         shell: bash
+        # soft: judged-elsewhere, 'Fail the job if a check failed (the Slack notify job reports it)' fails the job on its outcome
         continue-on-error: true
         run: |
           echo "Running signed binary: $BENCH_BIN"
@@ -182,6 +199,7 @@ jobs:
       - name: L7 benchmark without Endpoint Security
         id: benchmark_no_es
         shell: bash
+        # soft: judged-elsewhere, 'Fail the job if a check failed (the Slack notify job reports it)' fails the job on its outcome
         continue-on-error: true
         run: |
           make macos_benchmark_no_es 2>&1 | tee benchmark_no_es.log
@@ -204,7 +222,7 @@ jobs:
 
       - name: Upload benchmark artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: l7-benchmark-macos-${{ github.run_id }}
           path: |
@@ -229,11 +247,21 @@ jobs:
           edamame_pin: ${{ secrets.EDAMAME_POSTURE_PIN }}
           edamame_id: ${{ github.run_id }}-windows
           checkout: true
+          persist_credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@nightly
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: nightly
           targets: x86_64-pc-windows-msvc
+
+      # rust-toolchain.toml names the toolchain: install it (components and
+      # targets included) before any other rustup or cargo command. rustup's
+      # implicit install is deprecated (rustup#4836); `rustup show
+      # active-toolchain` installs it on a rustup older than 1.28.
+      - name: Install the pinned Rust toolchain
+        shell: bash
+        run: rustup toolchain install || rustup show active-toolchain
 
       - name: Set Rust toolchain
         shell: bash
@@ -264,6 +292,7 @@ jobs:
       - name: L7 benchmark with ETW
         id: benchmark_with_etw
         shell: bash
+        # soft: judged-elsewhere, 'Fail the job if a check failed (the Slack notify job reports it)' fails the job on its outcome
         continue-on-error: true
         run: |
           make windows_benchmark 2>&1 | tee benchmark_with_etw.log
@@ -271,6 +300,7 @@ jobs:
       - name: L7 benchmark without ETW
         id: benchmark_no_etw
         shell: bash
+        # soft: judged-elsewhere, 'Fail the job if a check failed (the Slack notify job reports it)' fails the job on its outcome
         continue-on-error: true
         run: |
           make windows_benchmark_no_etw 2>&1 | tee benchmark_no_etw.log
@@ -293,7 +323,7 @@ jobs:
 
       - name: Upload benchmark artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: l7-benchmark-windows-${{ github.run_id }}
           path: |
@@ -310,7 +340,7 @@ jobs:
     name: Slack alert
     needs: [benchmark-linux, benchmark-macos, benchmark-windows]
     if: always() && github.event_name != 'pull_request'
-    uses: edamametechnologies/.github/.github/workflows/slack-notify.yml@main
+    uses: edamametechnologies/.github/.github/workflows/slack-notify.yml@24e8d74517ab68d1b7fc794340da06c92831fe90 # main
     with:
       results: ${{ toJSON(needs) }}
     secrets:

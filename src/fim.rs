@@ -294,7 +294,12 @@ impl Default for FimConfig {
 /// monitor also hashes the writer's own image, and reports both on the event
 /// ([`crate::fim_events::LayoutHashMeasurement`]): a reader takes an
 /// executable whose content equals its writer's image as the installer
-/// copying itself, which brings no new payload.
+/// copying itself, which brings no new payload. When the two differ, the
+/// monitor also compares the write with the engine copy that image makes of
+/// itself (a WiX Burn bundle copies only its engine, the first part of its
+/// file, into its clean room, with a few signature fields put back), which
+/// the image's own headers describe byte for byte, and reports how many
+/// bytes that copy has rewritten, up to `max_patched_bytes`.
 ///
 /// Both files are short-lived (a Burn bundle removes its layout when it
 /// exits, about 20 s after it started), so the monitor measures them itself:
@@ -318,6 +323,12 @@ pub struct FimLayoutHashScope {
     pub max_bytes: u64,
     pub looks: u32,
     pub look_interval_ms: u64,
+    /// The most bytes a write may hold rewritten and still be reported as
+    /// the engine copy its writer's image makes of itself
+    /// ([`crate::fim_events::LayoutHashMeasurement::writer_image_prefix_patched_bytes`]):
+    /// a bound on top of the exact rule ([`engine_copy_rewritten_bytes`]). 0:
+    /// only a copy with nothing rewritten.
+    pub max_patched_bytes: u64,
 }
 
 impl FimLayoutHashScope {
@@ -551,37 +562,233 @@ fn open_file_for_layout_hash(path: &Path) -> std::io::Result<std::fs::File> {
     std::fs::File::open(path)
 }
 
-/// The writer images hashed for the layout scope: path to (size, modified,
-/// hash), so an image is read once while it is unchanged.
+/// A file the layout scope's work hashed: a writer's image, or a
+/// write in the scope, whose content is the image of the engine a bundle
+/// then starts from it.
 #[cfg(any(target_os = "windows", test))]
-static WRITER_IMAGE_HASHES: once_cell::sync::Lazy<
-    undeadlock::CustomDashMap<String, (u64, Option<std::time::SystemTime>, String)>,
-> = once_cell::sync::Lazy::new(|| undeadlock::CustomDashMap::new("fim_writer_image_hashes"));
+#[derive(Debug, Clone)]
+struct MeasuredFile {
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+    hash: String,
+    /// When the monitor read it (the worker's clock).
+    at: Instant,
+}
+
+/// The files hashed for the layout scope, by
+/// [`crate::fim_events::windows_path_key`] (a writer's image path, from the
+/// kernel session, and the path of the write that made the file, from the
+/// directory notification, differ in case and separators), so an
+/// image is read once while it is unchanged, and a file gone
+/// since is still known by what the monitor read of it shortly before
+/// ([`writer_image_hash`]).
+#[cfg(any(target_os = "windows", test))]
+static WRITER_IMAGE_HASHES: once_cell::sync::Lazy<undeadlock::CustomDashMap<String, MeasuredFile>> =
+    once_cell::sync::Lazy::new(|| undeadlock::CustomDashMap::new("fim_writer_image_hashes"));
 #[cfg(any(target_os = "windows", test))]
 const WRITER_IMAGE_HASHES_MAX: usize = 256;
+
+/// The writes found to be their writer's engine copy
+/// ([`engine_copy_rewritten_bytes`]), by (image key, the image's content
+/// hash, the write's content hash): the count, and when it was taken. A
+/// write's events share its content, so its later events reuse the
+/// comparison, also once a file is gone.
+#[cfg(any(target_os = "windows", test))]
+static ENGINE_COPY_COMPARISONS: once_cell::sync::Lazy<
+    undeadlock::CustomDashMap<(String, String, String), (u64, Instant)>,
+> = once_cell::sync::Lazy::new(|| undeadlock::CustomDashMap::new("fim_engine_copy_comparisons"));
+
+/// Keep what the monitor read of `path` ([`WRITER_IMAGE_HASHES`]).
+#[cfg(any(target_os = "windows", test))]
+fn remember_measured_file(
+    path: &str,
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+    hash: &str,
+    at: Instant,
+) {
+    if WRITER_IMAGE_HASHES.len() >= WRITER_IMAGE_HASHES_MAX {
+        WRITER_IMAGE_HASHES.clear();
+    }
+    WRITER_IMAGE_HASHES.insert(
+        crate::fim_events::windows_path_key(path),
+        MeasuredFile {
+            size,
+            modified,
+            hash: hash.to_string(),
+            at,
+        },
+    );
+}
 
 /// The hash of a writer's image, bounded like the write's own hash; `None`
 /// when it cannot be measured. The image is read at its path: a file put
 /// there after the process started is what gets hashed.
+///
+/// An image that cannot be read any more (gone, or being
+/// removed) is known by the monitor's own read of that path taken at most
+/// `recent` before `now`, as a writer image or as a write in the scope (the
+/// engine a bundle copied into its clean room and started from there). A
+/// bundle's engine copies are short-lived: the kernel session names a
+/// write's writer up to seconds after the write, when the engine that wrote
+/// it may have exited and its copy been removed. Never a read older than
+/// `recent`, and never in place of a file still there: a file that changed
+/// is read again, and one that cannot be read again is unmeasured.
 #[cfg(any(target_os = "windows", test))]
-fn writer_image_hash(image: &str, max_bytes: u64) -> Option<String> {
+fn writer_image_hash(
+    image: &str,
+    max_bytes: u64,
+    now: Instant,
+    recent: std::time::Duration,
+) -> Option<String> {
     let path = Path::new(image);
-    let metadata = std::fs::metadata(path).ok()?;
+    let key = crate::fim_events::windows_path_key(image);
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return WRITER_IMAGE_HASHES
+            .get(&key)
+            .filter(|known| {
+                known.size <= max_bytes && now.saturating_duration_since(known.at) <= recent
+            })
+            .map(|known| known.hash.clone());
+    };
     let (size, modified) = (metadata.len(), metadata.modified().ok());
     if size > max_bytes {
         return None;
     }
-    if let Some(known) = WRITER_IMAGE_HASHES.get(image) {
-        if known.0 == size && known.1 == modified {
-            return Some(known.2.clone());
+    if let Some(known) = WRITER_IMAGE_HASHES.get(&key) {
+        if known.size == size && known.modified == modified {
+            return Some(known.hash.clone());
         }
     }
     let hash = hash_file_bounded(path, max_bytes)?;
-    if WRITER_IMAGE_HASHES.len() >= WRITER_IMAGE_HASHES_MAX {
-        WRITER_IMAGE_HASHES.clear();
-    }
-    WRITER_IMAGE_HASHES.insert(image.to_string(), (size, modified, hash.clone()));
+    remember_measured_file(image, size, modified, &hash, now);
     Some(hash)
+}
+
+/// How many bytes `copy` holds rewritten when it is the engine copy the WiX
+/// Burn bundle `image` makes of itself ([`crate::burn_engine::EngineCopy`]):
+/// as long as the bundle's headers say, with the values those headers give
+/// where Burn rewrites them, and equal to the image everywhere else. The
+/// count is of the rewritten bytes whose value changed, and at most `limit`.
+///
+/// `None` for anything else: another content or length, an image that is no
+/// bundle, more changed bytes than `limit`, an image over `max_bytes`, a file
+/// gone or unreadable. Both files are read whole in one pass and their
+/// contents must be `copy_hash` and `image_hash`, so a count is always about
+/// the two contents the event reports.
+#[cfg(any(target_os = "windows", test))]
+fn engine_copy_rewritten_bytes(
+    copy: &Path,
+    copy_hash: &str,
+    image: &Path,
+    image_hash: &str,
+    max_bytes: u64,
+    limit: u64,
+) -> Option<u64> {
+    use std::io::{Read, Seek};
+
+    let copy_len = get_file_size_metadata(copy)?;
+    let image_len = get_file_size_metadata(image)?;
+    if copy_len > image_len || image_len > max_bytes {
+        return None;
+    }
+    let mut image_file = open_file_for_layout_hash(image).ok()?;
+    let engine = crate::burn_engine::EngineCopy::of_image(&mut image_file, image_len).ok()??;
+    if engine.length() != copy_len {
+        return None;
+    }
+    image_file.rewind().ok()?;
+    let mut image_reader = image_file.take(image_len.saturating_add(1));
+    let mut copy_reader = open_file_for_layout_hash(copy)
+        .ok()?
+        .take(copy_len.saturating_add(1));
+    let (mut copy_hasher, mut image_hasher) = (blake3::Hasher::new(), blake3::Hasher::new());
+    let mut copy_buffer = vec![0u8; 64 * 1024];
+    let mut image_buffer = vec![0u8; 64 * 1024];
+    let (mut copy_read, mut rewritten) = (0u64, 0u64);
+    loop {
+        let n = copy_reader.read(&mut copy_buffer).ok()?;
+        if n == 0 {
+            break;
+        }
+        let (copied, original) = (&copy_buffer[..n], &mut image_buffer[..n]);
+        image_reader.read_exact(original).ok()?;
+        copy_hasher.update(copied);
+        image_hasher.update(original);
+        // The headers were read before this pass: they are this image's.
+        if !engine.is_derived_from(copy_read, original) {
+            return None;
+        }
+        rewritten += copied
+            .iter()
+            .zip(original.iter())
+            .filter(|(copy_byte, image_byte)| copy_byte != image_byte)
+            .count() as u64;
+        engine.rewrite(copy_read, original);
+        if copied != &*original || rewritten > limit {
+            return None;
+        }
+        copy_read += n as u64;
+    }
+    if copy_read != copy_len || copy_hasher.finalize().to_hex().as_str() != copy_hash {
+        return None;
+    }
+    // The rest of the image, for its hash.
+    let mut image_read = copy_read;
+    loop {
+        let n = image_reader.read(&mut image_buffer).ok()?;
+        if n == 0 {
+            break;
+        }
+        image_hasher.update(&image_buffer[..n]);
+        image_read += n as u64;
+    }
+    (image_read == image_len && image_hasher.finalize().to_hex().as_str() == image_hash)
+        .then_some(rewritten)
+}
+
+/// [`engine_copy_rewritten_bytes`] of the write `copy` (content `copy_hash`)
+/// and its writer's image `image` (content `image_hash`): from
+/// [`ENGINE_COPY_COMPARISONS`] when another event of the same contents took
+/// it at most `recent` before `now`, else read now, and kept when there is a
+/// count. No count is not kept: a file one event could not read says nothing
+/// of the two contents, and another event of the same write may still read
+/// it.
+#[cfg(any(target_os = "windows", test))]
+#[allow(clippy::too_many_arguments)]
+fn engine_copy_comparison(
+    copy: &Path,
+    copy_hash: &str,
+    image: &str,
+    image_hash: &str,
+    max_bytes: u64,
+    limit: u64,
+    now: Instant,
+    recent: std::time::Duration,
+) -> Option<u64> {
+    let key = (
+        crate::fim_events::windows_path_key(image),
+        image_hash.to_string(),
+        copy_hash.to_string(),
+    );
+    if let Some(known) = ENGINE_COPY_COMPARISONS.get(&key) {
+        if now.saturating_duration_since(known.1) <= recent {
+            return Some(known.0).filter(|count| *count <= limit);
+        }
+    }
+    let count = engine_copy_rewritten_bytes(
+        copy,
+        copy_hash,
+        Path::new(image),
+        image_hash,
+        max_bytes,
+        limit,
+    )?;
+    if ENGINE_COPY_COMPARISONS.len() >= WRITER_IMAGE_HASHES_MAX {
+        ENGINE_COPY_COMPARISONS.clear();
+    }
+    ENGINE_COPY_COMPARISONS.insert(key, (count, now));
+    Some(count)
 }
 
 /// The roots a [`FimWatcher`] watches, by who chose them.
@@ -1790,17 +1997,42 @@ struct FimHashWorkItem {
 /// Where a layout write's measurement stands (see
 /// [`process_fim_layout_hash_work_item`]).
 #[cfg(any(target_os = "windows", test))]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct LayoutHashStage {
     max_bytes: u64,
+    max_patched_bytes: u64,
     look_interval: std::time::Duration,
+    /// How old a read of a file gone since may be, to stand for it (the
+    /// measurement's own budget, [`layout_hash_budget`]).
+    recent: std::time::Duration,
     /// No look is scheduled past this ([`layout_hash_budget`]).
     deadline: std::time::Instant,
-    /// The write's own content is hashed.
-    content_done: bool,
-    /// Its writer's image is hashed.
-    image_done: bool,
+    /// The write's own content hash, once taken.
+    content_hash: Option<String>,
+    /// The writer's image as the event names it, once it does. Another one
+    /// named later starts over.
+    image: Option<LayoutWriterImage>,
 }
+
+/// What the looks at a layout write have of its writer's image.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone)]
+struct LayoutWriterImage {
+    /// [`crate::fim_events::windows_path_key`] of its path.
+    key: String,
+    hash: Option<String>,
+    /// The write is compared with it: the count, if it is its engine copy.
+    compared: Option<Option<u64>>,
+}
+
+/// How often a layout write whose content is hashed is looked at while its
+/// writer is not named yet, or is only a guess whose image is measured: the
+/// kernel session names a writer up to seconds after its write, and a
+/// bundle's engine copy is removed about two seconds after the engine wrote,
+/// so its image is hashed within this of the naming. A look then only reads
+/// the event's writer from the store.
+#[cfg(any(target_os = "windows", test))]
+const LAYOUT_WRITER_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// The layout hash work for a write in `scope`, whatever its size at event
 /// time (the copy is often empty when its create is reported). The event is
@@ -1817,11 +2049,11 @@ fn fim_layout_hash_work_item_for_event(
         return None;
     }
     let budget = layout_hash_budget(scope);
+    let until = event.timestamp + chrono::Duration::from_std(budget).unwrap_or_default();
     event.layout_hash = Some(crate::fim_events::LayoutHashMeasurement {
-        writer_image_hash: None,
-        pending_until: Some(
-            event.timestamp + chrono::Duration::from_std(budget).unwrap_or_default(),
-        ),
+        pending_until: Some(until),
+        measurable_until: Some(until),
+        ..Default::default()
     });
     Some(FimHashWorkItem {
         uid: event.uid.clone(),
@@ -1831,34 +2063,59 @@ fn fim_layout_hash_work_item_for_event(
         ready_at: now + std::time::Duration::from_millis(FIM_HASH_QUIET_DELAY_MS),
         layout: Some(LayoutHashStage {
             max_bytes: scope.max_bytes,
+            max_patched_bytes: scope.max_patched_bytes,
             look_interval: std::time::Duration::from_millis(scope.look_interval_ms),
+            recent: budget,
             deadline: now + budget,
-            content_done: false,
-            image_done: false,
+            content_hash: None,
+            image: None,
         }),
     })
 }
 
 /// One look at a layout write, at `now`: hash it once two looks see the
 /// same size, and hash its writer's image once the writer is known (the
-/// attribution may name it seconds after the write). Returns the item to
-/// look at again; `None` when both hashes are taken, when the write is gone
-/// or over the bound, or when the budget is spent. The event is then marked
-/// as measured: what was not hashed stays unmeasured.
+/// attribution may name it seconds after the write). When the two hashes
+/// differ, the write is also compared with the engine copy the image makes
+/// of itself ([`engine_copy_comparison`]). Returns the item to look at
+/// again; `None` when the write is gone or over the bound, or when the
+/// budget is spent.
+///
+/// The event is marked as measured once both are done for a writer the
+/// monitor measured: a guess (a process that held the file when the write
+/// was handled) may still be replaced by the writer. The looks go on until
+/// the budget is spent all the same: a later lookup can replace a measured
+/// writer too, the store then drops what was measured of the other image
+/// (`FimEvent::set_writer`), and the next look measures the new one. What
+/// was not hashed by the end stays unmeasured.
+///
+/// The content hash of the write is kept as a read of that file: a bundle's
+/// engine starts from its copy, and the copy may be gone by the time the
+/// kernel session names the engine as a writer ([`writer_image_hash`]).
 #[cfg(any(target_os = "windows", test))]
 fn process_fim_layout_hash_work_item(
     store: &FimEventStore,
     mut work: FimHashWorkItem,
     now: std::time::Instant,
 ) -> Option<FimHashWorkItem> {
-    let mut stage = work.layout?;
-    if !stage.content_done {
+    let mut stage = work.layout.take()?;
+    if stage.content_hash.is_none() {
         match get_file_size_metadata(&work.path) {
             Some(current) if current <= stage.max_bytes => {
                 if current == work.size && current > 0 {
+                    let modified = std::fs::metadata(&work.path)
+                        .ok()
+                        .and_then(|metadata| metadata.modified().ok());
                     if let Some(hash) = hash_file_bounded(&work.path, stage.max_bytes) {
-                        store.update_content_hash(&work.uid, Some(hash));
-                        stage.content_done = true;
+                        store.update_content_hash(&work.uid, Some(hash.clone()));
+                        remember_measured_file(
+                            &work.path.to_string_lossy(),
+                            current,
+                            modified,
+                            &hash,
+                            now,
+                        );
+                        stage.content_hash = Some(hash);
                     }
                 } else {
                     work.size = current;
@@ -1871,21 +2128,73 @@ fn process_fim_layout_hash_work_item(
             }
         }
     }
-    if !stage.image_done {
-        if let Some(hash) = store
-            .writer_image_path(&work.uid)
-            .and_then(|image| writer_image_hash(&image, stage.max_bytes))
-        {
-            store.record_writer_image_hash(&work.uid, hash);
-            stage.image_done = true;
+    let writer = store.writer_image(&work.uid);
+    let key = writer
+        .as_ref()
+        .map(|(path, _)| crate::fim_events::windows_path_key(path));
+    if stage.image.as_ref().map(|image| &image.key) != key.as_ref() {
+        stage.image = key.map(|key| LayoutWriterImage {
+            key,
+            hash: None,
+            compared: None,
+        });
+    }
+    let mut measured = false;
+    if let (Some((path, _)), Some(image)) = (writer.as_ref(), stage.image.as_mut()) {
+        if image.hash.is_none() {
+            image.hash = writer_image_hash(path, stage.max_bytes, now, stage.recent);
+        }
+        if let (None, Some(content), Some(image_hash)) = (
+            image.compared,
+            stage.content_hash.as_deref(),
+            image.hash.as_deref(),
+        ) {
+            // One comparison per image: both files were hashed, so one that
+            // cannot be compared now is gone or rewritten, and the write
+            // stays without a count.
+            image.compared = Some(if content == image_hash {
+                Some(0)
+            } else {
+                engine_copy_comparison(
+                    &work.path,
+                    content,
+                    path,
+                    image_hash,
+                    stage.max_bytes,
+                    stage.max_patched_bytes,
+                    now,
+                    stage.recent,
+                )
+            });
+        }
+        // Recorded at every look: the store keeps the first record of one
+        // image, refuses one of a writer replaced meanwhile, and lost its own
+        // when the writer was replaced and named again between two looks.
+        if let Some(hash) = image.hash.as_ref() {
+            store.record_writer_image_hash(&work.uid, path, hash.clone());
+        }
+        if let Some(compared) = image.compared {
+            if let Some(count) = compared {
+                store.record_writer_image_prefix(&work.uid, path, count);
+            }
+            store.settle_layout_hash(&work.uid, path);
+            measured = true;
         }
     }
-    if (stage.content_done && stage.image_done) || now + stage.look_interval > stage.deadline {
+    let guessed = writer.as_ref().is_some_and(|(_, inferred)| *inferred);
+    let waits_for_a_name =
+        stage.content_hash.is_some() && (writer.is_none() || (measured && guessed));
+    let interval = if waits_for_a_name {
+        LAYOUT_WRITER_POLL.min(stage.look_interval)
+    } else {
+        stage.look_interval
+    };
+    if now + interval > stage.deadline {
         store.finish_layout_hash(&work.uid);
         return None;
     }
+    work.ready_at = now + interval;
     work.layout = Some(stage);
-    work.ready_at = now + stage.look_interval;
     Some(work)
 }
 
@@ -3146,7 +3455,7 @@ fn get_file_metadata(path: &Path, hash_threshold: u64) -> (Option<u64>, Option<S
     match get_file_size_metadata(path) {
         Some(size) => {
             let hash = if size <= hash_threshold {
-                match read_file_for_fim_hash(path) {
+                match crate::plain_open::read_regular_file(path, hash_threshold) {
                     Ok(data) => Some(blake3::hash(&data).to_hex().to_string()),
                     Err(_) => None,
                 }
@@ -3169,24 +3478,30 @@ fn read_file_for_fim_hash(path: &Path) -> std::io::Result<Vec<u8>> {
     Ok(data)
 }
 
+/// Open a file to hash it: only a file on a disk, its writer free to replace,
+/// rename or remove it meanwhile.
 #[cfg(target_os = "windows")]
 fn open_file_for_fim_hash(path: &Path) -> std::io::Result<std::fs::File> {
     use std::fs::OpenOptions;
     use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_DISK, SECURITY_ANONYMOUS};
 
     const FILE_SHARE_READ: u32 = 0x00000001;
     const FILE_SHARE_WRITE: u32 = 0x00000002;
     const FILE_SHARE_DELETE: u32 = 0x00000004;
 
-    OpenOptions::new()
+    let file = OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-        .open(path)
-}
-
-#[cfg(not(target_os = "windows"))]
-fn read_file_for_fim_hash(path: &Path) -> std::io::Result<Vec<u8>> {
-    std::fs::read(path)
+        .security_qos_flags(SECURITY_ANONYMOUS.0)
+        .open(path)?;
+    // SAFETY: the handle of `file`, open for the call.
+    if unsafe { GetFileType(HANDLE(file.as_raw_handle())) } != FILE_TYPE_DISK {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    Ok(file)
 }
 
 /// Whether an event the monitor holds without a measured writer (none, or a
@@ -3783,50 +4098,78 @@ const LSOF_SUSPEND_SECS: u64 = 600;
 /// good. Waited on with `output()`, each one parked the attribution caller
 /// forever (five in one test session, plus a port check). Now the child
 /// gets a deadline; past it the caller gives up (no writer, which the event
-/// reports as such) and `lsof` is suspended for ten minutes, so a host with a
-/// dead mount leaks at most one stuck child per period.
+/// reports as such) and `lsof` is suspended for ten minutes.
+///
+/// The child that overran is killed AND waited for (`child_reap`): one stuck
+/// in the kernel is reaped by the reaper thread whenever it ends. The
+/// suspension is stored the moment the deadline passes, before the kill and
+/// its grace, so a concurrent caller does not start another `lsof` meanwhile.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn lookup_pid_for_path(path: &Path) -> Option<(u32, Option<String>)> {
-    use std::io::Read;
     let now = Utc::now().timestamp().max(0) as u64;
     if now < LSOF_SUSPENDED_UNTIL.load(Ordering::Relaxed) {
         return None;
     }
-    let mut child = Command::new("lsof")
-        .arg("-n")
-        .arg("-w")
-        .arg("-Fpc")
-        .arg("--")
-        .arg(path)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
-    let started = std::time::Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() < LSOF_DEADLINE => {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            Ok(None) | Err(_) => {
-                let _ = child.kill();
-                LSOF_SUSPENDED_UNTIL.store(now + LSOF_SUSPEND_SECS, Ordering::Relaxed);
-                warn!(
-                    "FIM: lsof did not answer within {:?} (a dead network mount?); not run for {} s",
-                    LSOF_DEADLINE, LSOF_SUSPEND_SECS
-                );
-                return None;
-            }
+    let mut lsof = Command::new("lsof");
+    lsof.arg("-n").arg("-w").arg("-Fpc").arg("--").arg(path);
+    let suspend = || {
+        let at = Utc::now().timestamp().max(0) as u64;
+        LSOF_SUSPENDED_UNTIL.store(at + LSOF_SUSPEND_SECS, Ordering::Relaxed);
+    };
+    match lsof_holder(&mut lsof, LSOF_DEADLINE, suspend) {
+        Ok(holder) => holder,
+        Err(LsofOverran { .. }) => {
+            warn!(
+                "FIM: lsof did not answer within {:?} (a dead network mount?); not run for {} s",
+                LSOF_DEADLINE, LSOF_SUSPEND_SECS
+            );
+            None
         }
+    }
+}
+
+/// An `lsof` run that was still going at its deadline (killed and reaped).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[derive(Debug, PartialEq, Eq)]
+struct LsofOverran {
+    /// The pid it had.
+    pid: u32,
+}
+
+/// Run `lsof` (the command, its arguments set) for at most `deadline` and
+/// read the first holder from its `-Fpc` output. `Ok(None)`: it could not
+/// start, failed, or named no holder. `overran` runs the moment the deadline
+/// passes, before the kill and the reap grace.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn lsof_holder(
+    lsof: &mut Command,
+    deadline: std::time::Duration,
+    overran: impl FnOnce(),
+) -> Result<Option<(u32, Option<String>)>, LsofOverran> {
+    use std::io::Read;
+    let outcome = crate::child_reap::run_bounded_noting_overrun(
+        lsof.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null()),
+        deadline,
+        |_| overran(),
+    );
+    let (mut child, status) = match outcome {
+        Ok(crate::child_reap::Bounded::Exited(child, status)) => (child, status),
+        Ok(crate::child_reap::Bounded::Overran { pid }) => return Err(LsofOverran { pid }),
+        Err(_) => return Ok(None),
     };
     if !status.success() {
-        return None;
+        return Ok(None);
     }
     let mut stdout = String::new();
-    child.stdout.take()?.read_to_string(&mut stdout).ok()?;
-    parse_lsof_pid_and_command(&stdout)
+    let Some(mut pipe) = child.stdout.take() else {
+        return Ok(None);
+    };
+    if pipe.read_to_string(&mut stdout).is_err() {
+        return Ok(None);
+    }
+    Ok(parse_lsof_pid_and_command(&stdout))
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -4802,6 +5145,16 @@ mod tests {
         assert_eq!(hash.unwrap(), expected);
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn test_fim_hash_reads_only_a_regular_file() {
+        use crate::plain_open::tests::{a_pipe_in, answers};
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let pipe = a_pipe_in(temp.path());
+        let (_, hash) = answers(move || get_file_metadata(&pipe, FIM_HASH_SIZE_THRESHOLD));
+        assert_eq!(hash, None);
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     fn test_fim_hash_handle_allows_rename_while_open() {
@@ -4814,6 +5167,17 @@ mod tests {
         fs::rename(&test_file, &renamed_file)
             .expect("FIM hash handle should not block Windows rename/delete sharing");
         drop(handle);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_fim_hash_opens_only_a_file_on_a_disk() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let test_file = temp.path().join("hashme.txt");
+        fs::write(&test_file, b"x").expect("write");
+        assert!(open_file_for_fim_hash(&test_file).is_ok());
+        assert!(open_file_for_fim_hash(Path::new(r"\\.\NUL")).is_err());
+        assert!(open_file_for_fim_hash(temp.path()).is_err());
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -8054,6 +8418,58 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_millis(100));
     }
 
+    /// An `lsof` past its deadline is killed and waited for: the caller
+    /// gets no holder and no `<defunct>` child stays behind, and the
+    /// overrun is noted (the suspension) before the kill. The child is a
+    /// `sleep` that never answers.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn test_an_lsof_past_its_deadline_leaves_no_zombie() {
+        let mut stuck = Command::new("sh");
+        stuck.arg("-c").arg("exec sleep 30");
+        let mut noted = false;
+        let started = std::time::Instant::now();
+        // The pid comes back with the overrun: no handshake with the child,
+        // which under load may not have run a line before its deadline.
+        let pid = match lsof_holder(&mut stuck, std::time::Duration::from_millis(300), || {
+            noted = true
+        }) {
+            Err(LsofOverran { pid }) => pid.to_string(),
+            other => panic!("sleep 30 answered: {other:?}"),
+        };
+        assert!(noted, "the overrun was not noted");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let state = Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid])
+            .output()
+            .expect("ps runs");
+        let state = String::from_utf8_lossy(&state.stdout).trim().to_string();
+        assert!(state.is_empty(), "child {pid} left behind in state {state}");
+    }
+
+    /// An `lsof` that answers in time is read as before.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn test_an_lsof_that_answers_names_the_holder() {
+        let mut answers = Command::new("sh");
+        answers.arg("-c").arg("printf 'p4242\\nccursor\\nf4\\n'");
+        let not_overrun = || panic!("an lsof that answered was noted as overrun");
+        assert_eq!(
+            lsof_holder(
+                &mut answers,
+                std::time::Duration::from_secs(10),
+                not_overrun
+            ),
+            Ok(Some((4242, Some("cursor".to_string()))))
+        );
+        let mut fails = Command::new("sh");
+        fails.arg("-c").arg("printf 'p4242\\n'; exit 1");
+        assert_eq!(
+            lsof_holder(&mut fails, std::time::Duration::from_secs(10), not_overrun),
+            Ok(None)
+        );
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn test_parse_lsof_pid_and_command_extracts_first_process() {
@@ -8178,6 +8594,7 @@ mod tests {
 #[cfg(test)]
 mod layout_hash_tests {
     use super::*;
+    use crate::burn_engine::test_bundles::{bundle, Bundle, Signed};
     use std::fs;
     use std::time::{Duration, Instant};
 
@@ -8214,6 +8631,7 @@ mod layout_hash_tests {
             max_bytes,
             looks: 12,
             look_interval_ms: 800,
+            max_patched_bytes: 24,
         }
     }
 
@@ -8307,23 +8725,27 @@ mod layout_hash_tests {
     }
 
     /// The writer's image is read once while it is unchanged, and read again
-    /// when its size or its modification time changes.
+    /// when its size or its modification time changes. Once it
+    /// cannot be read any more, the last read stands for it, for `recent`
+    /// only.
     #[test]
     fn a_changed_writer_image_is_hashed_again() {
         let dir = tempfile::tempdir().expect("temp dir");
         let image = dir.path().join("bundle.exe");
         let path = image.to_string_lossy().to_string();
         let hash_of = |content: &[u8]| blake3::hash(content).to_hex().to_string();
+        let recent = Duration::from_secs(10);
+        let now = Instant::now();
 
         fs::write(&image, b"MZ the first image").expect("write");
         assert_eq!(
-            writer_image_hash(&path, 1 << 20),
+            writer_image_hash(&path, 1 << 20, now, recent),
             Some(hash_of(b"MZ the first image"))
         );
         // Another size.
         fs::write(&image, b"MZ another, longer image").expect("write");
         assert_eq!(
-            writer_image_hash(&path, 1 << 20),
+            writer_image_hash(&path, 1 << 20, now, recent),
             Some(hash_of(b"MZ another, longer image"))
         );
         // The same size, modified later.
@@ -8335,14 +8757,408 @@ mod layout_hash_tests {
             .and_then(|file| file.set_modified(later))
             .expect("set the modification time");
         assert_eq!(
-            writer_image_hash(&path, 1 << 20),
+            writer_image_hash(&path, 1 << 20, now, recent),
             Some(hash_of(b"MZ another, longEr image"))
         );
-        // Over the bound, and gone: unmeasured, whatever was read before.
-        assert_eq!(writer_image_hash(&path, 4), None);
+        // Over the bound: unmeasured, whatever was read before.
+        assert_eq!(writer_image_hash(&path, 4, now, recent), None);
+        // Gone: the last read, while it is recent and within the bound.
         fs::remove_file(&image).expect("remove");
-        assert_eq!(writer_image_hash(&path, 1 << 20), None);
+        assert_eq!(
+            writer_image_hash(&path, 1 << 20, now + Duration::from_secs(9), recent),
+            Some(hash_of(b"MZ another, longEr image"))
+        );
+        assert_eq!(
+            writer_image_hash(&path.to_ascii_uppercase(), 1 << 20, now, recent),
+            Some(hash_of(b"MZ another, longEr image")),
+            "the key folds case and separators, as Windows paths do"
+        );
+        assert_eq!(
+            writer_image_hash(&path, 1 << 20, now + Duration::from_secs(11), recent),
+            None,
+            "a read older than `recent` does not stand for a file gone"
+        );
+        assert_eq!(writer_image_hash(&path, 4, now, recent), None);
+        // A file never read is unmeasured once gone.
+        let never = dir
+            .path()
+            .join("never-read.exe")
+            .to_string_lossy()
+            .to_string();
+        assert_eq!(writer_image_hash(&never, 1 << 20, now, recent), None);
     }
+
+    fn hash_of(content: &[u8]) -> String {
+        blake3::hash(content).to_hex().to_string()
+    }
+
+    fn signed_bundle() -> Bundle {
+        bundle(false, Signed::EngineThenBundle)
+    }
+
+    /// The count for a write holding `copy` whose writer's image holds
+    /// `image`, both hashed as they are.
+    fn count_of(copy: &[u8], image: &[u8], limit: u64) -> Option<u64> {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (copy_path, image_path) = (dir.path().join("copy.exe"), dir.path().join("image.exe"));
+        fs::write(&copy_path, copy).expect("copy");
+        fs::write(&image_path, image).expect("image");
+        engine_copy_rewritten_bytes(
+            &copy_path,
+            &hash_of(copy),
+            &image_path,
+            &hash_of(image),
+            1 << 30,
+            limit,
+        )
+    }
+
+    /// The engine copy a bundle makes of itself has a count: the bytes Burn
+    /// put back that differ from the bundle's, at most 24 of them.
+    #[test]
+    fn a_bundle_engine_copy_is_counted() {
+        for pe32_plus in [false, true] {
+            for (signed, rewrites) in [
+                (Signed::EngineThenBundle, true),
+                (Signed::EngineOnly, true),
+                (Signed::Never, false),
+            ] {
+                let bundle = bundle(pe32_plus, signed);
+                let rewritten = bundle.rewritten();
+                assert_eq!(rewritten > 0, rewrites, "{signed:?}");
+                assert!(rewritten <= 24, "{signed:?}");
+                let count = |limit| count_of(&bundle.engine, &bundle.image, limit);
+                assert_eq!(count(24), Some(rewritten), "{signed:?}");
+                assert_eq!(count(rewritten), Some(rewritten), "{signed:?}");
+                if rewrites {
+                    assert_eq!(count(rewritten - 1), None, "over the scope's bound");
+                }
+            }
+        }
+    }
+
+    /// Anything but that copy has none, however few bytes of it differ from
+    /// the image's.
+    #[test]
+    fn a_write_that_is_not_the_engine_copy_has_no_count() {
+        let signed = signed_bundle();
+        let (engine, image) = (&signed.engine, &signed.image);
+        let entry_point_at = signed.optional_at + 16;
+        let checksum_at = signed.optional_at + 64;
+        let burn_fields_at = signed.burn_at + 28;
+        let with = |copy: &[u8], at: usize, bytes: &[u8]| {
+            let mut other = copy.to_vec();
+            other[at..at + bytes.len()].copy_from_slice(bytes);
+            other
+        };
+        // As the bundle holds it: that field of the copy was not put back.
+        let as_in_the_bundle = |at: usize, len: usize| with(engine, at, &image[at..at + len]);
+        let first_bytes = &image[..engine.len()];
+        for (what, copy) in [
+            (
+                "the entry point moved",
+                with(engine, entry_point_at, &[0x45, 0x23, 0x01, 0x00]),
+            ),
+            (
+                "one byte changed in the code",
+                with(engine, 5_000, &[!engine[5_000]]),
+            ),
+            (
+                "the last byte changed",
+                with(engine, engine.len() - 1, &[!engine[engine.len() - 1]]),
+            ),
+            (
+                "the bundle's first bytes, a name in them replaced",
+                with(first_bytes, 5_000, b"..\\..\\a.dll\0"),
+            ),
+            (
+                "the bundle's first bytes, nothing put back",
+                first_bytes.to_vec(),
+            ),
+            (
+                "the checksum not put back",
+                as_in_the_bundle(checksum_at, 4),
+            ),
+            ("another checksum", with(engine, checksum_at, &[1, 2, 3, 4])),
+            (
+                "the certificate entry's offset not put back",
+                as_in_the_bundle(signed.certificate_at, 4),
+            ),
+            (
+                "the certificate entry's size not put back",
+                as_in_the_bundle(signed.certificate_at + 4, 4),
+            ),
+            (
+                "the kept checksum not cleared",
+                as_in_the_bundle(burn_fields_at, 4),
+            ),
+            (
+                "the kept offset not cleared",
+                as_in_the_bundle(burn_fields_at + 4, 4),
+            ),
+            (
+                "the kept size not cleared",
+                as_in_the_bundle(burn_fields_at + 8, 4),
+            ),
+            ("one byte short", engine[..engine.len() - 1].to_vec()),
+            (
+                "one byte long",
+                [engine.as_slice(), &image[engine.len()..engine.len() + 1]].concat(),
+            ),
+            (
+                "21 bytes of another content",
+                b"<script src=//x.co/a>".to_vec(),
+            ),
+            ("the bundle's first 21 bytes", image[..21].to_vec()),
+            ("nothing", Vec::new()),
+            (
+                "the whole bundle, one byte changed",
+                with(image, 5_000, &[!image[5_000]]),
+            ),
+            (
+                "the bundle and more",
+                [image.as_slice(), b"a payload"].concat(),
+            ),
+        ] {
+            assert_eq!(count_of(&copy, image, 24), None, "{what}");
+            assert_eq!(count_of(&copy, image, u64::MAX), None, "{what}, no bound");
+        }
+
+        // An engine never signed on its own is the bundle's exact first bytes.
+        let never = bundle(false, Signed::Never);
+        assert_eq!(count_of(&never.engine, &never.image, 0), Some(0));
+        for (what, copy) in [
+            (
+                "one byte changed",
+                with(&never.engine, 5_000, &[!never.engine[5_000]]),
+            ),
+            (
+                "a checksum",
+                with(&never.engine, checksum_at, &[1, 2, 3, 4]),
+            ),
+            (
+                "one byte short",
+                never.engine[..never.engine.len() - 1].to_vec(),
+            ),
+            (
+                "one byte long",
+                never.image[..never.engine.len() + 1].to_vec(),
+            ),
+        ] {
+            assert_eq!(
+                count_of(&copy, &never.image, 24),
+                None,
+                "never signed: {what}"
+            );
+        }
+
+        // The first bytes of a program that is no bundle.
+        let program: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        assert_eq!(count_of(&program[..200_000], &program, 24), None);
+        assert_eq!(count_of(&program[..21], &program, 24), None);
+    }
+
+    /// A count is about the two contents the event reports, read within the
+    /// bound.
+    #[test]
+    fn a_count_is_of_the_two_hashed_contents() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (copy_path, image_path) = (dir.path().join("copy.exe"), dir.path().join("image.exe"));
+        let Bundle { image, engine, .. } = signed_bundle();
+        let expected = Some(signed_bundle().rewritten());
+        let write = |copy: &[u8], image: &[u8]| {
+            fs::write(&copy_path, copy).expect("copy");
+            fs::write(&image_path, image).expect("image");
+        };
+        let count = |copy_hash: &str, image_hash: &str, max_bytes: u64| {
+            engine_copy_rewritten_bytes(
+                &copy_path,
+                copy_hash,
+                &image_path,
+                image_hash,
+                max_bytes,
+                24,
+            )
+        };
+        let (engine_hash, image_hash) = (hash_of(&engine), hash_of(&image));
+        write(&engine, &image);
+        assert_eq!(
+            count(&engine_hash, &image_hash, image.len() as u64),
+            expected
+        );
+        // Over the read bound, by the image's length.
+        assert_eq!(
+            count(&engine_hash, &image_hash, image.len() as u64 - 1),
+            None
+        );
+        // Another content than the one the event reports, on either side.
+        assert_eq!(count(&hash_of(b"another"), &image_hash, 1 << 30), None);
+        assert_eq!(count(&engine_hash, &hash_of(b"another"), 1 << 30), None);
+        // The image replaced since it was hashed by one with the same engine.
+        let replaced = [image.as_slice(), b"another container"].concat();
+        write(&engine, &replaced);
+        assert_eq!(count(&engine_hash, &image_hash, 1 << 30), None);
+        assert_eq!(count(&engine_hash, &hash_of(&replaced), 1 << 30), expected);
+        // Either file gone.
+        write(&engine, &image);
+        fs::remove_file(&copy_path).expect("remove");
+        assert_eq!(count(&engine_hash, &image_hash, 1 << 30), None);
+        write(&engine, &image);
+        fs::remove_file(&image_path).expect("remove");
+        assert_eq!(count(&engine_hash, &image_hash, 1 << 30), None);
+    }
+
+    /// A comparison that gave no count (a file gone, or rewritten since it
+    /// was hashed) is not kept as an answer: the next event of the same two
+    /// contents compares them, and one that gave a count serves for `recent`,
+    /// also once the files are gone.
+    #[test]
+    fn a_comparison_without_a_count_is_not_remembered() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (copy_path, image_path) = (dir.path().join("copy.exe"), dir.path().join("image.exe"));
+        let bundle = signed_bundle();
+        let expected = Some(bundle.rewritten());
+        fs::write(&image_path, &bundle.image).expect("image");
+        let recent = Duration::from_secs(10);
+        let start = Instant::now();
+        let compare = |at: Instant, limit: u64| {
+            engine_copy_comparison(
+                &copy_path,
+                &hash_of(&bundle.engine),
+                &image_path.to_string_lossy(),
+                &hash_of(&bundle.image),
+                1 << 30,
+                limit,
+                at,
+                recent,
+            )
+        };
+        assert_eq!(compare(start, 24), None, "the copy is not there");
+        fs::write(&copy_path, b"a payload").expect("copy");
+        assert_eq!(
+            compare(start, 24),
+            None,
+            "another content than the hashed one"
+        );
+        fs::write(&copy_path, &bundle.engine).expect("copy");
+        assert_eq!(compare(start, 24), expected);
+        assert_eq!(compare(start, 1), None, "the bound holds for a kept count");
+        fs::remove_file(&copy_path).expect("remove");
+        fs::remove_file(&image_path).expect("remove");
+        assert_eq!(compare(start + Duration::from_secs(9), 24), expected);
+        assert_eq!(compare(start + Duration::from_secs(11), 24), None);
+    }
+
+    /// A count is of one write and of one image: a copy of the same bundle
+    /// with a byte changed does not take the count of the genuine one
+    /// compared just before it, and an image replaced at the same path does
+    /// not take the count of the one it replaced.
+    #[test]
+    fn a_kept_count_is_not_another_write_or_image_s() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let bundle_one = signed_bundle();
+        let bundle_two = bundle(true, Signed::EngineThenBundle);
+        let image = dir.path().join("bundle.exe");
+        let genuine = dir.path().join("genuine.exe");
+        let changed = dir.path().join("changed.exe");
+        let mut changed_bytes = bundle_one.engine.clone();
+        let middle = changed_bytes.len() / 2;
+        changed_bytes[middle] ^= 1;
+        fs::write(&image, &bundle_one.image).expect("image");
+        fs::write(&genuine, &bundle_one.engine).expect("copy");
+        fs::write(&changed, &changed_bytes).expect("changed copy");
+        let (hash_one, hash_two) = (hash_of(&bundle_one.image), hash_of(&bundle_two.image));
+        assert_ne!(hash_one, hash_two);
+        let now = Instant::now();
+        let compare = |copy: &Path, copy_hash: &str, image_hash: &str| {
+            engine_copy_comparison(
+                copy,
+                copy_hash,
+                &image.to_string_lossy(),
+                image_hash,
+                1 << 30,
+                24,
+                now,
+                Duration::from_secs(9),
+            )
+        };
+        let engine_hash = hash_of(&bundle_one.engine);
+        assert_eq!(
+            compare(&genuine, &engine_hash, &hash_one),
+            Some(bundle_one.rewritten())
+        );
+        assert_eq!(compare(&changed, &hash_of(&changed_bytes), &hash_one), None);
+        fs::write(&image, &bundle_two.image).expect("other image");
+        assert_eq!(compare(&genuine, &engine_hash, &hash_two), None);
+    }
+
+    /// An image rewritten in place while it is read: a copy that holds one
+    /// version's header values and the other version's bytes is no image's
+    /// engine copy, whichever moment each part was read at.
+    #[test]
+    fn an_image_rewritten_during_the_read_gives_no_count() {
+        use std::io::{Seek, SeekFrom, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let bundle = signed_bundle();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (copy_path, image_path) = (dir.path().join("copy.exe"), dir.path().join("image.exe"));
+        // Two images that differ only in the checksum the Burn header keeps.
+        // The copy has the first one's checksum put back, and the event says
+        // the image was the second one.
+        let kept_checksum_at = bundle.burn_at + 28;
+        let mut other_image = bundle.image.clone();
+        other_image[kept_checksum_at..kept_checksum_at + 4]
+            .copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+        fs::write(&copy_path, &bundle.engine).expect("copy");
+        fs::write(&image_path, &bundle.image).expect("image");
+        let (copy_hash, other_hash) = (hash_of(&bundle.engine), hash_of(&other_image));
+
+        let stop = AtomicBool::new(false);
+        let accepted = std::thread::scope(|threads| {
+            threads.spawn(|| {
+                let mut file = fs::OpenOptions::new()
+                    .write(true)
+                    .open(&image_path)
+                    .expect("image");
+                let mut writes = 0u32;
+                while !stop.load(Ordering::SeqCst) {
+                    for version in [&other_image, &bundle.image] {
+                        file.seek(SeekFrom::Start(kept_checksum_at as u64))
+                            .expect("seek");
+                        file.write_all(&version[kept_checksum_at..kept_checksum_at + 4])
+                            .expect("write");
+                        // Another delay each time, so the writes fall at every
+                        // point of a read.
+                        for _ in 0..writes % 4_000 {
+                            std::hint::spin_loop();
+                        }
+                        writes = writes.wrapping_add(1);
+                    }
+                }
+            });
+            let accepted = (0..READS_DURING_THE_REWRITE)
+                .filter(|_| {
+                    engine_copy_rewritten_bytes(
+                        &copy_path,
+                        &copy_hash,
+                        &image_path,
+                        &other_hash,
+                        1 << 30,
+                        24,
+                    )
+                    .is_some()
+                })
+                .count();
+            stop.store(true, Ordering::SeqCst);
+            accepted
+        });
+        assert_eq!(accepted, 0);
+    }
+
+    /// Enough reads for the two moments of one to fall on either side of a
+    /// write many times over.
+    const READS_DURING_THE_REWRITE: usize = 3_000;
 
     /// The measurement lasts the scope's own looks, and at least two look
     /// intervals past the last attribution retry.
@@ -8571,6 +9387,554 @@ mod layout_hash_tests {
         delete.event_type = FimEventType::Delete;
         assert!(fim_layout_hash_work_item_for_event(&mut delete, &scope, handled_at).is_none());
         assert!(sensitive.layout_hash.is_none() && delete.layout_hash.is_none());
+    }
+
+    /// A layout on disk with the bundle's image and its engine
+    /// copy in the clean room (`.cr`), and the path of the engine's copy in
+    /// the working folder (`.be`, not written yet).
+    struct BundleLayout {
+        _dir: tempfile::TempDir,
+        image: PathBuf,
+        clean_room: PathBuf,
+        working: PathBuf,
+        bundle: Bundle,
+    }
+
+    fn bundle_layout_on_disk(signed: Signed) -> BundleLayout {
+        let layout = layout_on_disk();
+        let bundle = bundle(false, signed);
+        fs::write(&layout.image, &bundle.image).expect("write image");
+        fs::write(&layout.copy, &bundle.engine).expect("write the clean-room copy");
+        let temp = layout
+            .copy
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let working = temp
+            .join("{0F6C5E7B-3B1D-4C59-9A4E-2B568D648A83}")
+            .join(".be")
+            .join("bundle.exe");
+        fs::create_dir_all(working.parent().unwrap()).expect("working folder");
+        BundleLayout {
+            _dir: layout._dir,
+            image: layout.image,
+            clean_room: layout.copy,
+            working,
+            bundle,
+        }
+    }
+
+    /// Queue the measurement of `event`, a write in `scope`, handled at
+    /// `handled_at`, and put it in the store: its uid and its work.
+    fn handled(
+        store: &FimEventStore,
+        mut event: FimEvent,
+        scope: &FimLayoutHashScope,
+        handled_at: Instant,
+    ) -> (String, FimHashWorkItem) {
+        let work =
+            fim_layout_hash_work_item_for_event(&mut event, scope, handled_at).expect("in scope");
+        let uid = event.uid.clone();
+        store.insert(event);
+        (uid, work)
+    }
+
+    fn measurement_of(
+        store: &FimEventStore,
+        uid: &str,
+    ) -> (Option<String>, crate::fim_events::LayoutHashMeasurement) {
+        let event = store.events_by_uids(&[uid.to_string()]).remove(0);
+        (event.hash, event.layout_hash.expect("in scope"))
+    }
+
+    /// The bundle's engine copy in its clean room: the monitor reports both
+    /// hashes, and the count of the rewritten bytes, when both files are
+    /// there at the first look. Another content in its place, or a count over
+    /// the scope's bound: the two hashes alone.
+    #[test]
+    fn a_bundle_engine_copy_is_reported_with_its_rewritten_bytes() {
+        let rewritten = signed_bundle().rewritten();
+        for (what, signed, change_at, limit, expected) in [
+            (
+                "the copy",
+                Signed::EngineThenBundle,
+                None,
+                24,
+                Some(rewritten),
+            ),
+            (
+                "the copy, at the bound",
+                Signed::EngineThenBundle,
+                None,
+                rewritten,
+                Some(rewritten),
+            ),
+            (
+                "the copy, over the bound",
+                Signed::EngineThenBundle,
+                None,
+                rewritten - 1,
+                None,
+            ),
+            ("an engine never signed", Signed::Never, None, 24, Some(0)),
+            ("the whole bundle", Signed::BundleOnly, None, 0, Some(0)),
+            (
+                "another entry point",
+                Signed::EngineThenBundle,
+                Some(0xf0 + 24 + 16),
+                24,
+                None,
+            ),
+            ("another name in it", Signed::Never, Some(9_000), 24, None),
+            (
+                "the whole bundle, changed",
+                Signed::BundleOnly,
+                Some(9_000),
+                24,
+                None,
+            ),
+        ] {
+            let scope = FimLayoutHashScope {
+                max_patched_bytes: limit,
+                ..burn_scope(1 << 20)
+            };
+            let layout = bundle_layout_on_disk(signed);
+            let mut written = layout.bundle.engine.clone();
+            if let Some(at) = change_at {
+                written[at] ^= 0x55;
+                fs::write(&layout.clean_room, &written).expect("another content");
+            }
+            let store = FimEventStore::new();
+            let mut event = create_event(&layout.clean_room);
+            event.size = Some(written.len() as u64);
+            event.process_path = Some(layout.image.to_string_lossy().to_string());
+            let handled_at = Instant::now();
+            let (uid, work) = handled(&store, event, &scope, handled_at);
+            let after_the_first_look = std::cell::OnceCell::new();
+            run_looks(&store, work, handled_at, |since| {
+                if since > Duration::from_millis(FIM_HASH_QUIET_DELAY_MS) {
+                    after_the_first_look.get_or_init(|| {
+                        let (hash, mut measurement) = measurement_of(&store, &uid);
+                        // It could still change with the writer's name.
+                        assert!(measurement.measurable_until.take().is_some());
+                        (hash, measurement)
+                    });
+                }
+            });
+            let (hash, measurement) = measurement_of(&store, &uid);
+            assert_eq!(hash, Some(hash_of(&written)), "{what}");
+            assert_eq!(
+                measurement.writer_image_hash,
+                Some(hash_of(&layout.bundle.image)),
+                "{what}"
+            );
+            assert!(measurement.is_about(Some(&layout.image.to_string_lossy())));
+            assert_eq!(
+                measurement.writer_image_prefix_patched_bytes, expected,
+                "{what}"
+            );
+            assert_eq!(measurement.pending_until, None, "{what}");
+            // Both files measured at the first look: over from then on.
+            assert_eq!(after_the_first_look.into_inner(), Some((hash, measurement)));
+        }
+    }
+
+    /// A write named only by the first attribution retry, whose
+    /// writer's image is removed a few hundred milliseconds later (a bundle
+    /// run from a download folder its caller removes when it exits): looked
+    /// at again within the writer poll of the naming, so the image is read
+    /// while it is there. The image removed before any look could read it:
+    /// unmeasured.
+    #[test]
+    fn a_writer_named_late_is_read_before_its_image_goes() {
+        let scope = burn_scope(1 << 20);
+        let named_at = Duration::from_millis(FIM_ATTRIBUTION_RETRY_DELAYS_MS[0]);
+        for (removed_at, measured) in [
+            (named_at + Duration::from_millis(300), true),
+            (named_at - Duration::from_millis(300), false),
+        ] {
+            let layout = bundle_layout_on_disk(Signed::EngineThenBundle);
+            let store = FimEventStore::new();
+            let mut event = create_event(&layout.clean_room);
+            let handled_at = Instant::now();
+            let work = fim_layout_hash_work_item_for_event(&mut event, &scope, handled_at)
+                .expect("in scope");
+            let uid = event.uid.clone();
+            store.insert(event);
+            let image = layout.image.to_string_lossy().to_string();
+            let (mut named, mut removed) = (false, false);
+            run_looks(&store, work, handled_at, |since| {
+                if !removed && since >= removed_at {
+                    fs::remove_file(&layout.image).expect("remove the image");
+                    removed = true;
+                }
+                if !named && since >= named_at {
+                    store.update_process_attribution(
+                        &uid,
+                        Some("bundle.exe".to_string()),
+                        Some(image.clone()),
+                        Some(4242),
+                        false,
+                    );
+                    named = true;
+                }
+            });
+            let (hash, measurement) = measurement_of(&store, &uid);
+            assert_eq!(hash, Some(hash_of(&layout.bundle.engine)));
+            if measured {
+                assert_eq!(
+                    measurement.writer_image_hash,
+                    Some(hash_of(&layout.bundle.image))
+                );
+                assert_eq!(
+                    measurement.writer_image_prefix_patched_bytes,
+                    Some(layout.bundle.rewritten())
+                );
+            } else {
+                assert_eq!(measurement.writer_image_hash, None, "never read, gone");
+                assert_eq!(measurement.writer_image_prefix_patched_bytes, None);
+            }
+            assert_eq!(measurement.pending_until, None);
+        }
+    }
+
+    /// The events of one copy share its content. An event named
+    /// after the copy and the image are gone takes the hash and the
+    /// comparison another event of the same content took while both were
+    /// there, within the budget; past it, nothing.
+    #[test]
+    fn a_sibling_event_takes_the_comparison_taken_while_the_files_were_there() {
+        let scope = burn_scope(1 << 20);
+        let layout = bundle_layout_on_disk(Signed::EngineThenBundle);
+        let image = layout.image.to_string_lossy().to_string();
+        let store = FimEventStore::new();
+        let handled_at = Instant::now();
+
+        // The last write of the copy, named at once: measured at its first look.
+        let mut first = create_event(&layout.clean_room);
+        first.event_type = FimEventType::Modify;
+        first.uid = format!("{}-last", first.uid);
+        first.size = Some(layout.bundle.engine.len() as u64);
+        first.process_path = Some(image.clone());
+        let first_work =
+            fim_layout_hash_work_item_for_event(&mut first, &scope, handled_at).expect("in scope");
+        let first_uid = first.uid.clone();
+        store.insert(first);
+        run_looks(&store, first_work, handled_at, |_| {});
+        assert_eq!(
+            measurement_of(&store, &first_uid)
+                .1
+                .writer_image_prefix_patched_bytes,
+            Some(layout.bundle.rewritten())
+        );
+
+        for (handled_at, expected) in [
+            (handled_at, true),
+            // Its own looks all come later than the budget after the
+            // sibling's read: nothing stands for the files gone.
+            (
+                handled_at + layout_hash_budget(&scope) + Duration::from_secs(1),
+                false,
+            ),
+        ] {
+            let layout_files = [layout.clean_room.clone(), layout.image.clone()];
+            for file in &layout_files {
+                if !file.exists() {
+                    fs::write(
+                        file,
+                        if *file == layout.image {
+                            &layout.bundle.image
+                        } else {
+                            &layout.bundle.engine
+                        },
+                    )
+                    .expect("restore");
+                }
+            }
+            let mut early = create_event(&layout.clean_room);
+            early.uid = format!("{}-{}", early.uid, expected);
+            let work = fim_layout_hash_work_item_for_event(&mut early, &scope, handled_at)
+                .expect("in scope");
+            let uid = early.uid.clone();
+            store.insert(early);
+            let (mut gone, mut named) = (false, false);
+            let named_at = Duration::from_millis(FIM_ATTRIBUTION_RETRY_DELAYS_MS[1]);
+            run_looks(&store, work, handled_at, |since| {
+                // Content hashed at its second look; the files go before the
+                // last attribution retry names the writer.
+                if !gone && since >= Duration::from_secs(3) {
+                    for file in &layout_files {
+                        fs::remove_file(file).expect("remove");
+                    }
+                    gone = true;
+                }
+                if !named && since >= named_at {
+                    store.update_process_attribution(
+                        &uid,
+                        Some("bundle.exe".to_string()),
+                        Some(image.to_ascii_uppercase()),
+                        Some(4242),
+                        false,
+                    );
+                    named = true;
+                }
+            });
+            assert!(gone && named);
+            let (hash, measurement) = measurement_of(&store, &uid);
+            if expected {
+                assert_eq!(hash, Some(hash_of(&layout.bundle.engine)));
+                assert_eq!(
+                    measurement.writer_image_hash,
+                    Some(hash_of(&layout.bundle.image))
+                );
+                assert_eq!(
+                    measurement.writer_image_prefix_patched_bytes,
+                    Some(layout.bundle.rewritten())
+                );
+            } else {
+                assert_eq!(measurement.writer_image_hash, None);
+                assert_eq!(measurement.writer_image_prefix_patched_bytes, None);
+            }
+        }
+    }
+
+    /// The clean-room engine copies itself into the working
+    /// folder (`.be`) and exits; its copy in the clean room is removed
+    /// before the kernel session names the engine as the writer of the
+    /// `.be` copy. The engine's image is that clean-room copy, which the
+    /// monitor hashed as a write of the scope: its hash stands for the image,
+    /// and the `.be` copy equals it.
+    #[test]
+    fn an_engine_named_after_its_copy_is_gone_is_known_by_that_copy() {
+        let scope = burn_scope(1 << 20);
+        let layout = bundle_layout_on_disk(Signed::EngineThenBundle);
+        let store = FimEventStore::new();
+        let handled_at = Instant::now();
+
+        // The bundle's copy into the clean room, its writer named at once.
+        let mut clean_room = create_event(&layout.clean_room);
+        clean_room.size = Some(layout.bundle.engine.len() as u64);
+        clean_room.process_path = Some(layout.image.to_string_lossy().to_string());
+        let work = fim_layout_hash_work_item_for_event(&mut clean_room, &scope, handled_at)
+            .expect("in scope");
+        store.insert(clean_room);
+        run_looks(&store, work, handled_at, |_| {});
+
+        // The engine's copy into the working folder, named after the clean
+        // room is gone (the kernel session's path: other case, backslashes).
+        fs::write(&layout.working, &layout.bundle.engine).expect("write the working copy");
+        let mut working = create_event(&layout.working);
+        let engine_handled_at = handled_at + Duration::from_millis(400);
+        let work = fim_layout_hash_work_item_for_event(&mut working, &scope, engine_handled_at)
+            .expect("in scope");
+        let uid = working.uid.clone();
+        store.insert(working);
+        let engine_image = layout
+            .clean_room
+            .to_string_lossy()
+            .replace('/', "\\")
+            .to_ascii_uppercase();
+        let (mut gone, mut named) = (false, false);
+        run_looks(&store, work, engine_handled_at, |since| {
+            if !gone && since >= Duration::from_millis(1_900) {
+                fs::remove_file(&layout.clean_room).expect("remove the clean room copy");
+                gone = true;
+            }
+            if !named && since >= Duration::from_millis(FIM_ATTRIBUTION_RETRY_DELAYS_MS[0]) {
+                store.update_process_attribution(
+                    &uid,
+                    Some("bundle.exe".to_string()),
+                    Some(engine_image.clone()),
+                    Some(4343),
+                    false,
+                );
+                named = true;
+            }
+        });
+        let (hash, measurement) = measurement_of(&store, &uid);
+        assert_eq!(hash, Some(hash_of(&layout.bundle.engine)));
+        assert_eq!(
+            measurement.writer_image_hash,
+            Some(hash_of(&layout.bundle.engine))
+        );
+        assert_eq!(measurement.writer_image_prefix_patched_bytes, Some(0));
+    }
+
+    /// Which writer an event names while its write is measured, and what the
+    /// event must say in the end.
+    fn measured_through(
+        layout: &BundleLayout,
+        first: (&Path, bool),
+        then: &[(u64, &Path)],
+    ) -> (FimEvent, Vec<(Duration, FimEvent)>) {
+        let scope = burn_scope(1 << 20);
+        let store = FimEventStore::new();
+        let mut event = create_event(&layout.clean_room);
+        event.size = Some(layout.bundle.engine.len() as u64);
+        event.process_path = Some(first.0.to_string_lossy().to_string());
+        event.process_name = Some("first.exe".to_string());
+        event.writer_inferred = first.1;
+        let handled_at = Instant::now();
+        let (uid, work) = handled(&store, event, &scope, handled_at);
+        let current = || store.events_by_uids(std::slice::from_ref(&uid)).remove(0);
+        let mut seen = Vec::new();
+        let mut named = 0;
+        run_looks(&store, work, handled_at, |since| {
+            while then
+                .get(named)
+                .is_some_and(|(at, _)| since >= Duration::from_millis(*at))
+            {
+                assert!(store.supersede_actor(
+                    &uid,
+                    "later.exe".to_string(),
+                    then[named].1.to_string_lossy().to_string(),
+                    5000 + named as u32,
+                ));
+                // What a reader sees before the monitor looks again.
+                seen.push((since, current()));
+                named += 1;
+            }
+        });
+        assert_eq!(named, then.len(), "every later name was given");
+        (current(), seen)
+    }
+
+    /// The process that held the copy when it was reported (another program,
+    /// a guess) is measured first; the kernel session then names the bundle:
+    /// the event ends with the bundle's image and the count, and says it is
+    /// being measured from the naming on.
+    #[test]
+    fn a_writer_named_after_a_guess_was_measured_is_measured_itself() {
+        let layout = bundle_layout_on_disk(Signed::EngineThenBundle);
+        let scanner = layout.image.with_file_name("scanner.exe");
+        fs::write(&scanner, b"MZ another program").expect("write");
+        let (event, seen) = measured_through(
+            &layout,
+            (&scanner, true),
+            &[(FIM_ATTRIBUTION_RETRY_DELAYS_MS[0], &layout.image)],
+        );
+        let (named_at, at_the_naming) = &seen[0];
+        assert!(*named_at < Duration::from_millis(FIM_ATTRIBUTION_RETRY_DELAYS_MS[0] + 200));
+        let dropped = at_the_naming.layout_hash.as_ref().expect("in scope");
+        assert_eq!(dropped.writer_image_path, None);
+        assert_eq!(dropped.writer_image_hash, None);
+        assert_eq!(dropped.writer_image_prefix_patched_bytes, None);
+        assert!(dropped.pending_until.is_some(), "a reader waits for it");
+
+        let measurement = event.layout_hash.expect("in scope");
+        assert!(measurement.is_about(event.process_path.as_deref()));
+        assert_eq!(
+            measurement.writer_image_hash,
+            Some(hash_of(&layout.bundle.image))
+        );
+        assert_eq!(
+            measurement.writer_image_prefix_patched_bytes,
+            Some(layout.bundle.rewritten())
+        );
+        assert_eq!(measurement.pending_until, None);
+    }
+
+    /// The other way: the bundle is measured first, another program is then
+    /// named. Nothing measured of the bundle stays on the event: it carries
+    /// the other program's image, without a count, or nothing where that
+    /// image cannot be read.
+    #[test]
+    fn what_was_measured_of_a_replaced_writer_does_not_stay() {
+        for readable in [true, false] {
+            for guess in [true, false] {
+                let layout = bundle_layout_on_disk(Signed::EngineThenBundle);
+                let other = layout.image.with_file_name("other.exe");
+                if readable {
+                    fs::write(&other, b"MZ another program").expect("write");
+                }
+                let (event, seen) = measured_through(
+                    &layout,
+                    (&layout.image, guess),
+                    &[(FIM_ATTRIBUTION_RETRY_DELAYS_MS[1], &other)],
+                );
+                let dropped = seen[0].1.layout_hash.as_ref().expect("in scope");
+                assert_eq!(dropped.writer_image_prefix_patched_bytes, None);
+                assert_eq!(dropped.writer_image_hash, None);
+
+                let measurement = event.layout_hash.expect("in scope");
+                assert_eq!(event.process_path.as_deref(), other.to_str());
+                assert_eq!(
+                    measurement.writer_image_hash,
+                    readable.then(|| hash_of(b"MZ another program"))
+                );
+                assert_eq!(
+                    measurement.is_about(event.process_path.as_deref()),
+                    readable
+                );
+                assert_eq!(measurement.writer_image_prefix_patched_bytes, None);
+                assert_eq!(measurement.pending_until, None);
+            }
+        }
+    }
+
+    /// Named, replaced, named again: the first image's values come back with
+    /// its name, also when both changes fall between two looks.
+    #[test]
+    fn a_writer_named_again_is_measured_again() {
+        let layout = bundle_layout_on_disk(Signed::EngineThenBundle);
+        let other = layout.image.with_file_name("other.exe");
+        fs::write(&other, b"MZ another program").expect("write");
+        let [first, second] = [
+            FIM_ATTRIBUTION_RETRY_DELAYS_MS[0],
+            FIM_ATTRIBUTION_RETRY_DELAYS_MS[1],
+        ];
+        for then in [
+            [(first, other.as_path()), (second, layout.image.as_path())],
+            [(first, other.as_path()), (first, layout.image.as_path())],
+        ] {
+            let (event, _) = measured_through(&layout, (&layout.image, false), &then);
+            let measurement = event.layout_hash.expect("in scope");
+            assert!(measurement.is_about(layout.image.to_str()));
+            assert_eq!(
+                measurement.writer_image_hash,
+                Some(hash_of(&layout.bundle.image))
+            );
+            assert_eq!(
+                measurement.writer_image_prefix_patched_bytes,
+                Some(layout.bundle.rewritten())
+            );
+            assert_eq!(measurement.pending_until, None);
+        }
+    }
+
+    /// While the writer is only a guess, its image is measured and the event
+    /// still says the measurement may change, until the budget's end.
+    #[test]
+    fn a_guessed_writer_keeps_the_measurement_open() {
+        let layout = bundle_layout_on_disk(Signed::EngineThenBundle);
+        let scope = burn_scope(1 << 20);
+        for guess in [true, false] {
+            let store = FimEventStore::new();
+            let mut event = create_event(&layout.clean_room);
+            event.uid = format!("{}-{guess}", event.uid);
+            event.size = Some(layout.bundle.engine.len() as u64);
+            event.process_path = Some(layout.image.to_string_lossy().to_string());
+            event.writer_inferred = guess;
+            let handled_at = Instant::now();
+            let (uid, work) = handled(&store, event, &scope, handled_at);
+            let mut looks = 0;
+            let times = run_looks(&store, work, handled_at, |_| {
+                looks += 1;
+                if looks > 1 {
+                    let measurement = measurement_of(&store, &uid).1;
+                    assert!(measurement.writer_image_prefix_patched_bytes.is_some());
+                    assert_eq!(measurement.pending_until.is_some(), guess);
+                }
+            });
+            assert_eq!(measurement_of(&store, &uid).1.pending_until, None);
+            // A guess is looked at as often as an unnamed writer.
+            let interval = times[1] - times[0];
+            assert_eq!(interval <= LAYOUT_WRITER_POLL, guess, "{interval:?}");
+        }
     }
 
     /// Off Windows the monitor takes no layout hash scope: a watcher started

@@ -89,6 +89,14 @@ const FILE_LINK_INFORMATION_EX: u32 = 72;
 /// handle to it closes.
 const FILE_DELETE_ON_CLOSE: u32 = 0x0000_1000;
 
+/// `IoFlags` bit of a FileIo/Read or FileIo/Write: `IRP_PAGING_IO`, an
+/// operation the memory manager asked for.
+const IRP_PAGING_IO: u32 = 0x0000_0002;
+
+/// The System process. The lazy writer and the mapped page writer run in it
+/// and write out the pages every process dirties.
+pub const SYSTEM_PID: u32 = 4;
+
 /// What one FileIo initiation event did, as far as the attribution tables
 /// care. Paths are as the kernel spelled them (NT object paths, usually
 /// `\Device\HarddiskVolumeN\...`); callers canonicalize.
@@ -104,7 +112,12 @@ pub enum FileIoAction {
         deletes_on_close: bool,
     },
     /// A write through an open file object.
-    Write { file_object: u64 },
+    Write {
+        file_object: u64,
+        /// A paging write (`IRP_PAGING_IO`): the memory or cache manager
+        /// writing pages out, which carries what somebody wrote earlier.
+        paging: bool,
+    },
     /// The file object's last handle closed, or the object was released.
     Release { file_object: u64 },
     /// The delete disposition set through an open file object.
@@ -248,6 +261,9 @@ pub fn decode(opcode: u8, data: &[u8], ptr_size: usize) -> Option<FileIoAction> 
         FILEIO_WRITE => Some(FileIoAction::Write {
             // Offset (u64), IrpPtr, then FileObject.
             file_object: read_ptr(data, 8 + p, p)?,
+            // FileKey, TTID, IoSize, then IoFlags. A payload that ends
+            // before them is an ordinary write.
+            paging: read_u32(data, 8 + 3 * p + 8).is_some_and(|flags| flags & IRP_PAGING_IO != 0),
         }),
         FILEIO_CLEANUP | FILEIO_CLOSE => Some(FileIoAction::Release {
             file_object: read_ptr(data, p, p)?,
@@ -1782,23 +1798,37 @@ pub struct FileIoReading {
     pub object: Option<(u64, ObjectUse)>,
     /// Recorded as a write of the object's path in the write table: an open
     /// that creates or truncates the file, and every FileIo/Write through an
-    /// object whose path is known.
+    /// object whose path is known, except the System process's paging
+    /// writes ([`read_operation`]).
     pub table_write: bool,
 }
 
 /// Which operations write, and which use a file object (the session
 /// handler's rules, kept here so they are tested on every host).
 ///
-/// A paging write is read like any other write. It is the cache or the
-/// memory manager writing out pages a process dirtied through the cache or
-/// a mapped view, in the context of whichever thread triggered it, usually
-/// through a stream object no open names: such a write names no path and
-/// reaches no table. The access record does not ask who wrote: it asks
-/// through whose object a process operated ([`HolderStanding`]), and there
-/// a paging write is an operation of its issuer through the object like any
-/// other, which makes the issuer the first user of a stream object nobody
-/// opened.
-pub fn read_operation(opcode: u8, action: &FileIoAction) -> FileIoReading {
+/// A paging write is the cache or the memory manager writing out pages a
+/// process dirtied through the cache or a mapped view:
+///
+/// - in the context of the process that asked for the flush, it is that
+///   process's write, as any other;
+/// - in the System process ([`SYSTEM_PID`]: the lazy writer, the mapped page
+///   writer), it says nothing of who wrote: the pages are another process's,
+///   whose own write came before. It goes to no write table. It can go
+///   through the application's own file object, which an open names: until
+///   2.4.0 System was then the writer nearest before the event, and hid the
+///   application that had written the file a second before (a browser's
+///   store on a Windows 10 host: six files the browser created, "modified by
+///   System" 0.7 to 2.5 s later). A write System makes itself (a kernel
+///   component, the SMB server for a remote client) is not a paging write
+///   and is recorded.
+///
+/// The access record does not ask who wrote: it asks through whose object a
+/// process operated ([`HolderStanding`]), and there a paging write is an
+/// operation of its issuer through the object like any other, which makes
+/// the issuer the first user of a stream object nobody opened. System's own
+/// operations through an object another process owns are never read as a
+/// handle of its own ([`PathAccesses::standing`]).
+pub fn read_operation(opcode: u8, action: &FileIoAction, pid: u32) -> FileIoReading {
     let used = |file_object: u64| Some((file_object, ObjectUse::Use));
     match action {
         FileIoAction::Open {
@@ -1809,9 +1839,12 @@ pub fn read_operation(opcode: u8, action: &FileIoAction) -> FileIoReading {
             object: file_object.map(|file_object| (file_object, ObjectUse::Open)),
             table_write: *writes,
         },
-        FileIoAction::Write { file_object } => FileIoReading {
+        FileIoAction::Write {
+            file_object,
+            paging,
+        } => FileIoReading {
             object: used(*file_object),
-            table_write: true,
+            table_write: !(*paging && pid == SYSTEM_PID),
         },
         FileIoAction::Release { file_object } => FileIoReading {
             object: Some((
@@ -2002,7 +2035,9 @@ pub enum HolderStanding {
     /// handle reaches an object then: only a kernel reference does, as an
     /// antivirus engine's file system filter holds on the object of a file
     /// just written while it scans it. Such a process holds the file without
-    /// having opened or written it.
+    /// having opened or written it. For the System process, any operation
+    /// through an object another process owns: the cache writes a file out
+    /// through its opener's object, whether or not a handle is still open.
     AnothersObject,
     /// The record dropped what it saw of the file around that moment (its
     /// bound, [`FILE_ACCESS_MAX_PATHS`]), or may lack operations on the file
@@ -2525,6 +2560,12 @@ impl PathAccesses {
                 // An object whose operations the record may lack: its close
                 // may be among them.
                 _ if object_unsure => {}
+                // The cache writes a file out in the System process, through
+                // the object of the process that opened it, while that
+                // process still has it open: no handle of System's.
+                _ if pid == SYSTEM_PID && object.owner() != Some(SYSTEM_PID) => {
+                    through_anothers = true;
+                }
                 // While a handle was open, or no close of the last handle
                 // was seen: through a handle, the object's own (its opener,
                 // its first user) or one duplicated or inherited.
@@ -4144,7 +4185,7 @@ mod tests {
             let Some(action) = decode(opcode, payload, 8) else {
                 return;
             };
-            let reading = read_operation(opcode, &action);
+            let reading = read_operation(opcode, &action, pid);
             if let (Some((fo, _)), Some(key)) = (reading.object, file_key) {
                 let table = &self.access_table;
                 let outcomes =
@@ -4175,7 +4216,7 @@ mod tests {
                         }
                     }
                     FileIoAction::Access { file_object }
-                    | FileIoAction::Write { file_object }
+                    | FileIoAction::Write { file_object, .. }
                     | FileIoAction::SetInfo { file_object, .. } => {
                         let name = self.objects.name_at(file_object, file_key, at_us);
                         self.note(None, None, file_key, &name, at_us);
@@ -4214,7 +4255,7 @@ mod tests {
                         self.record(Table::Writes, &path, at_ms, pid);
                     }
                 }
-                FileIoAction::Write { file_object } => {
+                FileIoAction::Write { file_object, .. } => {
                     let name = self.objects.name_at(file_object, file_key, at_us);
                     self.note(Some(pid), reading.object, file_key, &name, at_us);
                     if let (Some(path), true) = (name.known(), reading.table_write) {
@@ -4396,6 +4437,175 @@ mod tests {
             )
             .map(|closer| (closer.pid, closer.measured))
         }
+    }
+
+    /// The cache writes a file out in the System process, through the object
+    /// the application opened, while the application still holds it: on a
+    /// Windows 10 host a browser's store files, created by the browser, read
+    /// "modified by System" about a second later. The sequence is built from
+    /// those events (the host kept no trace): the create, the browser's
+    /// writes, the lazy writer's paging write, the notification it raises.
+    /// System is not the writer nearest before it, and does not hold the
+    /// file; the browser is, and does.
+    #[test]
+    fn a_lazy_write_does_not_hide_the_process_that_wrote() {
+        const BROWSER: u32 = 12652;
+        const OTHER: u32 = 7100;
+        const W: u64 = 0xffff_880d_b4f9_8e70;
+        const X: u64 = 0xffff_880d_b4f9_9190;
+        const K: u64 = 0xffff_cf07_a2e5_1710;
+        let log = r"\Device\HarddiskVolume3\Users\u\AppData\Local\Google\Chrome\User Data\Default\Local Extension Settings\ext\013763.log";
+        let s = 1_798_365_000_000_000u64;
+        let at = |ms: u64| s + ms * 1_000;
+        let at_ms = |ms: u64| at(ms) / 1_000;
+        let mut replay = Replay::new();
+        replay.apply(
+            BROWSER,
+            at(0),
+            FILEIO_CREATE,
+            &rec_open(W, 0x0500_0060, log),
+        );
+        replay.apply(BROWSER, at(1), FILEIO_WRITE, &rec_rw(W, K, 0x0006_0a00));
+        replay.apply(
+            SYSTEM_PID,
+            at(1_300),
+            FILEIO_WRITE,
+            &rec_rw(W, K, 0x0006_0003),
+        );
+        assert_eq!(replay.writer(log, at_ms(1_304)), Some(BROWSER));
+        assert_eq!(
+            replay.standing(log, SYSTEM_PID, at_ms(1_304)),
+            HolderStanding::AnothersObject
+        );
+        assert_eq!(
+            replay.standing(log, BROWSER, at_ms(1_304)),
+            HolderStanding::OwnObject
+        );
+        // Another process writes the browser's file, and the cache writes
+        // that out: the other process is named, not the browser, not System.
+        replay.apply(
+            OTHER,
+            at(2_000),
+            FILEIO_CREATE,
+            &rec_open(X, 0x0100_0060, log),
+        );
+        replay.apply(OTHER, at(2_001), FILEIO_WRITE, &rec_rw(X, K, 0x0006_0a00));
+        replay.apply(
+            SYSTEM_PID,
+            at(2_900),
+            FILEIO_WRITE,
+            &rec_rw(W, K, 0x0006_0003),
+        );
+        assert_eq!(replay.writer(log, at_ms(2_904)), Some(OTHER));
+        // A process that flushes its own pages is the writer.
+        replay.apply(BROWSER, at(3_500), FILEIO_WRITE, &rec_rw(W, K, 0x0006_0043));
+        assert_eq!(replay.writer(log, at_ms(3_504)), Some(BROWSER));
+        // A write System makes itself (a kernel component, a remote client
+        // through the SMB server) stays its own.
+        replay.apply(
+            SYSTEM_PID,
+            at(4_000),
+            FILEIO_WRITE,
+            &rec_rw(X, K, 0x0006_0a00),
+        );
+        assert_eq!(replay.writer(log, at_ms(4_004)), Some(SYSTEM_PID));
+    }
+
+    /// A file written elsewhere, written out by the cache there, then moved
+    /// into the browser's profile: the rename carries the browser's write,
+    /// so the creation notified at the new name is the browser's. A rename
+    /// carries only its requester's write, and only the nearest before it:
+    /// until 2.4.0 the lazy writer's was nearer, so nothing was carried and
+    /// the new name had no writer.
+    #[test]
+    fn a_moved_file_carries_its_writer_past_a_lazy_write() {
+        const BROWSER: u32 = 12652;
+        const W: u64 = 0xffff_880d_b4f9_8e70;
+        const MOVE: u64 = 0xffff_880d_b4f9_9190;
+        const K: u64 = 0xffff_cf07_a2e5_1710;
+        let from = r"\Device\HarddiskVolume3\Users\u\AppData\Local\Temp\chrome_unpack\model.crx3";
+        let to = r"\Device\HarddiskVolume3\Users\u\AppData\Local\Google\Chrome\User Data\Component\1\model.crx3";
+        let s = 1_798_365_000_000_000u64;
+        let at = |ms: u64| s + ms * 1_000;
+        let mut replay = Replay::new();
+        replay.apply(
+            BROWSER,
+            at(0),
+            FILEIO_CREATE,
+            &rec_open(W, 0x0200_0060, from),
+        );
+        replay.apply(BROWSER, at(1), FILEIO_WRITE, &rec_rw(W, K, 0x0006_0a00));
+        replay.apply(
+            SYSTEM_PID,
+            at(900),
+            FILEIO_WRITE,
+            &rec_rw(W, K, 0x0006_0003),
+        );
+        replay.apply(BROWSER, at(950), FILEIO_CLEANUP, &rec_simple(W, K));
+        replay.apply(
+            BROWSER,
+            at(1_000),
+            FILEIO_CREATE,
+            &rec_open(MOVE, 0x0120_4020, from),
+        );
+        replay.apply(
+            BROWSER,
+            at(1_001),
+            FILEIO_RENAME_PATH,
+            &rec_path_op(MOVE, K, 10, to),
+        );
+        assert_eq!(replay.writer(to, at(1_010) / 1_000), Some(BROWSER));
+    }
+
+    /// What System holds: a file it opened itself (the SMB server for a
+    /// remote client) is its own, and its writes there are recorded. Pages
+    /// written out for a file nobody was seen writing name no writer.
+    #[test]
+    fn the_system_process_is_named_for_its_own_operations_only() {
+        const BROWSER: u32 = 12652;
+        const W: u64 = 0xffff_880d_b4f9_8e70;
+        const REMOTE: u64 = 0xffff_880d_b4f9_9190;
+        const K: u64 = 0xffff_cf07_a2e5_1710;
+        let store =
+            r"\Device\HarddiskVolume3\Users\u\AppData\Local\Google\Chrome\User Data\Local State";
+        let s = 1_798_365_000_000_000u64;
+        let at = |ms: u64| s + ms * 1_000;
+        let mut replay = Replay::new();
+        // Opened as it was, never written through the object: a view.
+        replay.apply(
+            BROWSER,
+            at(0),
+            FILEIO_CREATE,
+            &rec_open(W, 0x0100_0060, store),
+        );
+        replay.apply(
+            SYSTEM_PID,
+            at(500),
+            FILEIO_WRITE,
+            &rec_rw(W, K, 0x0006_0003),
+        );
+        assert_eq!(replay.writer(store, at(510) / 1_000), None);
+        replay.apply(
+            SYSTEM_PID,
+            at(1_000),
+            FILEIO_CREATE,
+            &rec_open(REMOTE, 0x0100_0060, store),
+        );
+        assert_eq!(
+            replay.standing(store, SYSTEM_PID, at(1_010) / 1_000),
+            HolderStanding::OwnObject
+        );
+        assert!(!holder_is_a_guess(
+            replay.standing(store, SYSTEM_PID, at(1_010) / 1_000),
+            false
+        ));
+        replay.apply(
+            SYSTEM_PID,
+            at(1_020),
+            FILEIO_WRITE,
+            &rec_rw(REMOTE, K, 0x0006_0a00),
+        );
+        assert_eq!(replay.writer(store, at(1_030) / 1_000), Some(SYSTEM_PID));
     }
 
     /// The FileIo events of one save by replace, as the kernel logger
@@ -4754,14 +4964,16 @@ mod tests {
 
     /// Which operations write and which use a file object
     /// (`read_operation`). A paging write (`IoFlags` 0x43: a flush in its
-    /// issuer's context; 0x03: the lazy writer) is read like any other
-    /// write: a table write when its object names a path, and an operation
-    /// of its issuer through the object.
+    /// issuer's context; 0x03: the lazy writer) is an operation of its
+    /// issuer through the object, and a table write when its object names a
+    /// path, unless the System process issued it.
     #[test]
     fn the_reading_of_each_operation() {
-        let read = |opcode: u8, payload: &[u8]| {
-            read_operation(opcode, &decode(opcode, payload, 8).expect("decoded"))
+        const WRITER: u32 = 3544;
+        let read_as = |pid: u32, opcode: u8, payload: &[u8]| {
+            read_operation(opcode, &decode(opcode, payload, 8).expect("decoded"), pid)
         };
+        let read = |opcode: u8, payload: &[u8]| read_as(WRITER, opcode, payload);
         const K: u64 = 0xffff_cf07_a2be_1b90;
         // A creating open is a write of its path and makes the object the
         // opener's; a plain open only the latter.
@@ -4787,6 +4999,16 @@ mod tests {
                     table_write: true
                 },
                 "IoFlags {io_flags:#x}"
+            );
+            // The System process's paging write is an operation of the
+            // object and no one's write; its own write is recorded.
+            assert_eq!(
+                read_as(SYSTEM_PID, FILEIO_WRITE, &rec_rw(FO, K, io_flags)),
+                FileIoReading {
+                    object: Some((FO, ObjectUse::Use)),
+                    table_write: io_flags & 2 == 0
+                },
+                "System, IoFlags {io_flags:#x}"
             );
         }
         assert_eq!(
@@ -6681,8 +6903,48 @@ mod tests {
         ptr(&mut rw, KEY, 8);
         assert_eq!(
             decode(FILEIO_WRITE, &rw, 8),
-            Some(FileIoAction::Write { file_object: FO })
+            Some(FileIoAction::Write {
+                file_object: FO,
+                paging: false,
+            })
         );
+        // `IoFlags` follows the key, the thread and the size, with 8- and
+        // 4-byte pointers; a payload that ends before it is an ordinary
+        // write.
+        for (io_flags, paging) in [
+            (0x0006_0a00u32, false),
+            (0x0006_0043, true),
+            (0x0006_0003, true),
+            (0, false),
+        ] {
+            for ptr_size in [8usize, 4] {
+                let mut full = Vec::new();
+                full.extend_from_slice(&0u64.to_le_bytes());
+                ptr(&mut full, IRP, ptr_size);
+                ptr(&mut full, FO, ptr_size);
+                ptr(&mut full, KEY, ptr_size);
+                full.extend_from_slice(&0xffff_ffffu32.to_le_bytes()); // TTID
+                full.extend_from_slice(&0xffff_ffffu32.to_le_bytes()); // IoSize
+                let cut = decode(FILEIO_WRITE, &full, ptr_size);
+                full.extend_from_slice(&io_flags.to_le_bytes());
+                let file_object = if ptr_size == 8 { FO } else { FO as u32 as u64 };
+                assert_eq!(
+                    decode(FILEIO_WRITE, &full, ptr_size),
+                    Some(FileIoAction::Write {
+                        file_object,
+                        paging
+                    }),
+                    "{io_flags:#x}, {ptr_size}"
+                );
+                assert_eq!(
+                    cut,
+                    Some(FileIoAction::Write {
+                        file_object,
+                        paging: false
+                    })
+                );
+            }
+        }
         let mut simple = Vec::new();
         ptr(&mut simple, IRP, 8);
         ptr(&mut simple, FO, 8);

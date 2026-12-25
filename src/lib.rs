@@ -7,11 +7,24 @@ pub mod asn_v6_db;
 pub mod blacklists;
 pub mod blacklists_db;
 pub mod broadcast;
+/// The engine a WiX Burn bundle copies out of its image, from the bundle's
+/// own headers (pure; tested on every host). The file monitor reads it on
+/// Windows only.
+#[cfg(all(feature = "fim", any(target_os = "windows", test)))]
+mod burn_engine;
 #[cfg(all(
     any(target_os = "macos", target_os = "linux", target_os = "windows"),
     feature = "packetcapture"
 ))]
 pub mod capture;
+/// Why a packet capture did not start, and when that is logged.
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux", target_os = "windows"),
+    feature = "packetcapture"
+))]
+pub mod capture_start;
+/// Bounded waits for child processes that never leave a zombie behind.
+pub mod child_reap;
 pub mod cloud_model_fallback;
 /// Recent cold credential-file opens (kernel open notifications).
 pub mod credential_opens;
@@ -27,6 +40,9 @@ pub mod error;
 pub mod etw_fileio_payload;
 /// ETW kernel `Process` payload decoding (pure; tested on every host).
 pub mod etw_process_payload;
+/// Process starts held until Windows names their image (pure; tested on every
+/// host).
+pub mod etw_start_hold;
 #[cfg(all(
     any(target_os = "macos", target_os = "linux", target_os = "windows"),
     feature = "fim"
@@ -55,6 +71,10 @@ pub mod fim_events;
 /// `ebpf` feature set for the `nix` dependency and `fim` for the watcher.
 #[cfg(all(target_os = "linux", feature = "fim", feature = "ebpf"))]
 pub mod fim_fanotify;
+/// Whether a process's descriptor holds the file its path names for reading
+/// (Linux; its rules are pure and tested on every host).
+#[cfg(any(target_os = "linux", test))]
+mod held_file;
 pub mod interface;
 pub mod ip;
 #[cfg(all(
@@ -99,6 +119,11 @@ pub mod own_checks;
 ))]
 pub mod packets;
 pub mod packetstats;
+#[cfg(any(
+    all(any(target_os = "macos", target_os = "linux"), feature = "fim"),
+    all(target_os = "linux", feature = "ebpf")
+))]
+mod plain_open;
 pub mod port_info;
 pub mod port_vulns;
 pub mod port_vulns_db;
