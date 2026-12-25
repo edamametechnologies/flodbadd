@@ -331,7 +331,7 @@ mod tests {
 
         // "Apple, Inc." is what the OUI database actually reports for every
         // Apple device on a LAN, and it used to resolve to zero
-        // vulnerabilities while the bare "Apple" key carries 70.
+        // vulnerabilities while the bare "Apple" key carries a list.
         let bare = get_vulns_of_vendor("Apple").await;
         assert!(
             !bare.is_empty(),
@@ -369,11 +369,15 @@ mod tests {
     async fn test_get_vulns_of_vendor() {
         setup();
         clear_caches().await;
-        let vendor = "6Wind";
+        // Any vendor of the list. Which vendors it holds changes with every
+        // rebuild, and the update tests of this module replace the embedded
+        // list with the published one, so no name is assumed here.
+        let vendors = get_vendors().await;
+        let vendor = vendors.first().expect("the list holds no vendor");
         let vulns = get_vulns_of_vendor(vendor).await;
         assert!(
             !vulns.is_empty(),
-            "Vulnerabilities for the vendor should not be empty"
+            "{vendor} is in the list with no vulnerability"
         );
     }
 
