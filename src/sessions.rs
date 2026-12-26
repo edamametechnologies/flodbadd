@@ -281,6 +281,83 @@ impl SessionL7 {
     pub fn log_identity(&self) -> SessionL7LogIdentity<'_> {
         SessionL7LogIdentity(self)
     }
+
+    const INTERPRETER_BASENAMES: &[&str] = &[
+        "bash",
+        "sh",
+        "dash",
+        "zsh",
+        "fish",
+        "ksh",
+        "csh",
+        "tcsh",
+        "python3",
+        "python",
+        "python3.10",
+        "python3.11",
+        "python3.12",
+        "python3.13",
+        "perl",
+        "ruby",
+        "node",
+        "deno",
+        "bun",
+    ];
+
+    const TMP_PREFIXES: &[&str] = &["/tmp/", "/var/tmp/", "/dev/shm/"];
+
+    fn extract_script_path(exe_path: &str, cmd: &[String]) -> Option<String> {
+        if cmd.len() < 2 || exe_path.is_empty() {
+            return None;
+        }
+        let base = std::path::Path::new(exe_path)
+            .file_name()
+            .map(|f| f.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if Self::INTERPRETER_BASENAMES
+            .iter()
+            .any(|i| base == *i || base.starts_with(&format!("{i}.")))
+        {
+            let candidate = &cmd[1];
+            if !candidate.starts_with('-') {
+                return Some(candidate.clone());
+            }
+            if cmd.len() > 2 && !cmd[2].starts_with('-') {
+                return Some(cmd[2].clone());
+            }
+        }
+        None
+    }
+
+    /// What the ancestors' command lines say of a process: the script its
+    /// parent and its grandparent run, and whether the process comes from a
+    /// temporary directory. Whatever fills in the ancestors of a `SessionL7`
+    /// (the process list, `/proc`, the Endpoint Security table) calls this
+    /// last, so the answer does not depend on which of them answered.
+    pub fn note_ancestor_scripts(&mut self) {
+        self.parent_script_path =
+            Self::extract_script_path(&self.parent_process_path, &self.parent_cmd);
+        self.grandparent_script_path =
+            Self::extract_script_path(&self.grandparent_process_path, &self.grandparent_cmd);
+        self.spawned_from_tmp = self.spawned_from_tmp || self.originates_from_tmp();
+    }
+
+    fn originates_from_tmp(&self) -> bool {
+        [
+            &self.process_path,
+            &self.parent_process_path,
+            &self.grandparent_process_path,
+        ]
+        .into_iter()
+        .chain(&self.parent_script_path)
+        .chain(&self.grandparent_script_path)
+        .chain(self.cmd.iter().take(2))
+        .any(|path| {
+            Self::TMP_PREFIXES
+                .iter()
+                .any(|prefix| path.starts_with(prefix))
+        })
+    }
 }
 
 /// A [`SessionL7`] as a log line shows it: pid, process name and image path.
@@ -1285,6 +1362,70 @@ mod tests {
         source: DomainResolutionType,
     ) -> Option<(String, DomainResolutionType)> {
         Some((name.to_string(), source))
+    }
+
+    /// The scripts the ancestors run, and what they say of a process's origin.
+    #[test]
+    fn the_scripts_of_the_ancestors_are_named_from_their_command_lines() {
+        let argv = |words: &[&str]| words.iter().map(|word| word.to_string()).collect();
+        let started_by = |parent: (&str, &[&str]), grandparent: (&str, &[&str])| {
+            let mut l7 = SessionL7 {
+                process_path: "/usr/bin/curl".to_string(),
+                cmd: argv(&["curl", "https://example.com"]),
+                parent_process_path: parent.0.to_string(),
+                parent_cmd: argv(parent.1),
+                grandparent_process_path: grandparent.0.to_string(),
+                grandparent_cmd: argv(grandparent.1),
+                ..SessionL7::default()
+            };
+            l7.note_ancestor_scripts();
+            (
+                l7.parent_script_path,
+                l7.grandparent_script_path,
+                l7.spawned_from_tmp,
+            )
+        };
+        let worker = "/home/me/.paseo/worker.mjs";
+        let node: (&str, &[&str]) = ("/usr/bin/node", &["node", worker, "--worker"]);
+        // A login shell runs no script; its parent does.
+        assert_eq!(
+            started_by(("/bin/bash", &["/bin/bash"]), node),
+            (None, Some(worker.to_string()), false)
+        );
+        // A script in a temporary directory, whichever ancestor runs it.
+        let dropped: (&str, &[&str]) = ("/bin/bash", &["bash", "/tmp/run.sh"]);
+        let run = Some("/tmp/run.sh".to_string());
+        assert_eq!(
+            started_by(dropped, node),
+            (run.clone(), Some(worker.to_string()), true)
+        );
+        assert_eq!(
+            started_by(("/bin/bash", &["-bash"]), dropped),
+            (None, run, true)
+        );
+        // An argument of a program that is no interpreter is no script.
+        assert_eq!(
+            started_by(("/usr/bin/vim", &["vim", "/tmp/notes"]), ("", &[])),
+            (None, None, false)
+        );
+    }
+
+    /// What a source already found stays, and a second call changes nothing.
+    #[test]
+    fn noting_the_scripts_again_changes_nothing() {
+        let mut l7 = SessionL7 {
+            process_path: "/usr/bin/curl".to_string(),
+            parent_process_path: "/bin/sh".to_string(),
+            parent_cmd: vec!["sh".to_string(), "/opt/run.sh".to_string()],
+            spawned_from_tmp: true,
+            ..SessionL7::default()
+        };
+        l7.note_ancestor_scripts();
+        let once = l7.clone();
+        l7.note_ancestor_scripts();
+        assert_eq!(l7, once);
+        assert!(l7.spawned_from_tmp);
+        assert_eq!(l7.parent_script_path.as_deref(), Some("/opt/run.sh"));
     }
 
     /// A log line names the process and never carries its command lines or

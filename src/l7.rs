@@ -2370,49 +2370,34 @@ impl FlodbaddL7 {
                     grandparent_cmd,
                 ) = Self::resolve_grandparent_sysinfo(parent_pid, pid_to_process);
 
-                let parent_script_path =
-                    Self::extract_script_path(&parent_process_path, &parent_cmd);
-                let grandparent_script_path =
-                    Self::extract_script_path(&grandparent_process_path, &grandparent_cmd);
-
-                let spawned_from_tmp = Self::originates_from_tmp(
-                    &process_path,
-                    &parent_process_path,
-                    parent_script_path.as_deref(),
-                    &grandparent_process_path,
-                    grandparent_script_path.as_deref(),
-                    &cmd,
-                );
-
-                return Some((
-                    SessionL7 {
-                        pid: socket_pid,
-                        process_name,
-                        process_path,
-                        username,
-                        cmd,
-                        cwd,
-                        memory,
-                        start_time: process_start_time,
-                        run_time,
-                        cpu_usage,
-                        accumulated_cpu_time,
-                        disk_usage,
-                        open_files,
-                        parent_pid,
-                        parent_process_name,
-                        parent_process_path,
-                        parent_cmd,
-                        parent_script_path,
-                        grandparent_pid,
-                        grandparent_process_name,
-                        grandparent_process_path,
-                        grandparent_cmd,
-                        grandparent_script_path,
-                        spawned_from_tmp,
-                    },
-                    process_start_time,
-                ));
+                let mut l7 = SessionL7 {
+                    pid: socket_pid,
+                    process_name,
+                    process_path,
+                    username,
+                    cmd,
+                    cwd,
+                    memory,
+                    start_time: process_start_time,
+                    run_time,
+                    cpu_usage,
+                    accumulated_cpu_time,
+                    disk_usage,
+                    open_files,
+                    parent_pid,
+                    parent_process_name,
+                    parent_process_path,
+                    parent_cmd,
+                    parent_script_path: None,
+                    grandparent_pid,
+                    grandparent_process_name,
+                    grandparent_process_path,
+                    grandparent_cmd,
+                    grandparent_script_path: None,
+                    spawned_from_tmp: false,
+                };
+                l7.note_ancestor_scripts();
+                return Some((l7, process_start_time));
             }
         }
         None
@@ -2496,47 +2481,34 @@ impl FlodbaddL7 {
         let (grandparent_pid, grandparent_process_name, grandparent_process_path, grandparent_cmd) =
             Self::resolve_grandparent_sysinfo(parent_pid, pid_to_process);
 
-        let parent_script_path = Self::extract_script_path(&parent_process_path, &parent_cmd);
-        let grandparent_script_path =
-            Self::extract_script_path(&grandparent_process_path, &grandparent_cmd);
-        let spawned_from_tmp = Self::originates_from_tmp(
-            &process_path,
-            &parent_process_path,
-            parent_script_path.as_deref(),
-            &grandparent_process_path,
-            grandparent_script_path.as_deref(),
-            &cmd,
-        );
-
-        Some((
-            SessionL7 {
-                pid,
-                process_name,
-                process_path,
-                username,
-                cmd,
-                cwd,
-                memory,
-                start_time: process_start_time,
-                run_time,
-                cpu_usage,
-                accumulated_cpu_time,
-                disk_usage,
-                open_files,
-                parent_pid,
-                parent_process_name,
-                parent_process_path,
-                parent_cmd,
-                parent_script_path,
-                grandparent_pid,
-                grandparent_process_name,
-                grandparent_process_path,
-                grandparent_cmd,
-                grandparent_script_path,
-                spawned_from_tmp,
-            },
-            process_start_time,
-        ))
+        let mut l7 = SessionL7 {
+            pid,
+            process_name,
+            process_path,
+            username,
+            cmd,
+            cwd,
+            memory,
+            start_time: process_start_time,
+            run_time,
+            cpu_usage,
+            accumulated_cpu_time,
+            disk_usage,
+            open_files,
+            parent_pid,
+            parent_process_name,
+            parent_process_path,
+            parent_cmd,
+            parent_script_path: None,
+            grandparent_pid,
+            grandparent_process_name,
+            grandparent_process_path,
+            grandparent_cmd,
+            grandparent_script_path: None,
+            spawned_from_tmp: false,
+        };
+        l7.note_ancestor_scripts();
+        Some((l7, process_start_time))
     }
 
     /// Build L7 data from a fresh process snapshot after libproc already
@@ -2611,37 +2583,35 @@ impl FlodbaddL7 {
         let open_files = crate::open_files::aggregate_open_files(
             crate::open_files::session_open_file_paths(pid),
         );
-        let spawned_from_tmp = Self::originates_from_tmp(&process_path, "", None, "", None, &cmd);
 
-        Some((
-            SessionL7 {
-                pid,
-                process_name,
-                process_path,
-                username: String::new(),
-                cmd,
-                cwd: None,
-                memory: 0,
-                start_time: 0,
-                run_time: 0,
-                cpu_usage: 0,
-                accumulated_cpu_time: 0,
-                disk_usage: SessionProcessDiskUsage::default(),
-                open_files,
-                parent_pid: None,
-                parent_process_name: String::new(),
-                parent_process_path: String::new(),
-                parent_cmd: Vec::new(),
-                parent_script_path: None,
-                grandparent_pid: None,
-                grandparent_process_name: String::new(),
-                grandparent_process_path: String::new(),
-                grandparent_cmd: Vec::new(),
-                grandparent_script_path: None,
-                spawned_from_tmp,
-            },
-            0,
-        ))
+        let mut l7 = SessionL7 {
+            pid,
+            process_name,
+            process_path,
+            username: String::new(),
+            cmd,
+            cwd: None,
+            memory: 0,
+            start_time: 0,
+            run_time: 0,
+            cpu_usage: 0,
+            accumulated_cpu_time: 0,
+            disk_usage: SessionProcessDiskUsage::default(),
+            open_files,
+            parent_pid: None,
+            parent_process_name: String::new(),
+            parent_process_path: String::new(),
+            parent_cmd: Vec::new(),
+            parent_script_path: None,
+            grandparent_pid: None,
+            grandparent_process_name: String::new(),
+            grandparent_process_path: String::new(),
+            grandparent_cmd: Vec::new(),
+            grandparent_script_path: None,
+            spawned_from_tmp: false,
+        };
+        l7.note_ancestor_scripts();
+        Some((l7, 0))
     }
 
     /// Enrich an eBPF-produced SessionL7 with parent lineage, open_files,
@@ -2735,17 +2705,7 @@ impl FlodbaddL7 {
             crate::open_files::session_open_file_paths(pid),
         );
 
-        l7.parent_script_path = Self::extract_script_path(&l7.parent_process_path, &l7.parent_cmd);
-        l7.grandparent_script_path =
-            Self::extract_script_path(&l7.grandparent_process_path, &l7.grandparent_cmd);
-        l7.spawned_from_tmp = Self::originates_from_tmp(
-            &l7.process_path,
-            &l7.parent_process_path,
-            l7.parent_script_path.as_deref(),
-            &l7.grandparent_process_path,
-            l7.grandparent_script_path.as_deref(),
-            &l7.cmd,
-        );
+        l7.note_ancestor_scripts();
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -2813,83 +2773,6 @@ impl FlodbaddL7 {
                 break;
             }
         }
-    }
-
-    const INTERPRETER_BASENAMES: &[&str] = &[
-        "bash",
-        "sh",
-        "dash",
-        "zsh",
-        "fish",
-        "ksh",
-        "csh",
-        "tcsh",
-        "python3",
-        "python",
-        "python3.10",
-        "python3.11",
-        "python3.12",
-        "python3.13",
-        "perl",
-        "ruby",
-        "node",
-        "deno",
-        "bun",
-    ];
-
-    const TMP_PREFIXES: &[&str] = &["/tmp/", "/var/tmp/", "/dev/shm/"];
-
-    fn extract_script_path(exe_path: &str, cmd: &[String]) -> Option<String> {
-        if cmd.len() < 2 || exe_path.is_empty() {
-            return None;
-        }
-        let base = std::path::Path::new(exe_path)
-            .file_name()
-            .map(|f| f.to_string_lossy().to_string())
-            .unwrap_or_default();
-        if Self::INTERPRETER_BASENAMES
-            .iter()
-            .any(|i| base == *i || base.starts_with(&format!("{i}.")))
-        {
-            let candidate = &cmd[1];
-            if !candidate.starts_with('-') {
-                return Some(candidate.clone());
-            }
-            if cmd.len() > 2 && !cmd[2].starts_with('-') {
-                return Some(cmd[2].clone());
-            }
-        }
-        None
-    }
-
-    fn originates_from_tmp(
-        process_path: &str,
-        parent_process_path: &str,
-        parent_script_path: Option<&str>,
-        grandparent_process_path: &str,
-        grandparent_script_path: Option<&str>,
-        cmd: &[String],
-    ) -> bool {
-        let check = |p: &str| Self::TMP_PREFIXES.iter().any(|pfx| p.starts_with(pfx));
-        if check(process_path) || check(parent_process_path) || check(grandparent_process_path) {
-            return true;
-        }
-        if let Some(script) = parent_script_path {
-            if check(script) {
-                return true;
-            }
-        }
-        if let Some(script) = grandparent_script_path {
-            if check(script) {
-                return true;
-            }
-        }
-        for arg in cmd.iter().take(2) {
-            if check(arg) {
-                return true;
-            }
-        }
-        false
     }
 
     /// Merge sensitive open_files from a previous L7 resolution into `l7_data`.

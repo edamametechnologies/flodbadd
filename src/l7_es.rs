@@ -1715,6 +1715,39 @@ mod macos {
             }
         }
 
+        /// The row as a session's process.
+        fn session_l7(&self, pid: u32) -> SessionL7 {
+            let mut l7 = SessionL7 {
+                pid,
+                process_name: self.process_name.clone(),
+                process_path: self.process_path.clone(),
+                username: self.username.clone(),
+                cmd: self.args.clone(),
+                cwd: self.cwd.clone(),
+                start_time: self.start_time,
+                parent_pid: self.parent_pid(),
+                parent_process_name: self.parent_process_name.clone(),
+                parent_process_path: self.parent_process_path.clone(),
+                parent_cmd: self.parent_args.clone(),
+                grandparent_pid: self.grandparent_pid,
+                grandparent_process_name: self.grandparent_process_name.clone(),
+                grandparent_process_path: self.grandparent_process_path.clone(),
+                grandparent_cmd: self.grandparent_args.clone(),
+                ..Default::default()
+            };
+            fn path_is_tmp(p: &str) -> bool {
+                let lp = p.to_lowercase();
+                lp.starts_with("/tmp/")
+                    || lp.starts_with("/var/tmp/")
+                    || lp.starts_with("/dev/shm/")
+            }
+            l7.spawned_from_tmp = path_is_tmp(&l7.process_path)
+                || path_is_tmp(&l7.parent_process_path)
+                || path_is_tmp(&l7.grandparent_process_path);
+            l7.note_ancestor_scripts();
+            l7
+        }
+
         fn known(&self) -> KnownProcess {
             KnownProcess {
                 ppid: self.ppid,
@@ -3253,36 +3286,7 @@ mod macos {
         /// lineage. What the eager path resolves once libproc has named the
         /// pid, and what an L7 cache entry is re-read from after an exec.
         pub fn l7_for_pid(&self, pid: u32) -> Option<SessionL7> {
-            let entry = self.process_table.get(&pid)?;
-            let es_info = entry.value();
-            let mut l7 = SessionL7 {
-                pid,
-                process_name: es_info.process_name.clone(),
-                process_path: es_info.process_path.clone(),
-                username: es_info.username.clone(),
-                cmd: es_info.args.clone(),
-                cwd: es_info.cwd.clone(),
-                start_time: es_info.start_time,
-                parent_pid: es_info.parent_pid(),
-                parent_process_name: es_info.parent_process_name.clone(),
-                parent_process_path: es_info.parent_process_path.clone(),
-                parent_cmd: es_info.parent_args.clone(),
-                grandparent_pid: es_info.grandparent_pid,
-                grandparent_process_name: es_info.grandparent_process_name.clone(),
-                grandparent_process_path: es_info.grandparent_process_path.clone(),
-                grandparent_cmd: es_info.grandparent_args.clone(),
-                ..Default::default()
-            };
-            fn path_is_tmp(p: &str) -> bool {
-                let lp = p.to_lowercase();
-                lp.starts_with("/tmp/")
-                    || lp.starts_with("/var/tmp/")
-                    || lp.starts_with("/dev/shm/")
-            }
-            l7.spawned_from_tmp = path_is_tmp(&l7.process_path)
-                || path_is_tmp(&l7.parent_process_path)
-                || path_is_tmp(&l7.grandparent_process_path);
-            Some(l7)
+            Some(self.process_table.get(&pid)?.session_l7(pid))
         }
 
         pub fn enrich_session_l7(&self, pid: u32, base_l7: &mut SessionL7) {
@@ -3315,8 +3319,48 @@ mod macos {
                     base_l7.grandparent_process_path = info.grandparent_process_path.clone();
                     base_l7.grandparent_cmd = info.grandparent_args.clone();
                 }
+                base_l7.note_ancestor_scripts();
             }
         }
+    }
+
+    /// A row names the scripts its ancestors run, as the process list does:
+    /// on macOS most sessions are answered from the table.
+    #[cfg(test)]
+    #[test]
+    fn a_row_names_the_scripts_of_its_ancestors() {
+        let argv = |words: &[&str]| words.iter().map(|word| word.to_string()).collect();
+        let row = EsProcessInfo {
+            pid: 300,
+            ppid: 200,
+            uid: 501,
+            process_name: "node".into(),
+            process_path: "/opt/homebrew/bin/node".into(),
+            cwd: None,
+            args: argv(&["node", "scripts/check.cjs"]),
+            username: "me".into(),
+            start_time: 0,
+            code_signing_flags: 0,
+            is_platform_binary: false,
+            signing_id: String::new(),
+            team_id: String::new(),
+            parent_process_name: "bash".into(),
+            parent_process_path: "/bin/bash".into(),
+            parent_args: argv(&["/bin/bash", "/tmp/run.sh"]),
+            grandparent_pid: Some(100),
+            grandparent_process_name: "node".into(),
+            grandparent_process_path: "/opt/homebrew/bin/node".into(),
+            grandparent_args: argv(&["node", "/Users/me/.paseo/worker.mjs", "--worker"]),
+            known_since: Instant::now(),
+            image_since: Instant::now(),
+        };
+        let l7 = row.session_l7(300);
+        assert_eq!(l7.parent_script_path.as_deref(), Some("/tmp/run.sh"));
+        assert_eq!(
+            l7.grandparent_script_path.as_deref(),
+            Some("/Users/me/.paseo/worker.mjs")
+        );
+        assert!(l7.spawned_from_tmp);
     }
 
     // FlodbaddL7Es only holds Arc<DashMap> and Arc<AtomicBool>, which are
