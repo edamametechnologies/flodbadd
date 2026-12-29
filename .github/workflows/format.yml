@@ -76,6 +76,25 @@ jobs:
         run: |
           python3 tools/doc_sync_check.py
 
+  # Every third-party file this crate embeds is in third_party.json, with its
+  # licence and its source. The check is the notices generator of
+  # edamame_foundation (a public repository), at its main.
+  third_party_data:
+    name: Embedded third-party data is listed
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Check third_party.json
+        run: |
+          set -euo pipefail
+          git clone -q --depth 1 https://github.com/edamametechnologies/edamame_foundation "$RUNNER_TEMP/edamame_foundation"
+          python3 -I "$RUNNER_TEMP/edamame_foundation/tools/notices/notices.py" check .
+
   # The merge queue's half of the required checks. cargo-hack's install and
   # check take most of this workflow's time: they run on merge groups and on
   # pushes, and the job's `if:` skips them on pull requests. A job skipped by

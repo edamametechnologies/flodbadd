@@ -267,9 +267,18 @@ Rust names these documents cite still exist; CI runs it.
 
 ## Privacy
 
-- All analysis runs on the device. The library sends no data anywhere; its
-  own outbound traffic is the download of its public data models, DNS
-  lookups, and the probes of LAN discovery when it is used.
+- All analysis runs on the device. The library's own outbound traffic is the
+  download of its public data models, the DNS lookups below, and the probes of
+  LAN discovery when it is used.
+- While a capture runs, the library asks public DNS services for the host
+  names of the source and destination addresses of the sessions, local ones
+  included: Google (8.8.8.8, 8.8.4.4), then Cloudflare (1.1.1.1, 1.0.0.1),
+  then Quad9 (9.9.9.9, 149.112.112.112), or their IPv6 addresses, each asked
+  only when the one before gave no name. It does not use the resolver
+  configured on the device. These services see the addresses looked up and the
+  public address of the device. An address the capture already named from an
+  observed DNS answer is normally not looked up. A caller that turns on the
+  measurement of destination names also has the names found looked up there.
 - The process-event stream never stores a command line: only a SHA-256 digest
   of it and the argument count.
 - The kernel tables hold process identities and file paths, bounded and
@@ -280,4 +289,11 @@ Rust names these documents cite still exist; CI runs it.
 
 ## License
 
-Licensed under the Apache License, Version 2.0.
+Licensed under the Apache License, Version 2.0, except the eBPF programs in
+`ebpf/l7_ebpf_program`, which are licensed under MIT or GPL-2.0-only at your
+choice, as their objects tell the kernel ("Dual MIT/GPL").
+
+The names of the embedded port list come from IANA's port-number registry
+(CC0 1.0). The embedded port and vendor vulnerability lists copy names and
+descriptions from the CVE List, Copyright © 1999-2026, The MITRE Corporation;
+each carries MITRE's notice and licence under its `notice` key.

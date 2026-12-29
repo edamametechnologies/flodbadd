@@ -400,7 +400,9 @@ time.
 
 A destination's name comes from the session's TLS ClientHello (SNI), else a
 DNS answer the capture saw for the address (`dns.rs`), else a reverse lookup
-of the address (`resolver.rs`); `dst_domain_type` says which.
+of the address (`resolver.rs`); `dst_domain_type` says which. The reverse
+lookups go to three public DNS services, in this order: Google, Cloudflare,
+Quad9 (`create_resolvers`), not to the resolver configured on the device.
 
 Destination names are measured only when the capture is asked to
 (`FlodbaddCapture::set_destination_name_measurement(true)`, read when the

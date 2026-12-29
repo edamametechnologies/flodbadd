@@ -15,6 +15,8 @@ The eBPF programs hook into kernel events to capture:
 
 Every program observes only. None of them blocks or denies anything.
 
+The two C programs and this manifest are licensed under `MIT OR GPL-2.0-only`, which is what the objects' `license` section tells the kernel ("Dual MIT/GPL"): a program that calls a GPL-only helper loads only under a GPL-compatible licence.
+
 ## Files
 
 - `src/l7_ebpf.c` - L7 session tracking, process events, task access, egress intent

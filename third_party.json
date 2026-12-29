@@ -1,0 +1,131 @@
+{
+  "scan": [
+    "src/*_db.rs",
+    "src/*_db.bin",
+    "ebpf/l7_ebpf_program/src/*.c",
+    "ebpf/l7_ebpf_program/src/*.h"
+  ],
+  "own": {
+    "src/asn_db.rs": "code that reads the two address tables",
+    "src/blacklists_db.rs": "code that reads blacklists_db.bin",
+    "src/port_vulns_db.rs": "code that reads port_vulns_db.bin",
+    "src/profiles_db.rs": "code that reads profiles_db.bin",
+    "src/sensitive_paths_db.rs": "code that reads sensitive_paths_db.bin",
+    "src/shared_infrastructure_db.rs": "code that reads shared_infrastructure_db.bin",
+    "src/vendor_vulns_db.rs": "code that reads vendor_vulns_db.bin",
+    "src/whitelists_db.rs": "code that reads whitelists_db.bin",
+    "src/profiles_db.bin": "device profiles, written by us",
+    "src/sensitive_paths_db.bin": "paths of credential files, written by us",
+    "src/shared_infrastructure_db.bin": "providers of shared hosting, written by us",
+    "src/whitelists_db.bin": "names of the services that known programs reach, written by us",
+    "ebpf/l7_ebpf_program/src/*.c": "the eBPF programs, written by us",
+    "ebpf/l7_ebpf_program/src/vmlinux.h": "the few kernel structures the eBPF programs read, declared by us"
+  },
+  "components": [
+    {
+      "id": "iptoasn",
+      "name": "IPtoASN",
+      "type": "data",
+      "files": [
+        "src/asn_v4_db.rs",
+        "src/asn_v6_db.rs"
+      ],
+      "in_crate": "flodbadd",
+      "license_name": "Public domain (PDDL 1.0)",
+      "source": "https://iptoasn.com",
+      "text": [
+        "The table of the networks and their autonomous systems is the IPtoASN database of Frank Denis (https://iptoasn.com), which its site places in the public domain under the Open Data Commons Public Domain Dedication and License 1.0 (https://opendatacommons.org/licenses/pddl/1.0/)."
+      ]
+    },
+    {
+      "id": "ieee-registry",
+      "name": "IEEE Registration Authority public listings",
+      "type": "data",
+      "files": [
+        "src/oui_db.rs"
+      ],
+      "in_crate": "flodbadd",
+      "license_name": "Public listing, no copyright asserted",
+      "source": "https://standards.ieee.org/products-programs/regauth/",
+      "text": [
+        "The names of the makers of network interfaces come from the public listings (MA-L, MA-M, MA-S, IAB, CID) of the IEEE Registration Authority. IEEE offers the listings for download with no condition on their reuse. IEEE is a trademark of The Institute of Electrical and Electronics Engineers, Incorporated."
+      ]
+    },
+    {
+      "id": "cve",
+      "name": "CVE List",
+      "type": "data",
+      "files": [
+        "src/vendor_vulns_db.bin",
+        "src/port_vulns_db.bin"
+      ],
+      "holds": {
+        "src/port_vulns_db.bin": "The MITRE Corporation"
+      },
+      "in_crate": "flodbadd",
+      "license_name": "CVE Program Terms of Use",
+      "source": "https://www.cve.org",
+      "note": "names and descriptions of the vulnerabilities known for the devices and the services of a network",
+      "text": [
+        "Copyright © 1999-2026, The MITRE Corporation. CVE is a trademark and the CVE logo is a registered trademark of The MITRE Corporation.",
+        "",
+        "CVE Usage: MITRE hereby grants you a perpetual, worldwide, non-exclusive, no-charge, royalty-free, irrevocable copyright license to reproduce, prepare derivative works of, publicly display, publicly perform, sublicense, and distribute Common Vulnerabilities and Exposures (CVE™). Any copy you make for such purposes is authorized provided that you reproduce MITRE's copyright designation and this license in any such copy.",
+        "",
+        "https://www.cve.org/Legal/TermsOfUse"
+      ]
+    },
+    {
+      "id": "iana",
+      "name": "IANA registries",
+      "type": "data",
+      "files": [
+        "src/port_vulns_db.bin",
+        "src/blacklists_db.bin"
+      ],
+      "holds": {
+        "src/blacklists_db.bin": "reserved by IANA"
+      },
+      "in_crate": "flodbadd",
+      "license": "CC0-1.0",
+      "copyright": [
+        "Internet Assigned Numbers Authority (IANA)"
+      ],
+      "source": "https://www.iana.org/protocols",
+      "note": "names of network services (Service Name and Transport Protocol Port Number Registry) and reserved ranges of addresses (IPv4 Special-Purpose Address Registry); IANA publishes its registries under CC0 1.0 (https://www.iana.org/help/licensing-terms)"
+    },
+    {
+      "id": "spamhaus-drop",
+      "name": "Spamhaus DROP list",
+      "type": "data",
+      "files": [
+        "src/blacklists_db.bin"
+      ],
+      "holds": {
+        "src/blacklists_db.bin": "https://www.spamhaus.org/drop/"
+      },
+      "in_crate": "flodbadd",
+      "license_name": "Terms of The Spamhaus Project",
+      "source": "https://www.spamhaus.org/drop/terms/",
+      "note": "networks to refuse; the product fetches newer versions of this list while it runs",
+      "text": [
+        "This product includes data from the Spamhaus DROP list, (c) The Spamhaus Project SLU, https://www.spamhaus.org/drop/."
+      ]
+    },
+    {
+      "id": "libbpf",
+      "name": "libbpf headers",
+      "files": [],
+      "when": {
+        "crates": [
+          "aya"
+        ]
+      },
+      "license": "BSD-2-Clause",
+      "copyright": [
+        "Copyright (c) 2015 The Libbpf Authors. All rights reserved."
+      ],
+      "source": "https://github.com/libbpf/libbpf",
+      "note": "macros of the eBPF programs, offered under LGPL-2.1 or BSD-2-Clause and used under the second"
+    }
+  ]
+}

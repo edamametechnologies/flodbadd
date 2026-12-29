@@ -19,7 +19,7 @@ use std::sync::Arc;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use std::time::Instant;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-use sysinfo::{Pid, ProcessRefreshKind, RefreshKind, System};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use tracing::{debug, error, info, warn};
 use undeadlock::CustomRwLock;
 
@@ -45,15 +45,33 @@ const FIM_HASH_WORK_QUEUE_CAPACITY: usize = 2_048;
 #[cfg(any(target_os = "windows", test))]
 const FIM_HASH_QUIET_DELAY_MS: u64 = 250;
 /// The capacity of each channel of deferred lookups (sensitive events, the
-/// rest) between the notify thread and the attribution worker.
+/// rest) between the notification worker and the attribution worker.
 #[cfg(target_os = "windows")]
 const FIM_ATTRIBUTION_WORK_QUEUE_CAPACITY: usize = 2_048;
+/// How many notifications may wait for their handling (`ReceiptQueue`). Past
+/// it the watcher's thread waits for room, as it did when it handled them
+/// itself.
+#[cfg(target_os = "windows")]
+const FIM_NOTIFICATION_QUEUE_CAPACITY: usize = 16_384;
 /// When an event re-reads the ETW tables, in milliseconds after the event:
 /// the kernel event of a fresh write is usually delivered after the file
 /// monitor's notification, and a table entry lives
 /// `l7_etw::ETW_FILE_TABLE_TTL_SECS` (30 s).
 #[cfg(any(target_os = "windows", test))]
 const FIM_ATTRIBUTION_RETRY_DELAYS_MS: [u64; 2] = [2_000, 8_000];
+/// How long after the handling of an event its last lookup comes, at least:
+/// the processes holding the file were listed then, and the session takes up
+/// to `etw_fileio_payload::SESSION_DELIVERY_SLACK_MS` to deliver what they
+/// did. The lookups are due a fixed time after the event, so an event that
+/// waited for its handling catches up, down to this.
+#[cfg(any(target_os = "windows", test))]
+const FIM_ATTRIBUTION_AFTER_HANDLING_MS: u64 = 3_000;
+#[cfg(any(target_os = "windows", test))]
+const _: () = assert!(
+    FIM_ATTRIBUTION_AFTER_HANDLING_MS > crate::etw_fileio_payload::SESSION_DELIVERY_SLACK_MS
+        && FIM_ATTRIBUTION_AFTER_HANDLING_MS
+            < FIM_ATTRIBUTION_RETRY_DELAYS_MS[FIM_ATTRIBUTION_RETRY_DELAYS_MS.len() - 1]
+);
 // The access record keeps a sensitive file whole until its writer is
 // settled: the last attempt after the notification, plus the time the
 // session takes to deliver the file's operations
@@ -1067,105 +1085,123 @@ impl FimWatcher {
         let hash_tx_clone = hash_tx.clone();
         #[cfg(target_os = "windows")]
         let attribution_tx_clone = attribution_tx.clone();
+        // What the monitor does with one notification. `received_at` dates its
+        // events with the moment it reached the monitor (Windows,
+        // `ReceiptQueue`); `None` dates them when they are handled.
+        let handle_notification = move |event: Event, received_at: Option<DateTime<Utc>>| {
+            // Keep the fanotify writer table covering directories
+            // created after start (its marks are per directory).
+            #[cfg(all(target_os = "linux", feature = "ebpf"))]
+            if matches!(
+                event.kind,
+                EventKind::Create(notify::event::CreateKind::Folder)
+                    | EventKind::Create(notify::event::CreateKind::Any)
+            ) {
+                for p in &event.paths {
+                    if p.is_dir() {
+                        crate::fim_fanotify::remark_directory(p);
+                    }
+                }
+            }
+            // A deleted directory's marks went with its inodes: free
+            // them, so the cap counts live marks and a directory
+            // re-created at the same path is marked again.
+            #[cfg(all(target_os = "linux", feature = "ebpf"))]
+            if matches!(
+                event.kind,
+                EventKind::Remove(notify::event::RemoveKind::Folder)
+            ) {
+                for p in &event.paths {
+                    crate::fim_fanotify::forget_directory(p);
+                }
+            }
+            if let Some(fim_events) =
+                translate_notify_event(&event, hash_threshold, explicit_clone.as_ref(), received_at)
+            {
+                for fim_event in fim_events {
+                    #[cfg(target_os = "windows")]
+                    let mut fim_event = fim_event;
+                    // Only queue deferred content hashing for
+                    // sensitive paths. Non-sensitive events (temp-staging
+                    // and explicit-watch-root churn) bypass the hash
+                    // worker entirely, preventing the Win32 sharing
+                    // asymmetry where our FIM read-handle conflicts with
+                    // build-tool exclusive opens on transient artifacts
+                    // (Dart pub temp, MSBuild tlog, .vcxproj, target/,
+                    // MSIX intermediate files, ...).
+                    // An executable in an installer's own staging
+                    // layout is hashed too, with its writer's image
+                    // (FimLayoutHashScope), scoped by the caller's data:
+                    // the event says the measurement is under way.
+                    #[cfg(target_os = "windows")]
+                    let hash_work = if fim_event.is_sensitive {
+                        fim_hash_work_item_for_event(&fim_event, hash_threshold)
+                    } else {
+                        LAYOUT_HASH_SCOPE.load_full().and_then(|scope| {
+                            fim_layout_hash_work_item_for_event(
+                                &mut fim_event,
+                                &scope,
+                                std::time::Instant::now(),
+                            )
+                        })
+                    };
+                    #[cfg(target_os = "windows")]
+                    let measured_uid = fim_event
+                        .layout_hash
+                        .is_some()
+                        .then(|| fim_event.uid.clone());
+                    #[cfg(target_os = "windows")]
+                    let attribution_work = fim_attribution_work_item_for_event(
+                        &fim_event,
+                        crate::l7_etw::is_available(),
+                    );
+                    store_clone.insert(fim_event);
+                    #[cfg(target_os = "windows")]
+                    if let Some(hash_work) = hash_work {
+                        let queued = queue_fim_hash_work(&hash_tx_clone, hash_work);
+                        // A measurement the worker will not take is
+                        // over: its reader does not wait for it.
+                        if let (false, Some(uid)) = (queued, measured_uid.as_deref()) {
+                            store_clone.finish_layout_hash(uid);
+                        }
+                    }
+                    #[cfg(target_os = "windows")]
+                    if let Some(attribution_work) = attribution_work {
+                        queue_fim_attribution_work(&attribution_tx_clone, attribution_work);
+                    }
+                }
+            }
+        };
+        // Windows: the watcher's own thread only dates each notification and
+        // hands it on, and the handling runs on a thread of its own.
+        #[cfg(target_os = "windows")]
+        let mut on_notification = {
+            let (receipts, notified) = ReceiptQueue::new(FIM_NOTIFICATION_QUEUE_CAPACITY);
+            spawn_fim_notification_worker(running.clone(), notified, move |event, received_at| {
+                handle_notification(event, Some(received_at))
+            })
+            .context("Failed to spawn FIM notification worker")?;
+            let mut receipts = receipts;
+            move |event: Event| {
+                // The directory notification marks a store file changed for
+                // its reader; the FileIo session records the process.
+                if crate::store_writers::is_configured()
+                    && !matches!(event.kind, EventKind::Access(_))
+                {
+                    let now = crate::store_writers::now_ms();
+                    for p in &event.paths {
+                        crate::store_writers::note_change(&p.to_string_lossy(), now);
+                    }
+                }
+                receipts.take(event);
+            }
+        };
+        #[cfg(not(target_os = "windows"))]
+        let on_notification = move |event: Event| handle_notification(event, None);
         let mut watcher = RecommendedWatcher::new(
             move |result: std::result::Result<Event, notify::Error>| match result {
                 Ok(_) if fsevents_retired_clone.load(Ordering::Acquire) => {}
-                Ok(event) => {
-                    // Keep the fanotify writer table covering directories
-                    // created after start (its marks are per directory).
-                    #[cfg(all(target_os = "linux", feature = "ebpf"))]
-                    if matches!(
-                        event.kind,
-                        EventKind::Create(notify::event::CreateKind::Folder)
-                            | EventKind::Create(notify::event::CreateKind::Any)
-                    ) {
-                        for p in &event.paths {
-                            if p.is_dir() {
-                                crate::fim_fanotify::remark_directory(p);
-                            }
-                        }
-                    }
-                    // A deleted directory's marks went with its inodes: free
-                    // them, so the cap counts live marks and a directory
-                    // re-created at the same path is marked again.
-                    #[cfg(all(target_os = "linux", feature = "ebpf"))]
-                    if matches!(
-                        event.kind,
-                        EventKind::Remove(notify::event::RemoveKind::Folder)
-                    ) {
-                        for p in &event.paths {
-                            crate::fim_fanotify::forget_directory(p);
-                        }
-                    }
-                    // Windows: the directory notification marks a store
-                    // file changed for its reader; the FileIo session
-                    // records the process.
-                    #[cfg(target_os = "windows")]
-                    if crate::store_writers::is_configured()
-                        && !matches!(event.kind, EventKind::Access(_))
-                    {
-                        let now = crate::store_writers::now_ms();
-                        for p in &event.paths {
-                            crate::store_writers::note_change(&p.to_string_lossy(), now);
-                        }
-                    }
-                    if let Some(fim_events) =
-                        translate_notify_event(&event, hash_threshold, explicit_clone.as_ref())
-                    {
-                        for fim_event in fim_events {
-                            #[cfg(target_os = "windows")]
-                            let mut fim_event = fim_event;
-                            // Only queue deferred content hashing for
-                            // sensitive paths. Non-sensitive events (temp-staging
-                            // and explicit-watch-root churn) bypass the hash
-                            // worker entirely, preventing the Win32 sharing
-                            // asymmetry where our FIM read-handle conflicts with
-                            // build-tool exclusive opens on transient artifacts
-                            // (Dart pub temp, MSBuild tlog, .vcxproj, target/,
-                            // MSIX intermediate files, ...).
-                            // An executable in an installer's own staging
-                            // layout is hashed too, with its writer's image
-                            // (FimLayoutHashScope), scoped by the caller's data:
-                            // the event says the measurement is under way.
-                            #[cfg(target_os = "windows")]
-                            let hash_work = if fim_event.is_sensitive {
-                                fim_hash_work_item_for_event(&fim_event, hash_threshold)
-                            } else {
-                                LAYOUT_HASH_SCOPE.load_full().and_then(|scope| {
-                                    fim_layout_hash_work_item_for_event(
-                                        &mut fim_event,
-                                        &scope,
-                                        std::time::Instant::now(),
-                                    )
-                                })
-                            };
-                            #[cfg(target_os = "windows")]
-                            let measured_uid = fim_event
-                                .layout_hash
-                                .is_some()
-                                .then(|| fim_event.uid.clone());
-                            #[cfg(target_os = "windows")]
-                            let attribution_work = fim_attribution_work_item_for_event(
-                                &fim_event,
-                                crate::l7_etw::is_available(),
-                            );
-                            store_clone.insert(fim_event);
-                            #[cfg(target_os = "windows")]
-                            if let Some(hash_work) = hash_work {
-                                let queued = queue_fim_hash_work(&hash_tx_clone, hash_work);
-                                // A measurement the worker will not take is
-                                // over: its reader does not wait for it.
-                                if let (false, Some(uid)) = (queued, measured_uid.as_deref()) {
-                                    store_clone.finish_layout_hash(uid);
-                                }
-                            }
-                            #[cfg(target_os = "windows")]
-                            if let Some(attribution_work) = attribution_work {
-                                queue_fim_attribution_work(&attribution_tx_clone, attribution_work);
-                            }
-                        }
-                    }
-                }
+                Ok(event) => on_notification(event),
                 Err(e) => {
                     error!("FIM watcher error: {:?}", e);
                 }
@@ -1743,6 +1779,7 @@ fn spawn_fim_es_consumer(
                     hash_threshold,
                     explicit_watch_roots.as_ref(),
                     Some((source.pid, &source.process_name, &source.process_path)),
+                    None,
                 ) else {
                     continue;
                 };
@@ -1833,17 +1870,27 @@ fn translate_notify_event(
     event: &Event,
     hash_threshold: u64,
     explicit_watch_roots: &[String],
+    received_at: Option<DateTime<Utc>>,
 ) -> Option<Vec<FimEvent>> {
-    translate_notify_event_with_attribution(event, hash_threshold, explicit_watch_roots, None)
+    translate_notify_event_with_attribution(
+        event,
+        hash_threshold,
+        explicit_watch_roots,
+        None,
+        received_at,
+    )
 }
 
 /// `attribution` = the writer already known at event time (kernel source:
-/// ES on macOS); `None` runs the tiered lookup.
+/// ES on macOS); `None` runs the tiered lookup. `received_at` = when the
+/// notification reached the monitor: its events are dated then, and their
+/// writer looked up at that time. `None` dates them once they are handled.
 fn translate_notify_event_with_attribution(
     event: &Event,
     hash_threshold: u64,
     explicit_watch_roots: &[String],
     attribution: Option<(u32, &str, &str)>,
+    received_at: Option<DateTime<Utc>>,
 ) -> Option<Vec<FimEvent>> {
     #[cfg(target_os = "windows")]
     let _ = hash_threshold;
@@ -1942,7 +1989,13 @@ fn translate_notify_event_with_attribution(
                 Some(pid).filter(|pid| *pid > 0),
                 false,
             ),
-            _ => best_effort_process_attribution(path, sensitive, !labels.is_empty(), event_type),
+            _ => best_effort_process_attribution(
+                path,
+                sensitive,
+                !labels.is_empty(),
+                event_type,
+                received_at,
+            ),
         };
         let writer_unmeasured = unmeasured_at_insertion(
             process_name.is_some() || process_path.is_some(),
@@ -1950,7 +2003,10 @@ fn translate_notify_event_with_attribution(
             unnamed_writer_unmeasured(),
         );
 
-        let ts = Utc::now();
+        // The store learns of the event now, whenever it is dated: a reader
+        // that follows `last_modified` misses none handled late.
+        let handled_at = Utc::now();
+        let ts = received_at.unwrap_or(handled_at);
         let uid = FimEvent::compute_uid(&path_str, &event_type, &ts);
 
         fim_events.push(FimEvent {
@@ -1970,7 +2026,7 @@ fn translate_notify_event_with_attribution(
             labels,
             uid,
             layout_hash: None,
-            last_modified: ts,
+            last_modified: handled_at,
         });
     }
 
@@ -2050,7 +2106,8 @@ fn fim_layout_hash_work_item_for_event(
         return None;
     }
     let budget = layout_hash_budget(scope);
-    let until = event.timestamp + chrono::Duration::from_std(budget).unwrap_or_default();
+    // From the handling, as the worker's own deadline (`now + budget`).
+    let until = event.last_modified + chrono::Duration::from_std(budget).unwrap_or_default();
     event.layout_hash = Some(crate::fim_events::LayoutHashMeasurement {
         pending_until: Some(until),
         measurable_until: Some(until),
@@ -2304,6 +2361,98 @@ fn process_fim_hash_work_item(store: &FimEventStore, hash_work: FimHashWorkItem)
     true
 }
 
+/// A notification and when it reached the monitor.
+#[cfg(any(target_os = "windows", test))]
+struct Notified {
+    event: Event,
+    received_at: DateTime<Utc>,
+}
+
+/// The watcher thread's side of the notifications on Windows: each is dated
+/// the moment it arrives and handed to the thread that handles them, in
+/// order.
+///
+/// Who wrote, closed or deleted a file is read from the kernel's record of
+/// the operations at the event's own time (`file_writer_at`,
+/// `file_closer_before`), so the event is dated by its arrival, a few
+/// milliseconds after the operation that raised it, never by its handling.
+/// Handling one can wait behind the others of its burst (names folded,
+/// holders probed, images read), and a time taken then is the monitor's own
+/// backlog: on a Windows 10 host the modifications a browser's store
+/// compaction raises were dated 1.05 s and 2.8 s after it, past the second
+/// in which a close explains one. It also leaves the directory watch free to
+/// read its next buffer while a burst is handled.
+#[cfg(any(target_os = "windows", test))]
+struct ReceiptQueue {
+    handler: std::sync::mpsc::SyncSender<Notified>,
+    last: DateTime<Utc>,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl ReceiptQueue {
+    fn new(capacity: usize) -> (Self, std::sync::mpsc::Receiver<Notified>) {
+        let (handler, notified) = std::sync::mpsc::sync_channel(capacity);
+        let queue = Self {
+            handler,
+            last: DateTime::<Utc>::MIN_UTC,
+        };
+        (queue, notified)
+    }
+
+    /// Dates `event` and hands it on; waits for room when the queue is full.
+    fn take(&mut self, event: Event) {
+        let received_at = self.date(Utc::now());
+        if self.handler.send(Notified { event, received_at }).is_err() {
+            debug!("FIM: dropping a notification because its worker stopped");
+        }
+    }
+
+    /// `now`, or right after the notification before when the clock has not
+    /// moved past it: the notifications of one buffer are taken faster than
+    /// it ticks, and an event is known by its path, its kind and its time.
+    /// Never further ahead of the clock than the lookups allow for
+    /// (`etw_fileio_payload::EVENT_TIME_SLACK_MS`): a date later than that
+    /// would take in the operations made after the notification.
+    fn date(&mut self, now: DateTime<Utc>) -> DateTime<Utc> {
+        let next = self
+            .last
+            .checked_add_signed(chrono::Duration::microseconds(1))
+            .unwrap_or(now);
+        let slack =
+            chrono::Duration::milliseconds(crate::etw_fileio_payload::EVENT_TIME_SLACK_MS as i64);
+        // A clock set back is followed.
+        self.last = if next > now && next - now < slack {
+            next
+        } else {
+            now
+        };
+        self.last
+    }
+}
+
+/// Handles the notifications a [`ReceiptQueue`] took, in their order.
+#[cfg(any(target_os = "windows", test))]
+fn spawn_fim_notification_worker(
+    running: Arc<AtomicBool>,
+    notified: std::sync::mpsc::Receiver<Notified>,
+    mut handle: impl FnMut(Event, DateTime<Utc>) + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("fim-notification-worker".into())
+        .spawn(move || {
+            while running.load(Ordering::SeqCst) {
+                match notified.recv_timeout(std::time::Duration::from_millis(500)) {
+                    Ok(Notified { event, received_at }) => {
+                        note_notification_wait(Utc::now() - received_at);
+                        handle(event, received_at);
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        })
+}
+
 /// Where an event's actor came from when its notification was handled.
 #[cfg(any(target_os = "windows", test))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -2338,14 +2487,16 @@ struct Holder {
 struct NotifyAnswer {
     answered: Answered,
     holders: Vec<Holder>,
+    /// When the holders were listed (Unix milliseconds).
+    held_ms: u64,
 }
 
 #[cfg(target_os = "windows")]
 thread_local! {
-    /// The notify thread's answers, by path, between the attribution of an
-    /// event (`best_effort_process_attribution`) and the queuing of its
-    /// deferred lookup (`fim_attribution_work_item_for_event`), both on the
-    /// notify thread.
+    /// The notification worker's answers, by path, between the attribution of
+    /// an event (`best_effort_process_attribution`) and the queuing of its
+    /// deferred lookup (`fim_attribution_work_item_for_event`), both on that
+    /// worker's thread.
     static NOTIFY_ANSWERS: std::cell::RefCell<std::collections::HashMap<String, NotifyAnswer>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
@@ -2388,14 +2539,18 @@ struct FimAttributionWorkItem {
     /// Which table answers: the writers, or who deleted or renamed it.
     kind: AttributionKind,
     attempt: usize,
-    /// When it was queued: each attempt is due a fixed time after it
-    /// (`FIM_ATTRIBUTION_RETRY_DELAYS_MS`).
+    /// The event's time on the monotonic clock: each attempt is due a fixed
+    /// time after it (`FIM_ATTRIBUTION_RETRY_DELAYS_MS`). Later for an event
+    /// handled long after it (`FIM_ATTRIBUTION_AFTER_HANDLING_MS`).
     queued_at: std::time::Instant,
     ready_at: std::time::Instant,
-    /// When the event was handled (Unix milliseconds): the operation behind
-    /// it is the record nearest before it, never one after it. The holders
-    /// were listed then.
+    /// The event's time (Unix milliseconds), its notification's arrival: the
+    /// operation behind it is the record nearest before it, never one after
+    /// it.
     event_ms: u64,
+    /// When its holders were listed, never before `event_ms`: how each held
+    /// the file is read at that moment.
+    held_ms: u64,
     /// Where the event's actor came from when it was handled: a record is
     /// read again (the event's own may have been on its way), a cached name
     /// gives way to a record.
@@ -2412,6 +2567,8 @@ struct FimAttributionWorkItem {
     /// The holder named its measured writer before the last attempt, read
     /// again then.
     settled_measured: Option<u32>,
+    /// What the settling found where it named nobody.
+    unnamed: Option<Unnamed>,
 }
 
 /// Which ETW table an event asks once the session has delivered everything
@@ -2467,6 +2624,23 @@ fn deferred_lookup_kind(
     queue.then_some(kind)
 }
 
+/// From when the deferred lookups of `event`, handled now, are counted: its
+/// own time, so that they end when a reader takes its writer as final
+/// (`fim_attribution::WRITER_SETTLE_MS`) however long it waited, but never so
+/// early that the last one comes less than
+/// `FIM_ATTRIBUTION_AFTER_HANDLING_MS` from now.
+#[cfg(any(target_os = "windows", test))]
+fn lookups_counted_from(event: &FimEvent) -> std::time::Instant {
+    let last = FIM_ATTRIBUTION_RETRY_DELAYS_MS[FIM_ATTRIBUTION_RETRY_DELAYS_MS.len() - 1];
+    let most = std::time::Duration::from_millis(last - FIM_ATTRIBUTION_AFTER_HANDLING_MS);
+    let waited = (event.last_modified - event.timestamp)
+        .to_std()
+        .unwrap_or_default()
+        .min(most);
+    let now = std::time::Instant::now();
+    now.checked_sub(waited).unwrap_or(now)
+}
+
 #[cfg(any(target_os = "windows", test))]
 fn fim_attribution_work_item(
     event: &FimEvent,
@@ -2474,7 +2648,8 @@ fn fim_attribution_work_item(
     answer: NotifyAnswer,
 ) -> Option<FimAttributionWorkItem> {
     let kind = deferred_lookup_kind(event, etw_available, &answer)?;
-    let queued_at = std::time::Instant::now();
+    let queued_at = lookups_counted_from(event);
+    let event_ms = event_time_ms(event.timestamp);
     Some(FimAttributionWorkItem {
         uid: event.uid.clone(),
         path: event.path.clone(),
@@ -2482,12 +2657,14 @@ fn fim_attribution_work_item(
         attempt: 0,
         queued_at,
         ready_at: queued_at + std::time::Duration::from_millis(FIM_ATTRIBUTION_RETRY_DELAYS_MS[0]),
-        event_ms: event_time_ms(event.timestamp),
+        event_ms,
+        held_ms: answer.held_ms.max(event_ms),
         answered: answer.answered,
         holders: answer.holders,
         sensitive: event.is_sensitive,
         settled: false,
         settled_measured: None,
+        unnamed: None,
     })
 }
 
@@ -2499,7 +2676,7 @@ fn fim_attribution_work_item_for_event(
     fim_attribution_work_item(event, etw_available, take_notify_answer(&event.path))
 }
 
-/// The notify thread's side of the deferred lookups: a channel for
+/// The notification worker's side of the deferred lookups: a channel for
 /// sensitive events and one for the rest, so a burst of temp events never
 /// fills the one a sensitive event needs.
 #[cfg(target_os = "windows")]
@@ -2578,6 +2755,119 @@ pub fn attribution_counters() -> FimAttributionCounters {
     }
 }
 
+/// How the lookups of the sensitive writes ended on Windows since the
+/// process started, one count per write, and how long the notifications
+/// waited for their handling. A write without a writer is counted by what
+/// the kernel session could say of it. Counts only: no path, no process.
+/// Zeros elsewhere. Carried to the core with the monitor's status.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FimWriterOutcomes {
+    /// A measured writer.
+    pub measured: u64,
+    /// A guess: a closer or a holder the session does not vouch for, or the
+    /// remover of a file deleted at once.
+    pub guessed: u64,
+    /// No writer: the access record may lack operations on the file around
+    /// the write (its bound, a rename undecided, an operation whose file
+    /// could not be told).
+    pub record_incomplete: u64,
+    /// No writer: the session saw no process close the file in the second
+    /// before the write's notification, and no delete of it followed.
+    pub no_close_seen: u64,
+    /// No writer: the file's delete was notified with the write, and the
+    /// delete does not explain it ([`infer_remover_of_deleted_file`]).
+    pub delete_not_explained: u64,
+    /// Notifications of any file handled more than a second after they
+    /// arrived, and the longest wait.
+    pub handled_late: u64,
+    pub longest_wait_ms: u64,
+}
+
+/// [`FimWriterOutcomes`] as they are counted.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Default)]
+struct WriterOutcomeCounters {
+    measured: std::sync::atomic::AtomicU64,
+    guessed: std::sync::atomic::AtomicU64,
+    record_incomplete: std::sync::atomic::AtomicU64,
+    no_close_seen: std::sync::atomic::AtomicU64,
+    delete_not_explained: std::sync::atomic::AtomicU64,
+    handled_late: std::sync::atomic::AtomicU64,
+    longest_wait_ms: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(any(target_os = "windows", test))]
+static WRITER_OUTCOMES: Lazy<WriterOutcomeCounters> = Lazy::new(WriterOutcomeCounters::default);
+
+#[cfg(any(target_os = "windows", test))]
+impl WriterOutcomeCounters {
+    /// Counts how the lookups of `event`, a sensitive write, ended.
+    /// `unnamed`: what they found where they named nobody.
+    fn note(&self, event: &FimEvent, unnamed: Option<Unnamed>) {
+        let counter = if !process_attribution_missing(event) {
+            if event.writer_inferred {
+                &self.guessed
+            } else {
+                &self.measured
+            }
+        } else {
+            match unnamed {
+                Some(Unnamed::DeleteNotExplained) => &self.delete_not_explained,
+                Some(Unnamed::NoClose) => &self.no_close_seen,
+                Some(Unnamed::RecordIncomplete) | None => &self.record_incomplete,
+            }
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn note_wait(&self, waited: chrono::Duration) {
+        let waited_ms = u64::try_from(waited.num_milliseconds()).unwrap_or(0);
+        if waited_ms > crate::etw_fileio_payload::RECORD_DELIVERY_WINDOW_MS {
+            self.handled_late.fetch_add(1, Ordering::Relaxed);
+        }
+        self.longest_wait_ms.fetch_max(waited_ms, Ordering::Relaxed);
+    }
+
+    fn read(&self) -> FimWriterOutcomes {
+        FimWriterOutcomes {
+            measured: self.measured.load(Ordering::Relaxed),
+            guessed: self.guessed.load(Ordering::Relaxed),
+            record_incomplete: self.record_incomplete.load(Ordering::Relaxed),
+            no_close_seen: self.no_close_seen.load(Ordering::Relaxed),
+            delete_not_explained: self.delete_not_explained.load(Ordering::Relaxed),
+            handled_late: self.handled_late.load(Ordering::Relaxed),
+            longest_wait_ms: self.longest_wait_ms.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn note_notification_wait(waited: chrono::Duration) {
+    WRITER_OUTCOMES.note_wait(waited);
+}
+
+/// [`FimWriterOutcomes`] now.
+pub fn writer_outcomes() -> FimWriterOutcomes {
+    #[cfg(any(target_os = "windows", test))]
+    {
+        WRITER_OUTCOMES.read()
+    }
+    #[cfg(not(any(target_os = "windows", test)))]
+    {
+        FimWriterOutcomes::default()
+    }
+}
+
+/// What the lookups of a sensitive write found where they named nobody
+/// ([`FimWriterOutcomes`]).
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unnamed {
+    RecordIncomplete,
+    NoClose,
+    DeleteNotExplained,
+}
+
 /// The deferred lookups the Windows file monitor dropped since the process
 /// started ([`DeferredAttributionDrops`]); zero elsewhere.
 pub fn deferred_attribution_drops() -> DeferredAttributionDrops {
@@ -2625,35 +2915,33 @@ fn deferred_outcome(found_at_ms: Option<u64>, answered: Answered) -> DeferredOut
 }
 
 /// The process the file monitor names among those holding a file, and
-/// whether as a guess. `through_anothers_object(pid)` is the ETW session's
-/// view (`l7_etw::holder_through_anothers_object`): `Some(true)` when every
-/// operation it saw the process make on the file went through a file object
-/// another process used first, after that object's last handle closed;
-/// `Some(false)` when the process opened or first used an object of the
-/// file, used one through a handle, or was never seen operating on the file
-/// (a handle older than the session); `None` when no session runs.
+/// whether as a guess. `only_a_guess(pid)` is the ETW session's view
+/// (`l7_etw::holder_is_a_guess`): `Some(true)` when every operation it saw
+/// the process make on the file went through a file object another process
+/// used first, after that object's last handle closed, or when the process
+/// opened the file only after the event; `Some(false)` when the process
+/// opened or first used an object of the file, used one through a handle, or
+/// was never seen operating on the file (a handle older than the session);
+/// `None` when no session runs.
 ///
-/// The first holder that does not hold the file through another's object is
-/// named, as a measured writer: released code measured it, and so does
-/// this. Only when every holder holds it that way (an antivirus engine's
-/// filter scanning the file through the writer's object) is the first one
-/// named, as a guess. The order in which the file system lists the holders
-/// does not decide: an engine listed before the owner no longer hides it. A
-/// directory's holders are always guesses.
+/// The first holder that is not such a guess is named, as a measured
+/// writer: released code measured it, and so does this. Only when every
+/// holder is one (an antivirus engine's filter scanning the file through the
+/// writer's object, a security product that opened it to scan it) is the
+/// first one named, as a guess. The order in which the file system lists the
+/// holders does not decide: an engine listed before the owner no longer
+/// hides it. A directory's holders are always guesses.
 #[cfg(any(target_os = "windows", test))]
 fn choose_holder(
     holders: &[u32],
     is_dir: bool,
-    through_anothers_object: impl Fn(u32) -> Option<bool>,
+    only_a_guess: impl Fn(u32) -> Option<bool>,
 ) -> Option<(u32, bool)> {
     let first = *holders.first()?;
     if is_dir {
         return Some((first, true));
     }
-    if let Some(&measured) = holders
-        .iter()
-        .find(|pid| through_anothers_object(**pid) != Some(true))
-    {
+    if let Some(&measured) = holders.iter().find(|pid| only_a_guess(**pid) != Some(true)) {
         return Some((measured, false));
     }
     Some((first, true))
@@ -2703,9 +2991,10 @@ struct DeferredLookups<'a> {
     /// The delete or rename of the path nearest before this time, when it
     /// deleted the file (`l7_etw::file_deletion_at`).
     deletion: &'a dyn Fn(&str, u64) -> Option<crate::l7_etw::EtwActor>,
-    /// The session's view of a holder of the path at this time
+    /// Whether a holder of the path is only a guess at the writer of an
+    /// event received at the first time, its holders listed at the second
     /// (`choose_holder`).
-    through_anothers_object: &'a dyn Fn(&str, u32, u64) -> Option<bool>,
+    holder_is_a_guess: &'a dyn Fn(&str, u32, u64, u64) -> Option<bool>,
     /// The process that closed its last handle to the path nearest before
     /// this time, with the image it ran then, and whether the session
     /// vouches for its close as the one that raised the event, after the
@@ -2733,30 +3022,30 @@ struct DeferredLookups<'a> {
 #[cfg(any(target_os = "windows", test))]
 const FIM_SETTLE_RECHECK_MS: u64 = 1_000;
 
-/// How long after a modification the monitor handles the delete that the
-/// file system notified with it, at most ([`infer_remover_of_deleted_file`]).
+/// How long after a modification the delete that the file system notified
+/// with it reaches the monitor, at most ([`infer_remover_of_deleted_file`]).
 /// Both come from the delete of the file, in one directory-change buffer,
-/// and the monitor handles the entries of a buffer one after the other: the
-/// gap is its own handling of the modification, 70 to 78 µs in the three
-/// cases seen on a Windows 10 host. Twenty-five times that, and well below
-/// a scheduler tick (about 15.6 ms), so a gap that holds a wait or a
-/// preemption of the monitor's thread is never taken. It is the monitor's
-/// clock: it says the two notifications were handled together, not when
-/// the file system raised them.
+/// whose entries the monitor takes and dates one after the other
+/// ([`ReceiptQueue`]): a few microseconds apart (70 to 250 µs on a Windows
+/// 10 host when the first was handled before the second was dated). Eight
+/// times that, and well below a scheduler tick (about 15.6 ms), so a gap
+/// that holds a wait or a preemption of the monitor's thread is never taken.
+/// It is the monitor's clock: it says the two notifications arrived
+/// together, not when the file system raised them.
 #[cfg(any(target_os = "windows", test))]
 const DELETE_NOTIFIED_MODIFY_MAX_GAP_US: i64 = 2_000;
 
-/// How long after the kernel time of a delete the monitor handles the
-/// modification notified with it, at most ([`infer_remover_of_deleted_file`]):
-/// the kernel's clock against the monitor's. Handled within the delivery
-/// window (`etw_fileio_payload::RECORD_DELIVERY_WINDOW_MS`), the delete's
-/// close names the writer, measured, by the closer route; the inference is
-/// for a notification handled later than that, behind a burst of others.
-/// Five seconds: the delete's record and its close are then at most 13 s
-/// old at the deferred lookup's last attempt (8 s after the handling), well
-/// within the tables' TTL (30 s). Nothing measured on a Windows host says
-/// how late such a notification is handled under a burst; a notification
-/// handled later stays unmeasured.
+/// How long after the kernel time of a delete the modification notified with
+/// it reaches the monitor, at most ([`infer_remover_of_deleted_file`]): the
+/// kernel's clock against the monitor's. Received within the delivery window
+/// (`etw_fileio_payload::RECORD_DELIVERY_WINDOW_MS`), as a notification dated
+/// by its arrival is, the closer route answers it: the delete's close names
+/// the writer, measured when no other process closed the file by then and a
+/// guess otherwise. The inference is for one received later than that (the
+/// watcher's thread not run, its queue full). Five seconds: the delete's
+/// record and its close are then at most 13 s old at the deferred lookup's
+/// last attempt, well within the tables' TTL (30 s). A notification received
+/// later stays unmeasured.
 #[cfg(any(target_os = "windows", test))]
 const DELETE_NOTIFIED_MODIFY_MAX_LAG_MS: u64 = 5_000;
 
@@ -2787,12 +3076,37 @@ fn process_work_item_with(
     mut work: FimAttributionWorkItem,
     lookups: &DeferredLookups<'_>,
 ) -> Option<FimAttributionWorkItem> {
+    if let Some((attempt, ready_at)) = look_up_work_item(store, &mut work, lookups) {
+        work.attempt = attempt;
+        work.ready_at = ready_at;
+        return Some(work);
+    }
+    if work.sensitive && work.kind == AttributionKind::Writer {
+        if let [event] = store
+            .events_by_uids(std::slice::from_ref(&work.uid))
+            .as_slice()
+        {
+            WRITER_OUTCOMES.note(event, work.unnamed);
+        }
+    }
+    None
+}
+
+/// One look of [`process_work_item_with`]: the attempt to make next and when,
+/// `None` when the item is done.
+#[cfg(any(target_os = "windows", test))]
+fn look_up_work_item(
+    store: &FimEventStore,
+    work: &mut FimAttributionWorkItem,
+    lookups: &DeferredLookups<'_>,
+) -> Option<(usize, std::time::Instant)> {
     let last = work.attempt + 1 >= FIM_ATTRIBUTION_RETRY_DELAYS_MS.len();
     let settles = work.sensitive && work.kind == AttributionKind::Writer;
-    // The session has delivered every operation up to the event: no nearer
-    // record can arrive, and what the access record says is complete.
+    // The session has delivered every operation up to the event, and up to
+    // the listing of its holders: no nearer record can arrive, and what the
+    // access record says is complete.
     let delivered =
-        crate::etw_fileio_payload::delivered_past((lookups.delivered_through)(), work.event_ms);
+        crate::etw_fileio_payload::delivered_past((lookups.delivered_through)(), work.held_ms);
     let found = (lookups.record)(&work.path, work.kind, work.event_ms);
     let outcome = deferred_outcome(found.as_ref().map(|actor| actor.at_ms), work.answered);
     let record_pid = found.as_ref().map(|actor| actor.pid);
@@ -2843,9 +3157,9 @@ fn process_work_item_with(
     if settles {
         if !work.settled && (delivered || last) {
             work.settled = true;
-            settle_writer(store, &mut work, record_pid, lookups);
+            settle_writer(store, work, record_pid, lookups);
         } else if last {
-            revise_settled_holder(store, &mut work, lookups);
+            revise_settled_holder(store, work, lookups);
         }
         if !work.settled && !last {
             // Not delivered yet: again in a second, until the last attempt.
@@ -2856,19 +3170,15 @@ fn process_work_item_with(
             let recheck =
                 std::time::Instant::now() + std::time::Duration::from_millis(FIM_SETTLE_RECHECK_MS);
             if recheck < last_at {
-                return Some(FimAttributionWorkItem {
-                    ready_at: recheck,
-                    ..work
-                });
+                return Some((work.attempt, recheck));
             }
         }
     }
     let (attempt, after_ms) = next_attribution_attempt(work.attempt)?;
-    Some(FimAttributionWorkItem {
+    Some((
         attempt,
-        ready_at: work.queued_at + std::time::Duration::from_millis(after_ms),
-        ..work
-    })
+        work.queued_at + std::time::Duration::from_millis(after_ms),
+    ))
 }
 
 /// The image a holder ran when the file was probed, else what the process
@@ -2899,10 +3209,10 @@ fn settle_writer(
     record_pid: Option<u32>,
     lookups: &DeferredLookups<'_>,
 ) {
-    let (path, at_ms) = (work.path.clone(), work.event_ms);
+    let (path, event_ms, held_ms) = (work.path.clone(), work.event_ms, work.held_ms);
     let pids: Vec<u32> = work.holders.iter().map(|holder| holder.pid).collect();
     let chosen = choose_holder(&pids, false, |pid| {
-        (lookups.through_anothers_object)(&path, pid, at_ms)
+        (lookups.holder_is_a_guess)(&path, pid, event_ms, held_ms)
     });
     match chosen {
         Some((pid, false)) => {
@@ -2947,7 +3257,7 @@ fn settle_writer(
 #[cfg(any(target_os = "windows", test))]
 fn name_closer(
     store: &FimEventStore,
-    work: &FimAttributionWorkItem,
+    work: &mut FimAttributionWorkItem,
     record_pid: Option<u32>,
     first: Option<Holder>,
     lookups: &DeferredLookups<'_>,
@@ -2978,7 +3288,7 @@ fn name_closer(
             Some(holder) => {
                 store.infer_writer(&work.uid, holder.name, holder.path, holder.pid);
             }
-            None => infer_remover_of_deleted_file(store, work, lookups),
+            None => work.unnamed = infer_remover_of_deleted_file(store, work, lookups),
         },
     }
 }
@@ -2997,17 +3307,17 @@ fn name_closer(
 ///   from any operation on the file, and the remover's guess replaces it. A
 ///   creation is never raised by a delete, so it is not taken;
 /// - the next event on the file is its delete (not a rename of it away),
-///   handled at most [`DELETE_NOTIFIED_MODIFY_MAX_GAP_US`] after it, and
+///   received at most [`DELETE_NOTIFIED_MODIFY_MAX_GAP_US`] after it, and
 ///   nothing else on the file comes before it or within that gap after it
 ///   (a name taken again at once, as by a replace);
-/// - the namespace operation nearest before each of the two was handled is
+/// - the namespace operation nearest before each of the two was received is
 ///   the same delete of the file (`l7_etw::file_deletion_at`): a delete
 ///   through an object or by name, or the close of an object opened to
 ///   delete its file. A rename request (at either name, refused ones
 ///   included) or an open to delete on close is not one. Its process was
 ///   known to the session (an image, as the session read it at the
 ///   operation), and the delete event names no other measured remover;
-/// - the modification was handled at most
+/// - the modification was received at most
 ///   [`DELETE_NOTIFIED_MODIFY_MAX_LAG_MS`] after the delete's kernel time;
 /// - the session's access record holds the file around the modification's
 ///   handling and around the delete: it gave up on nothing of it then
@@ -3021,20 +3331,29 @@ fn name_closer(
 /// The remover did not write the file to anyone's knowledge: a reader takes
 /// the guess only where it explains the event as the file's own
 /// application's access.
+///
+/// `None` when it named the remover, else what it found ([`Unnamed`]).
 #[cfg(any(target_os = "windows", test))]
 fn infer_remover_of_deleted_file(
     store: &FimEventStore,
     work: &FimAttributionWorkItem,
     lookups: &DeferredLookups<'_>,
-) {
+) -> Option<Unnamed> {
+    // What the refusals before the delete is known say of the event.
+    let undeleted = if (lookups.forgot)(&work.path, work.event_ms) {
+        Some(Unnamed::RecordIncomplete)
+    } else {
+        Some(Unnamed::NoClose)
+    };
+    let unexplained = Some(Unnamed::DeleteNotExplained);
     if work.kind != AttributionKind::Writer {
-        return;
+        return undeleted;
     }
     let gap = chrono::Duration::microseconds(DELETE_NOTIFIED_MODIFY_MAX_GAP_US);
     let Some((event, later)) = store.events_on_path_after(&work.uid, gap + gap, |path| {
         crate::win_path_normalize::normalize_win_path(path)
     }) else {
-        return;
+        return undeleted;
     };
     // Unmeasured: no writer, or a guess (a process holding the file's
     // directory, a cached guess), which the remover's guess replaces. A
@@ -3042,41 +3361,41 @@ fn infer_remover_of_deleted_file(
     // one.
     if event.event_type != FimEventType::Modify || !event.writer_unmeasured || event.size.is_some()
     {
-        return;
+        return undeleted;
     }
     let [delete] = later.as_slice() else {
-        return;
+        return undeleted;
     };
     if delete.event_type != FimEventType::Delete || delete.timestamp - event.timestamp > gap {
-        return;
+        return undeleted;
     }
     let Some(deletion) = (lookups.deletion)(&work.path, work.event_ms) else {
-        return;
+        return unexplained;
     };
     let delete_ms = event_time_ms(delete.timestamp);
     let same = (lookups.deletion)(&work.path, delete_ms).is_some_and(|at_delete| {
         at_delete.pid == deletion.pid && at_delete.at_ms == deletion.at_ms
     });
     if !same || deletion.pid == 0 || deletion.process_path.is_empty() {
-        return;
+        return unexplained;
     }
     if work.event_ms.saturating_sub(deletion.at_ms) > DELETE_NOTIFIED_MODIFY_MAX_LAG_MS {
-        return;
+        return unexplained;
     }
     if (lookups.forgot)(&work.path, work.event_ms) || (lookups.forgot)(&work.path, deletion.at_ms) {
-        return;
+        return Some(Unnamed::RecordIncomplete);
     }
     if !matches!(
         (lookups.closer)(&work.path, deletion.at_ms, None),
         Some((closer, true)) if closer.pid == deletion.pid
     ) {
-        return;
+        return unexplained;
     }
     if !process_attribution_missing(delete)
         && !delete.writer_inferred
         && delete.process_pid != Some(deletion.pid)
     {
-        return;
+        return unexplained;
     }
     store.infer_writer(
         &work.uid,
@@ -3084,14 +3403,17 @@ fn infer_remover_of_deleted_file(
         Some(deletion.process_path),
         deletion.pid,
     );
+    None
 }
 
 /// At the last attempt, the holder named the measured writer at an earlier
 /// one is read again. One the session now shows holding the file only
 /// through another process's object (its operations were read after the
-/// first reading) is not the writer: the writer is settled again without
-/// it. A user-mode writer never reads that way later (it operates through a
-/// handle of its own), so this direction hides none.
+/// first reading), or through one it opened after the event, is not the
+/// writer: the writer is settled again without it. A user-mode writer never
+/// reads as the first later (it operates through a handle of its own); it
+/// reads as the second only when it held the file through a handle older
+/// than the session and opened it again since.
 #[cfg(any(target_os = "windows", test))]
 fn revise_settled_holder(
     store: &FimEventStore,
@@ -3101,15 +3423,15 @@ fn revise_settled_holder(
     let Some(named) = work.settled_measured else {
         return;
     };
-    let (path, at_ms) = (work.path.clone(), work.event_ms);
-    if (lookups.through_anothers_object)(&path, named, at_ms) != Some(true) {
+    let (path, at_ms, held_ms) = (work.path.clone(), work.event_ms, work.held_ms);
+    if (lookups.holder_is_a_guess)(&path, named, at_ms, held_ms) != Some(true) {
         return;
     }
     work.settled_measured = None;
     (lookups.forget)(&work.path);
     let pids: Vec<u32> = work.holders.iter().map(|holder| holder.pid).collect();
     let chosen = choose_holder(&pids, false, |pid| {
-        (lookups.through_anothers_object)(&path, pid, at_ms)
+        (lookups.holder_is_a_guess)(&path, pid, at_ms, held_ms)
     });
     let (holder, inferred) = match chosen {
         Some((pid, false)) => {
@@ -3144,8 +3466,8 @@ fn process_fim_attribution_work_item(
 ) -> Option<FimAttributionWorkItem> {
     let record =
         |path: &str, kind: AttributionKind, event_ms: u64| etw_table_actor(path, kind, event_ms);
-    let through_anothers_object = |path: &str, pid: u32, at_ms: u64| {
-        crate::l7_etw::holder_through_anothers_object(path, pid, at_ms)
+    let holder_is_a_guess = |path: &str, pid: u32, event_ms: u64, held_ms: u64| {
+        crate::l7_etw::holder_is_a_guess(path, pid, event_ms, held_ms)
     };
     let closer = |path: &str, at_ms: u64, after_ms: Option<u64>| {
         crate::l7_etw::file_closer_before(path, at_ms, after_ms).map(|closer| {
@@ -3174,7 +3496,7 @@ fn process_fim_attribution_work_item(
         &DeferredLookups {
             record: &record,
             deletion: &crate::l7_etw::file_deletion_at,
-            through_anothers_object: &through_anothers_object,
+            holder_is_a_guess: &holder_is_a_guess,
             closer: &closer,
             forgot: &forgot,
             delivered_through: &delivered_through,
@@ -3318,7 +3640,8 @@ fn spawn_fim_attribution_worker(
                     last_own_check_pass = std::time::Instant::now();
                     exclude_own_check_files(&store);
                 }
-                // What the notify thread queued, the sensitive channel first.
+                // What the notification worker queued, the sensitive channel
+                // first.
                 while let Ok(work) = sensitive_rx.try_recv() {
                     pending.push(work);
                 }
@@ -3887,8 +4210,12 @@ fn best_effort_process_attribution(
     is_sensitive: bool,
     labelled: bool,
     event_type: FimEventType,
+    received_at: Option<DateTime<Utc>>,
 ) -> (Option<String>, Option<String>, Option<u32>, bool) {
     let path_str = path.to_string_lossy();
+    let event_ms = event_time_ms(received_at.unwrap_or_else(Utc::now));
+    #[cfg(not(all(target_os = "linux", feature = "ebpf")))]
+    let _ = event_ms;
 
     // A delete or a rename on Linux, while the removal group runs: the
     // process the kernel saw do it. The record can still be on its way; the
@@ -3898,10 +4225,7 @@ fn best_effort_process_attribution(
     #[cfg(all(target_os = "linux", feature = "ebpf"))]
     if AttributionKind::of(event_type) == AttributionKind::Remover && removal_actor_measured() {
         let remover = kernel_lookup_eligible(path, is_sensitive, labelled, event_type, true)
-            .then(|| {
-                let now_ms = event_time_ms(Utc::now());
-                crate::fim_fanotify::get_file_remover_attribution(&path_str, now_ms)
-            })
+            .then(|| crate::fim_fanotify::get_file_remover_attribution(&path_str, event_ms))
             .flatten();
         match remover {
             Some((pid, name, proc_path)) => {
@@ -3937,7 +4261,7 @@ fn best_effort_process_attribution(
     // one.
     #[cfg(all(target_os = "linux", feature = "ebpf"))]
     if let Some((pid, name, proc_path)) =
-        crate::fim_fanotify::get_inferred_creator_attribution(&path_str, event_time_ms(Utc::now()))
+        crate::fim_fanotify::get_inferred_creator_attribution(&path_str, event_ms)
     {
         return (Some(name), Some(proc_path), Some(pid), true);
     }
@@ -3977,6 +4301,7 @@ fn best_effort_process_attribution(
     is_sensitive: bool,
     labelled: bool,
     event_type: FimEventType,
+    received_at: Option<DateTime<Utc>>,
 ) -> (Option<String>, Option<String>, Option<u32>, bool) {
     let path_str = path.to_string_lossy();
     clear_notify_answer(&path_str);
@@ -3987,10 +4312,11 @@ fn best_effort_process_attribution(
     // the same table (`FimAttributionWorkItem`). Never the writers, the
     // cache or the path's holders: they name whoever wrote or holds the
     // file, not whoever removed or renamed it.
-    // The operation behind the event is the record nearest before now, never
-    // a later one; an answer from a record older than the delivery window
-    // is read again once the session has caught up (`NotifyAnswer`).
-    let event_ms = event_time_ms(Utc::now());
+    // The operation behind the event is the record nearest before its
+    // notification arrived, never a later one; an answer from a record older
+    // than the delivery window is read again once the session has caught up
+    // (`NotifyAnswer`).
+    let event_ms = event_time_ms(received_at.unwrap_or_else(Utc::now));
     if AttributionKind::of(event_type) == AttributionKind::Remover && removal_actor_measured() {
         if !kernel_lookup_eligible(path, is_sensitive, labelled, event_type, true) {
             return (None, None, None, false);
@@ -4099,7 +4425,7 @@ fn best_effort_process_attribution(
         if settle_later {
             // Every holder's image is read now, in one pass: the one chosen
             // two seconds from here may have exited by then.
-            let processes = refreshed_processes();
+            let processes = processes_named(&holders);
             let held: Vec<Holder> = holders
                 .iter()
                 .map(|holder| {
@@ -4121,6 +4447,7 @@ fn best_effort_process_attribution(
                 NotifyAnswer {
                     answered: Answered::Nothing,
                     holders: held,
+                    held_ms: event_time_ms(Utc::now()),
                 },
             );
             if first.name.is_some() || first.path.is_some() {
@@ -4194,6 +4521,7 @@ fn best_effort_process_attribution(
     _is_sensitive: bool,
     _labelled: bool,
     _event_type: FimEventType,
+    _received_at: Option<DateTime<Utc>>,
 ) -> (Option<String>, Option<String>, Option<u32>, bool) {
     (None, None, None, false)
 }
@@ -4322,17 +4650,22 @@ fn lookup_process_details(
     pid: u32,
     fallback_name: Option<String>,
 ) -> (Option<String>, Option<String>) {
-    process_details_in(&refreshed_processes(), pid, fallback_name)
+    process_details_in(&processes_named(&[pid]), pid, fallback_name)
 }
 
-/// The process table, read now.
+/// The names and images of the processes `pids`, read now, and of no other
+/// process. Reading them all opens every process of the host, for each event
+/// on a file somebody holds: 0.27 s and more on a Windows 10 host.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-fn refreshed_processes() -> System {
-    let mut system = System::new_with_specifics(
-        RefreshKind::nothing().with_processes(ProcessRefreshKind::everything().without_cpu()),
-    );
-    system.refresh_specifics(
-        RefreshKind::nothing().with_processes(ProcessRefreshKind::everything().without_cpu()),
+fn processes_named(pids: &[u32]) -> System {
+    let pids: Vec<Pid> = pids.iter().map(|pid| Pid::from_u32(*pid)).collect();
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&pids),
+        true,
+        ProcessRefreshKind::nothing()
+            .with_exe(UpdateKind::Always)
+            .without_tasks(),
     );
     system
 }
@@ -4688,9 +5021,17 @@ pub fn backfill_missing_process_attribution(store: &FimEventStore, max_events: u
             // session, which has nothing better to offer the next event.
             let fs_path = Path::new(&path);
             let now_ms = event_time_ms(now);
+            // One probe for all the path's events: a process that opened the
+            // file after the latest of them raised none.
+            let latest_ms = unanswered
+                .iter()
+                .filter(|event| event.path == path)
+                .map(|event| event_time_ms(event.timestamp))
+                .max()
+                .unwrap_or(now_ms);
             let holders = lookup_pids_for_path(fs_path);
             if let Some((pid, inferred)) = choose_holder(&holders, fs_path.is_dir(), |pid| {
-                crate::l7_etw::holder_through_anothers_object(&path, pid, now_ms)
+                crate::l7_etw::holder_is_a_guess(&path, pid, latest_ms, now_ms)
             }) {
                 let (process_name, process_path) = lookup_process_details(pid, None);
                 if process_name.is_some() || process_path.is_some() {
@@ -5657,7 +5998,8 @@ time.sleep(60)
             paths: vec![test_file.clone()],
             attrs: Default::default(),
         };
-        let results = translate_notify_event(&event, FIM_HASH_SIZE_THRESHOLD, &explicit_roots);
+        let results =
+            translate_notify_event(&event, FIM_HASH_SIZE_THRESHOLD, &explicit_roots, None);
         assert!(
             results.is_some(),
             "Event under explicit watch root must be kept"
@@ -5704,7 +6046,7 @@ time.sleep(60)
                 paths: vec![path.to_path_buf()],
                 attrs: Default::default(),
             };
-            translate_notify_event(&event, FIM_HASH_SIZE_THRESHOLD, &explicit_roots)
+            translate_notify_event(&event, FIM_HASH_SIZE_THRESHOLD, &explicit_roots, None)
                 .unwrap_or_default()
         };
         let modify = || EventKind::Modify(notify::event::ModifyKind::Any);
@@ -5787,7 +6129,8 @@ time.sleep(60)
             attrs: Default::default(),
         };
 
-        let results = translate_notify_event(&event, FIM_HASH_SIZE_THRESHOLD, &explicit_roots);
+        let results =
+            translate_notify_event(&event, FIM_HASH_SIZE_THRESHOLD, &explicit_roots, None);
         let events = results.expect("temp-staging event must be kept");
         assert_eq!(events.len(), 1);
         let event = &events[0];
@@ -6064,6 +6407,7 @@ time.sleep(60)
             NotifyAnswer {
                 answered: Answered::Nothing,
                 holders: vec![holder(3584), holder(16844)],
+                ..NotifyAnswer::default()
             },
         )
         .expect("queued");
@@ -6293,9 +6637,25 @@ time.sleep(60)
                 let nearest = removals.explaining(event_ms, |_| true)?;
                 (!self.renamed_at.borrow().contains(&nearest.at_ms)).then(|| nearest.actor.clone())
             };
-            let through_anothers_object = |_: &str, pid: u32, at_ms: u64| {
-                self.asked_at.borrow_mut().push(at_ms);
-                Some(self.through_anothers.borrow().contains(&pid))
+            let holder_is_a_guess = |_: &str, pid: u32, event_ms: u64, held_ms: u64| {
+                self.asked_at.borrow_mut().push(held_ms);
+                let through_anothers = self.through_anothers.borrow().contains(&pid);
+                Some(
+                    through_anothers
+                        || self.accesses.as_ref().is_some_and(|table| {
+                            crate::etw_fileio_payload::holder_is_a_guess(
+                                crate::etw_fileio_payload::holder_standing(
+                                    table,
+                                    ACCESS_KEY,
+                                    pid,
+                                    event_ms,
+                                    held_ms,
+                                    |_| true,
+                                ),
+                                false,
+                            )
+                        }),
+                )
             };
             let closer = |_: &str, at_ms: u64, after_ms: Option<u64>| {
                 self.asked_at.borrow_mut().push(at_ms);
@@ -6338,7 +6698,7 @@ time.sleep(60)
                 &DeferredLookups {
                     record: &record,
                     deletion: &deletion,
-                    through_anothers_object: &through_anothers_object,
+                    holder_is_a_guess: &holder_is_a_guess,
                     closer: &closer,
                     forgot: &forgot,
                     delivered_through: &delivered_through,
@@ -6650,6 +7010,411 @@ time.sleep(60)
         assert_eq!(got.process_pid, Some(BROWSER));
         assert!(!got.writer_inferred);
         assert!(!got.writer_unmeasured);
+    }
+
+    /// What the monitor stores of a burst on Windows: the notifications taken
+    /// one after the other, each then handled for `cost`, as when every
+    /// event of a file somebody holds had its holders' images read.
+    fn burst(notifications: Vec<(&str, EventKind)>, cost: std::time::Duration) -> Vec<FimEvent> {
+        let running = Arc::new(AtomicBool::new(true));
+        let (mut receipts, notified) = ReceiptQueue::new(16);
+        let (done, handled) = std::sync::mpsc::channel();
+        let worker = spawn_fim_notification_worker(running, notified, move |event, received_at| {
+            std::thread::sleep(cost);
+            let mut events = translate_notify_event(
+                &event,
+                FIM_HASH_SIZE_THRESHOLD,
+                &["C:/Users/alice".to_string()],
+                Some(received_at),
+            )
+            .expect("kept");
+            let mut event = events.remove(0);
+            // As the Windows watcher inserts a store file's event.
+            event.is_sensitive = true;
+            event.writer_unmeasured = true;
+            let _ = done.send(event);
+        })
+        .expect("spawned");
+        for (path, kind) in notifications {
+            receipts.take(Event::new(kind).add_path(PathBuf::from(path)));
+        }
+        drop(receipts);
+        worker.join().expect("worker");
+        handled.into_iter().collect()
+    }
+
+    /// A store compaction as recorded on a Windows 10 host: the browser
+    /// writes a new table file and its manifest, then deletes the table file
+    /// it replaces; the modification that delete raises is handled 1.05 s
+    /// after the burst's first event. An antivirus engine closed the file
+    /// within the second before the delete, so the session does not vouch
+    /// for the browser's close. The modification is dated by its arrival,
+    /// and the close explains it, as a guess; dated by its handling it had
+    /// no writer. Another process's write in the same burst is its own
+    /// (below).
+    #[test]
+    fn a_burst_dates_each_event_by_its_arrival() {
+        use notify::event::{CreateKind, ModifyKind, RemoveKind};
+        const NEW_TABLE: &str = r"C:\Users\alice\AppData/Local\Google\Chrome\User Data\Default\Local Extension Settings\abcdefghijklmnopabcdefghijklmnop\000125.ldb";
+        const MANIFEST: &str = r"C:\Users\alice\AppData/Local\Google\Chrome\User Data\Default\Local Extension Settings\abcdefghijklmnopabcdefghijklmnop\MANIFEST-000001";
+        const OTHER: u32 = 4_242;
+        const ENGINE: u32 = 3_264;
+        let modify = EventKind::Modify(ModifyKind::Any);
+        let raised_ms = event_time_ms(Utc::now());
+        let events = burst(
+            vec![
+                (NEW_TABLE, EventKind::Create(CreateKind::Any)),
+                (NEW_TABLE, modify),
+                (MANIFEST, modify),
+                (TABLE_FILE, modify),
+                (TABLE_FILE, EventKind::Remove(RemoveKind::Any)),
+            ],
+            std::time::Duration::from_millis(270),
+        );
+        assert_eq!(events.len(), 5);
+        let [.., modified, deleted] = events.as_slice() else {
+            unreachable!()
+        };
+        // Dated by their arrival, in their order, and new to a reader when
+        // they were handled.
+        assert!(events
+            .windows(2)
+            .all(|pair| pair[0].timestamp < pair[1].timestamp));
+        let uids: std::collections::HashSet<&str> =
+            events.iter().map(|event| event.uid.as_str()).collect();
+        assert_eq!(uids.len(), 5);
+        assert!(event_time_ms(modified.timestamp) - raised_ms < 200);
+        assert!(event_time_ms(modified.last_modified) - raised_ms >= 1_050);
+        assert!(deleted.timestamp - modified.timestamp < chrono::Duration::milliseconds(2));
+
+        // The compaction's own modification.
+        let store = FimEventStore::new();
+        store.insert(modified.clone());
+        store.insert(deleted.clone());
+        let mut file = crate::etw_fileio_payload::PathAccesses::for_file(true);
+        closed_object(&mut file, ENGINE, 0xa0, (raised_ms - 300) * 1_000);
+        closed_object(&mut file, BROWSER, 0xd0, (raised_ms - 1) * 1_000);
+        let injected = Injected::with_accesses(file);
+        injected
+            .removals
+            .borrow_mut()
+            .push(raised_ms - 1, actor(BROWSER, "chrome.exe", raised_ms - 1));
+        let got = run_out(&injected, &store, modified);
+        assert_eq!(got.process_pid, Some(BROWSER));
+        assert!(got.writer_inferred);
+        assert!(got.writer_unmeasured);
+
+        // The same burst, the modification raised by another process's
+        // write, which the browser writes over 400 ms later: each is
+        // answered by its own operation, the first by the other process.
+        let store = FimEventStore::new();
+        store.insert(modified.clone());
+        let injected = Injected::new();
+        injected.record(raised_ms - 1, OTHER, "other.exe");
+        injected.record(raised_ms + 400, BROWSER, "chrome.exe");
+        let got = run_out(&injected, &store, modified);
+        assert_eq!(got.process_pid, Some(OTHER));
+        assert!(!got.writer_inferred);
+        assert!(!got.writer_unmeasured);
+
+        // Written through a mapped view (no record of the write), and the
+        // browser deletes the file 400 ms later: the other process's close
+        // raised it.
+        let store = FimEventStore::new();
+        store.insert(modified.clone());
+        let mut file = crate::etw_fileio_payload::PathAccesses::for_file(true);
+        closed_object(&mut file, OTHER, 0xa0, (raised_ms - 1) * 1_000);
+        closed_object(&mut file, BROWSER, 0xd0, (raised_ms + 400) * 1_000);
+        let injected = Injected::with_accesses(file);
+        injected.removals.borrow_mut().push(
+            raised_ms + 400,
+            actor(BROWSER, "chrome.exe", raised_ms + 400),
+        );
+        let got = run_out(&injected, &store, modified);
+        assert_eq!(got.process_pid, Some(OTHER));
+        assert!(!got.writer_inferred);
+    }
+
+    /// Two notifications taken within one tick of the clock are two events,
+    /// and a clock set back is followed.
+    #[test]
+    fn notifications_are_dated_in_their_order() {
+        let (mut receipts, _notified) = ReceiptQueue::new(1);
+        let now = Utc::now();
+        let first = receipts.date(now);
+        let second = receipts.date(now);
+        assert_eq!(first, now);
+        assert_eq!(second, now + chrono::Duration::microseconds(1));
+        for (later_s, back_ms) in [(10, 300), (20, 60_000)] {
+            let later = now + chrono::Duration::seconds(later_s);
+            assert_eq!(receipts.date(later), later);
+            let back = later - chrono::Duration::milliseconds(back_ms);
+            assert_eq!(receipts.date(back), back);
+        }
+    }
+
+    /// The lookups of an event that waited for its handling are due when
+    /// those of its burst are, and the last one never less than three seconds
+    /// after the handling: its holders were listed then.
+    #[test]
+    fn an_event_that_waited_is_looked_up_when_its_burst_is() {
+        let due_in = |waited_ms: i64| {
+            let mut event = attribution_test_event(STORE_PATH, true, FimEventType::Modify);
+            event.last_modified = event.timestamp + chrono::Duration::milliseconds(waited_ms);
+            let counted_from = lookups_counted_from(&event);
+            FIM_ATTRIBUTION_RETRY_DELAYS_MS.map(|after_ms| {
+                (counted_from + std::time::Duration::from_millis(after_ms))
+                    .saturating_duration_since(std::time::Instant::now())
+                    .as_millis() as i64
+            })
+        };
+        let near = |got: i64, want: i64| (want - 250..=want).contains(&got);
+        let [first, last] = due_in(0);
+        assert!(near(first, 2_000) && near(last, 8_000), "{first} {last}");
+        let [first, last] = due_in(1_500);
+        assert!(near(first, 500) && near(last, 6_500), "{first} {last}");
+        let [first, last] = due_in(20_000);
+        assert!(first == 0 && near(last, 3_000), "{first} {last}");
+    }
+
+    /// The holders of a file are judged at the moment they were listed, once
+    /// the session has delivered up to it, and its closer at the event's
+    /// time: a process that opened the file while the event waited is not
+    /// read as one the session never saw.
+    #[test]
+    fn holders_are_judged_when_they_were_listed() {
+        let store = FimEventStore::new();
+        let event = unmeasured_event(&store, STORE_PATH, FimEventType::Modify);
+        let event_ms = event_time_ms(event.timestamp);
+        let held_ms = event_ms + 700;
+        let mut injected = Injected::new();
+        injected.closer = Some((BROWSER, true));
+        injected.delivered.set(Some(event_ms + 300));
+        let work = work_for(
+            &event,
+            NotifyAnswer {
+                answered: Answered::Nothing,
+                holders: vec![holder(3264)],
+                held_ms,
+            },
+        );
+        let work = injected.run(&store, work).expect("not delivered yet");
+        assert!(injected.asked_at.borrow().is_empty());
+        injected.delivered.set(Some(u64::MAX));
+        injected.run(&store, work);
+        assert_eq!(*injected.asked_at.borrow(), vec![held_ms, event_ms]);
+        assert_eq!(after(&store, &event).process_pid, Some(BROWSER));
+    }
+
+    /// A security product opens the file its writer has just closed, to scan
+    /// it, and is among the holders when the event's turn comes (0.35 s and
+    /// 0.51 s after the browser's rename on a Windows 10 host, the same
+    /// content). It opened the file after the notification had arrived, so it
+    /// did not raise it: the browser's close did, or the browser that still
+    /// holds the file. A process that used the file before the notification
+    /// keeps its name on the event, whatever it opened since.
+    #[test]
+    fn a_holder_that_opened_the_file_after_the_event_did_not_write_it() {
+        use crate::etw_fileio_payload::{FileOperation, ObjectUse, PathAccesses};
+        const SCANNER: u32 = 3_584;
+        const OTHER: u32 = 4_242;
+        let open = |file: &mut PathAccesses, pid: u32, object: u64, at_us: u64| {
+            for (kind, at_us) in [(ObjectUse::Open, at_us), (ObjectUse::Use, at_us + 100)] {
+                file.note(&FileOperation {
+                    pid,
+                    object,
+                    kind,
+                    at_us,
+                    recorded_at: std::time::Instant::now(),
+                });
+            }
+        };
+        let settled = |holders: &[u32], saw: &dyn Fn(&mut PathAccesses, u64)| {
+            // As the watcher stores it: the first holder is a guess until
+            // the lookups settle it.
+            let store = FimEventStore::new();
+            let first = holder(holders[0]);
+            let mut event = attribution_test_event(STORE_PATH, true, FimEventType::Modify);
+            event.process_name = first.name;
+            event.process_path = first.path;
+            event.process_pid = Some(first.pid);
+            event.writer_inferred = true;
+            event.writer_unmeasured = true;
+            store.insert(event.clone());
+            let event_ms = event_time_ms(event.timestamp);
+            let mut file = PathAccesses::for_file(true);
+            saw(&mut file, event_ms * 1_000);
+            let injected = Injected::with_accesses(file);
+            let mut work = work_for(
+                &event,
+                NotifyAnswer {
+                    answered: Answered::Nothing,
+                    holders: holders.iter().map(|pid| holder(*pid)).collect(),
+                    held_ms: event_ms + 514,
+                },
+            );
+            while let Some(next) = injected.run(&store, work) {
+                work = next;
+            }
+            let got = after(&store, &event);
+            (got.process_pid, got.writer_inferred, got.writer_unmeasured)
+        };
+        let measured = |pid: u32| (Some(pid), false, false);
+        let guess = |pid: u32| (Some(pid), true, true);
+
+        // The browser closed the file, then the scanner opened it.
+        let scanned = |file: &mut PathAccesses, at_us: u64| {
+            closed_object(file, BROWSER, 0xd0, at_us - 1_000);
+            open(file, SCANNER, 0xe0, at_us + 300_000);
+        };
+        assert_eq!(settled(&[SCANNER], &scanned), measured(BROWSER));
+        // The browser keeps its store open, through a handle older than the
+        // session: the scanner, listed first, does not hide it.
+        let scan = |file: &mut PathAccesses, at_us: u64| {
+            open(file, SCANNER, 0xe0, at_us + 300_000);
+        };
+        assert_eq!(settled(&[SCANNER, BROWSER], &scan), measured(BROWSER));
+        // Nothing else explains the write: nobody measured wrote it.
+        assert_eq!(settled(&[SCANNER], &scan), guess(SCANNER));
+
+        // Another process that had the file open when the notification
+        // arrived, or opened it within the clocks' slack of it.
+        for opened in [-300_000i64, 40_000] {
+            let held = |file: &mut PathAccesses, at_us: u64| {
+                closed_object(file, BROWSER, 0xd0, at_us - 1_000);
+                open(file, OTHER, 0xe0, at_us.saturating_add_signed(opened));
+            };
+            assert_eq!(settled(&[OTHER], &held), measured(OTHER), "{opened}");
+        }
+        // Another process that used the file before the notification and
+        // opened it again after it: through a handle it closed, or through
+        // one it kept.
+        let again = |file: &mut PathAccesses, at_us: u64| {
+            closed_object(file, OTHER, 0xc0, at_us - 500_000);
+            scanned(file, at_us);
+            open(file, OTHER, 0xe1, at_us + 300_000);
+        };
+        assert_eq!(settled(&[OTHER], &again), measured(OTHER));
+        let kept = |file: &mut PathAccesses, at_us: u64| {
+            open(file, OTHER, 0xc0, at_us - 20_000_000);
+            scanned(file, at_us);
+            open(file, OTHER, 0xe1, at_us + 300_000);
+        };
+        assert_eq!(settled(&[OTHER], &kept), measured(OTHER));
+        // Its open was not seen: a handle it was given, or older than the
+        // session.
+        let given = |file: &mut PathAccesses, at_us: u64| {
+            closed_object(file, BROWSER, 0xd0, at_us - 1_000);
+            file.note(&FileOperation {
+                pid: OTHER,
+                object: 0xe0,
+                kind: ObjectUse::Use,
+                at_us: at_us + 300_000,
+                recorded_at: std::time::Instant::now(),
+            });
+        };
+        assert_eq!(settled(&[OTHER], &given), measured(OTHER));
+    }
+
+    /// Only the processes asked about are read, with the name and the image
+    /// the whole table gives them.
+    #[test]
+    fn only_the_processes_asked_about_are_read() {
+        let pid = std::process::id();
+        let read = processes_named(&[pid]);
+        assert_eq!(read.processes().len(), 1);
+        let (name, path) = process_details_in(&read, pid, None);
+        let mut all = System::new();
+        all.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::everything().without_cpu(),
+        );
+        assert!(all.processes().len() > 1);
+        assert_eq!((name, path.clone()), process_details_in(&all, pid, None));
+        assert!(path.is_some());
+        assert!(processes_named(&[]).processes().is_empty());
+    }
+
+    /// A sensitive write the lookups leave without a writer says what the
+    /// session could say of it, and is counted under it.
+    #[test]
+    fn a_write_without_a_writer_is_counted_by_what_the_session_saw() {
+        let outcome = |case: &Compaction| {
+            let mut work = work_for(&case.modify, NotifyAnswer::default());
+            while let Some(next) = case.injected.run(&case.store, work) {
+                work = next;
+                if work.settled {
+                    break;
+                }
+            }
+            let counters = WriterOutcomeCounters::default();
+            counters.note(&after(&case.store, &case.modify), None);
+            counters.read()
+        };
+        // Named, as a guess and measured.
+        assert_eq!(outcome(&Compaction::new()).guessed, 1);
+        let measured = Compaction::with(Shape {
+            lag_ms: 3,
+            ..Shape::default()
+        });
+        assert_eq!(outcome(&measured).measured, 1);
+        // Nobody named: why.
+        let why = |case: Compaction| {
+            let mut work = work_for(&case.modify, NotifyAnswer::default());
+            loop {
+                match case.injected.run(&case.store, work) {
+                    Some(next) if next.settled => return next.unnamed,
+                    Some(next) => work = next,
+                    None => panic!("settled before the last attempt"),
+                }
+            }
+        };
+        assert_eq!(why(Compaction::new()), None);
+        assert_eq!(
+            why(Compaction::with(Shape {
+                other_close_before_ms: Some(300),
+                ..Shape::default()
+            })),
+            Some(Unnamed::DeleteNotExplained)
+        );
+        assert_eq!(
+            why(Compaction::with(Shape {
+                then: FimEventType::Rename,
+                ..Shape::default()
+            })),
+            Some(Unnamed::NoClose)
+        );
+        assert_eq!(
+            why(Compaction::shaped(Shape::default(), |file, deleted_ms| {
+                let handled_ms = deleted_ms + Shape::default().lag_ms;
+                file.mark_unsure(handled_ms * 1_000, std::time::Instant::now());
+            })),
+            Some(Unnamed::RecordIncomplete)
+        );
+        let unnamed = unmeasured_event(&FimEventStore::new(), STORE_PATH, FimEventType::Modify);
+        let counters = WriterOutcomeCounters::default();
+        for why in [
+            Unnamed::RecordIncomplete,
+            Unnamed::NoClose,
+            Unnamed::DeleteNotExplained,
+        ] {
+            counters.note(&unnamed, Some(why));
+        }
+        counters.note_wait(chrono::Duration::milliseconds(1_000));
+        counters.note_wait(chrono::Duration::milliseconds(2_810));
+        counters.note_wait(chrono::Duration::milliseconds(3));
+        assert_eq!(
+            counters.read(),
+            FimWriterOutcomes {
+                record_incomplete: 1,
+                no_close_seen: 1,
+                delete_not_explained: 1,
+                handled_late: 1,
+                longest_wait_ms: 2_810,
+                ..FimWriterOutcomes::default()
+            }
+        );
     }
 
     /// Outside that shape nothing is named and the modification stays
@@ -7137,6 +7902,7 @@ time.sleep(60)
                     ..Holder::default()
                 },
             ],
+            ..NotifyAnswer::default()
         };
         let next = injected
             .run(&store, work_for(&held, answer))
@@ -7159,6 +7925,7 @@ time.sleep(60)
         let answer = NotifyAnswer {
             answered: Answered::Nothing,
             holders: vec![holder(3264), holder(5512)],
+            ..NotifyAnswer::default()
         };
         injected2.run(&store2, work_for(&held2, answer));
         let got = after(&store2, &held2);
@@ -7192,6 +7959,7 @@ time.sleep(60)
         let engine_only = || NotifyAnswer {
             answered: Answered::Nothing,
             holders: vec![holder(3264)],
+            ..NotifyAnswer::default()
         };
         // The closer.
         let store = FimEventStore::new();
@@ -7258,6 +8026,7 @@ time.sleep(60)
         let engine_only = || NotifyAnswer {
             answered: Answered::Nothing,
             holders: vec![holder(ENGINE)],
+            ..NotifyAnswer::default()
         };
         // Not delivered at the first attempt: nothing is settled, the event
         // keeps its first holder as a guess, and it is looked at again
@@ -7333,6 +8102,7 @@ time.sleep(60)
             let answer = NotifyAnswer {
                 answered: Answered::Nothing,
                 holders: vec![holder(ENGINE)],
+                ..NotifyAnswer::default()
             };
             let next = injected
                 .run(&store, work_for(&event, answer))
@@ -7373,6 +8143,7 @@ time.sleep(60)
         let answer = NotifyAnswer {
             answered: Answered::Nothing,
             holders: vec![holder(ENGINE)],
+            ..NotifyAnswer::default()
         };
         let next = injected
             .run(&store, work_for(&event, answer))
@@ -7542,6 +8313,7 @@ time.sleep(60)
         let answer = NotifyAnswer {
             answered: Answered::Nothing,
             holders: vec![holder(3264)],
+            ..NotifyAnswer::default()
         };
         injected.run(&store, work_for(&event, answer));
         let got = after(&store, &event);
@@ -7626,6 +8398,7 @@ time.sleep(60)
         let answer = NotifyAnswer {
             answered: Answered::Nothing,
             holders: vec![holder(3264)],
+            ..NotifyAnswer::default()
         };
         injected.run(&store, work_for(&event, answer));
         let got = after(&store, &event);
@@ -7859,7 +8632,7 @@ time.sleep(60)
             paths: vec![PathBuf::from("/Users/me/.ssh/id_rsa")],
             attrs: Default::default(),
         };
-        let results = translate_notify_event(&event, FIM_HASH_SIZE_THRESHOLD, &[]);
+        let results = translate_notify_event(&event, FIM_HASH_SIZE_THRESHOLD, &[], None);
         assert!(
             results.is_some(),
             "Sensitive delete must be kept even with no explicit roots"
@@ -7877,7 +8650,7 @@ time.sleep(60)
             paths: vec![PathBuf::from("/some/file.txt")],
             attrs: Default::default(),
         };
-        let results = translate_notify_event(&event, FIM_HASH_SIZE_THRESHOLD, &[]);
+        let results = translate_notify_event(&event, FIM_HASH_SIZE_THRESHOLD, &[], None);
         assert!(results.is_none());
     }
 
@@ -7894,7 +8667,7 @@ time.sleep(60)
         // exclusion -- gate must drop it BEFORE hashing. This is the FIM CPU
         // hot path: dev machines generate enormous churn here from editor
         // saves, language-server caches, etc., none of which is detector-relevant.
-        let results = translate_notify_event(&event, FIM_HASH_SIZE_THRESHOLD, &[]);
+        let results = translate_notify_event(&event, FIM_HASH_SIZE_THRESHOLD, &[], None);
         assert!(
             results.is_none(),
             "Random non-sensitive non-temp non-explicit event must be dropped early"
@@ -7920,7 +8693,8 @@ time.sleep(60)
             paths: vec![bin_file.clone()],
             attrs: Default::default(),
         };
-        let results = translate_notify_event(&event, FIM_HASH_SIZE_THRESHOLD, &explicit_roots);
+        let results =
+            translate_notify_event(&event, FIM_HASH_SIZE_THRESHOLD, &explicit_roots, None);
         assert!(
             results.is_none(),
             "Build artifact under explicit watch root must be dropped by exclusion list. \
@@ -7937,7 +8711,7 @@ time.sleep(60)
             paths: vec![PathBuf::from("/tmp/dropper.sh")],
             attrs: Default::default(),
         };
-        let results = translate_notify_event(&event, FIM_HASH_SIZE_THRESHOLD, &[]);
+        let results = translate_notify_event(&event, FIM_HASH_SIZE_THRESHOLD, &[], None);
         assert!(
             results.is_some(),
             "Temp staging path must be kept even with no explicit watch root"
@@ -8116,13 +8890,14 @@ time.sleep(60)
             let defaults_only =
                 operator_keep_roots(&FimWatchRoots::defaults(vec![PathBuf::from(root)]).operator);
             assert!(
-                translate_notify_event(&event, FIM_HASH_SIZE_THRESHOLD, &defaults_only).is_none(),
+                translate_notify_event(&event, FIM_HASH_SIZE_THRESHOLD, &defaults_only, None)
+                    .is_none(),
                 "{path} under the default root {root} is dropped"
             );
             let operator =
                 operator_keep_roots(&FimWatchRoots::operator(vec![PathBuf::from(root)]).operator);
             assert!(
-                translate_notify_event(&event, FIM_HASH_SIZE_THRESHOLD, &operator).is_some(),
+                translate_notify_event(&event, FIM_HASH_SIZE_THRESHOLD, &operator, None).is_some(),
                 "{path} under the operator root {root} is kept"
             );
         }
@@ -10460,6 +11235,7 @@ mod layout_hash_tests {
             FIM_HASH_SIZE_THRESHOLD,
             &[],
             Some((4242, "bundle.exe", image.as_str())),
+            None,
         )
         .expect("kept")
         .remove(0);

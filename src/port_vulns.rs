@@ -507,6 +507,102 @@ mod tests {
             .expect("embedded port vulns snapshot must parse as VulnerabilityPortInfoListJSON");
     }
 
+    /// What the embedded list must hold for the rating and the device profiles
+    /// to mean what they say: only an open web server reaches `High` by
+    /// itself, every port is one a scan can probe, and the ports the profiles
+    /// read are probed. The CVE notice travels with the data and is not read.
+    #[test]
+    fn test_embedded_port_list_holds_what_the_rating_reads() {
+        let json = port_vulns_json();
+        let list: VulnerabilityPortInfoListJSON = serde_json::from_str(&json).unwrap();
+        // A scan probes every listed port on every host, within a time that
+        // grows with their number, and a much longer list would read as a
+        // sweep of the whole range.
+        assert!(list.vulnerabilities.len() <= 5_099);
+        let mut previous = 0;
+        for info in &list.vulnerabilities {
+            assert!(info.port > previous, "port {} out of order", info.port);
+            previous = info.port;
+            assert_eq!(info.count as usize, info.vulnerabilities.len());
+            assert!(matches!(info.protocol.as_str(), "tcp" | "http" | "https"));
+            if info.count >= CRITICALITY_HIGH_PORT_VULN_COUNT {
+                assert!(matches!(info.port, 80 | 443), "port {}", info.port);
+            }
+        }
+        let info_of = |port: u16| list.vulnerabilities.iter().find(|i| i.port == port);
+        assert!(info_of(80).unwrap().count >= CRITICALITY_HIGH_PORT_VULN_COUNT);
+        // An iPhone's pairing port, Home Assistant, WinBox and Yeelight: read
+        // by the profiles, registered by nobody, and no web servers.
+        for port in [62078, 8123, 8291, 55443] {
+            let info = info_of(port).unwrap_or_else(|| panic!("port {port} is not probed"));
+            assert!(!info.name.is_empty() && info.protocol == "tcp");
+        }
+        // The names a user reads for the best known services, where the port
+        // registry has another one ("rfb", "irdmi", "hp-pdl-datastr").
+        for (port, name) in [(5900, "vnc"), (8000, "http-alt"), (9100, "printer")] {
+            assert_eq!(info_of(port).unwrap().name, name);
+        }
+        let root: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(root["notice"]
+            .as_str()
+            .unwrap()
+            .contains("The MITRE Corporation"));
+    }
+
+    /// A record is listed under a port when it is about what generally answers
+    /// there, not about one maker's product. With the embedded list, usual
+    /// devices that serve no web page on 80 or 443 stay below `High`.
+    #[test]
+    fn test_embedded_list_rates_no_usual_device_high_without_a_web_server() {
+        let list: VulnerabilityPortInfoListJSON = serde_json::from_str(&port_vulns_json()).unwrap();
+        let counts: HashMap<u16, u32> = list
+            .vulnerabilities
+            .iter()
+            .map(|info| (info.port, info.count))
+            .collect();
+        for (device, ports) in [
+            (
+                "Mac sharing files and its screen, with SSH",
+                &[22, 88, 445, 548, 3283, 5000, 5900, 7000][..],
+            ),
+            (
+                "Raspberry Pi with Samba, MQTT and printing",
+                &[22, 139, 445, 631, 1883, 9091],
+            ),
+            (
+                "Windows sharing files, with RDP",
+                &[135, 139, 445, 3389, 5357, 7680],
+            ),
+            (
+                "network storage",
+                &[22, 111, 139, 445, 548, 873, 2049, 5000, 5001],
+            ),
+            (
+                "router without a web page",
+                &[22, 23, 53, 445, 2000, 7547, 8291, 8728],
+            ),
+            (
+                "database server",
+                &[22, 1433, 3306, 5432, 6379, 9000, 27017],
+            ),
+        ] {
+            let vulnerable: Vec<u16> = ports
+                .iter()
+                .copied()
+                .filter(|port| counts.get(port).is_some_and(|count| *count > 0))
+                .collect();
+            assert!(
+                vulnerable.len() < CRITICALITY_HIGH_VULNERABLE_PORTS
+                    && vulnerable
+                        .iter()
+                        .all(|port| counts[port] < CRITICALITY_HIGH_PORT_VULN_COUNT),
+                "{device}: {vulnerable:?}"
+            );
+        }
+        // Open on every such device, and no record of one maker's service.
+        assert_eq!((counts[&22], counts[&445]), (0, 0));
+    }
+
     static INIT: Once = Once::new();
 
     fn setup() {

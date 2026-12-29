@@ -1202,14 +1202,15 @@ mod win {
                 .map(etw_actor)
         }
 
-        /// Whether `pid`, holding the file at `path` at `at_ms`, operated
-        /// on it only through another process's file object, after that
-        /// object's last handle closed: `None` while no session runs.
-        pub fn holder_through_anothers_object(
+        /// Whether `pid`, listed among the holders of the file at `path` at
+        /// `held_ms`, is only a guess at the writer behind an event received
+        /// at `event_ms`: `None` while no session runs.
+        pub fn holder_is_a_guess(
             &self,
             path: &str,
             pid: u32,
-            at_ms: u64,
+            event_ms: u64,
+            held_ms: u64,
         ) -> Option<bool> {
             if !self.is_available() {
                 return None;
@@ -1219,7 +1220,8 @@ mod win {
                 &self.file_access_table,
                 &key,
                 pid,
-                at_ms,
+                event_ms,
+                held_ms,
                 access_is_fresh,
             );
             let wrote = self
@@ -4088,11 +4090,12 @@ mod win {
             None
         }
 
-        pub fn holder_through_anothers_object(
+        pub fn holder_is_a_guess(
             &self,
             _path: &str,
             _pid: u32,
-            _at_ms: u64,
+            _event_ms: u64,
+            _held_ms: u64,
         ) -> Option<bool> {
             None
         }
@@ -4280,19 +4283,21 @@ pub fn file_deletion_at(path: &str, event_ms: u64) -> Option<EtwActor> {
     win::global().file_deletion_at(path, event_ms)
 }
 
-/// Whether `pid`, holding the file at `path` at `at_ms` (Unix
-/// milliseconds), operated on it only through a file object another process
-/// used first, after that object's last handle was closed
-/// (`etw_fileio_payload::HolderStanding::AnothersObject`). `Some(false)`
-/// when the session saw it open the file, use an object of the file first
-/// or use one while a handle to it was open, when it saw no operation of
-/// `pid` on the file (a handle older than the session), and when the write
-/// table names it; `None` while no session runs. `Some(true)` too when the
-/// access record dropped what it held about the file around that moment
-/// (its bound: `etw_fileio_payload::HolderStanding::Forgotten`). Only a
-/// holder this answers `Some(true)` for is a guess at the file's writer.
-pub fn holder_through_anothers_object(path: &str, pid: u32, at_ms: u64) -> Option<bool> {
-    win::global().holder_through_anothers_object(path, pid, at_ms)
+/// Whether `pid`, listed among the holders of the file at `path` at
+/// `held_ms`, is only a guess at the writer behind an event of the file
+/// received at `event_ms` (Unix milliseconds): every operation the session
+/// saw it make went through a file object another process used first, after
+/// that object's last handle was closed
+/// (`etw_fileio_payload::HolderStanding::AnothersObject`); or it opened what
+/// it holds the file through after the event, and did not use the file in
+/// the second before (`HolderStanding::OpenedAfter`); or the access record
+/// dropped what it held about the file around that moment
+/// (`HolderStanding::Forgotten`). `Some(false)` when the session saw it use
+/// an object of its own in time, when it saw no operation of `pid` on the
+/// file (a handle older than the session), and when the write table names
+/// it; `None` while no session runs.
+pub fn holder_is_a_guess(path: &str, pid: u32, event_ms: u64, held_ms: u64) -> Option<bool> {
+    win::global().holder_is_a_guess(path, pid, event_ms, held_ms)
 }
 
 /// The process whose close of its last handle to a file came nearest

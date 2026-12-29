@@ -168,7 +168,8 @@ their actor" below). The payloads are decoded by `src/etw_fileio_payload.rs`,
 which is pure and unit-tested on every host.
 
 A lookup for a file event (`file_writer_at`, `file_namespace_actor_at`) takes
-the operation nearest before the time the event was handled, never one the
+the operation nearest before the event's time, the moment its notification
+reached the monitor (`fim::ReceiptQueue`), never one the
 kernel saw after it (`record_explains_event`, with `EVENT_TIME_SLACK_MS` for the
 two clocks). `get_file_attribution` and `get_file_namespace_attribution` still
 answer with the latest operation.
@@ -191,15 +192,25 @@ The Windows tiers in `fim.rs`:
 |---|---|---|---|
 | 1 | ETW file attribution table (a write) or namespace table (a delete, a rename) | Map lookup | `etw` feature + a running session |
 | 2 | In-memory attribution cache (positive or negative, path-keyed, no pid) | Map lookup | An earlier probe of the path |
-| 3 | The file system's own list of the processes holding the path open (`NtQueryInformationFile`, `FileProcessIdsUsingFileInformation`, through an attributes-only handle that shares everything) + `sysinfo` | One open, one query | A sensitive event, or no running session |
+| 3 | The file system's own list of the processes holding the path open (`NtQueryInformationFile`, `FileProcessIdsUsingFileInformation`, through an attributes-only handle that shares everything) + `sysinfo`, for those processes only (`fim::processes_named`) | One open, one query, one process snapshot | A sensitive event, or no running session |
 | 3b | The same query on up to two parent directories, sensitive events only | Up to two more queries | Nothing more |
+
+The watcher's own thread dates each notification as it arrives and hands it
+to the thread that handles them, in order (`fim::ReceiptQueue`, 16,384
+notifications; past that it waits for room). An event's time is therefore a
+few milliseconds after the operation that raised it, however many
+notifications of its burst were handled before it. The event's
+`last_modified` is when it was handled, which is what an incremental reader
+follows.
 
 While the session runs, a delete or a rename is answered by the namespace
 table or by nobody, and a temp (non-sensitive) write gets no probe at all:
 ETW records the writer at write time, the kernel event is usually delivered
 after the directory notification, and the watcher queues a deferred lookup of
-the same table at 2 s and 8 s (`FIM_ATTRIBUTION_RETRY_DELAYS_MS`) that never
-touches the file. The deferred lookup (`fim::deferred_lookup_kind`) also runs:
+the same table at 2 s and 8 s (`FIM_ATTRIBUTION_RETRY_DELAYS_MS`) after the
+event that never touches the file. For an event that waited for its handling
+the last one comes at least 3 s after it
+(`FIM_ATTRIBUTION_AFTER_HANDLING_MS`): its holders were listed then. The deferred lookup (`fim::deferred_lookup_kind`) also runs:
 
 - for a sensitive write whose writer is missing or only a guess: the record
   replaces a guess (`FimEventStore::attribute_measured_actor`), never a
@@ -221,7 +232,7 @@ touches the file. The deferred lookup (`fim::deferred_lookup_kind`) also runs:
 
 The lookups wait in the attribution worker in two heaps ordered by when each
 is due (`fim::DeferredQueue`), one for sensitive events and one for the rest,
-fed by two channels of 2,048 from the notify thread. A due sensitive lookup is
+fed by two channels of 2,048 from the notification worker. A due sensitive lookup is
 taken before any other, a burst of temp lookups never fills the queue a
 sensitive one needs, and what does not fit is dropped and counted
 (`fim::deferred_attribution_drops`). Until 2.3.4 the worker scanned its whole
@@ -234,7 +245,9 @@ Without a session, the first holder is the writer, as before. While the
 session runs, the writer among the holders is chosen once the session has
 delivered what happened around the event (`fim::choose_holder`, in the
 deferred lookup); until then the first holder stands as a guess
-(`writer_inferred`) and is not cached.
+(`writer_inferred`) and is not cached. The holders are judged at the moment
+they were listed and against the moment the notification arrived, the closer
+at the event's time.
 
 "Delivered" is measured, not assumed. The session handler stamps a
 high-water mark with the kernel time of every event it reads, whatever the
@@ -260,8 +273,20 @@ so this direction hides none.
   the file went through a file object another process used first, after
   that object's last handle was closed
   (`etw_fileio_payload::HolderStanding::AnothersObject`,
-  `l7_etw::holder_through_anothers_object`);
-- a holder that opened the file, was the first seen using one of its
+  `l7_etw::holder_is_a_guess`);
+- a holder is a guess too when it opened the file itself, but only after the
+  notification had arrived (`HolderStanding::OpenedAfter`,
+  `PathAccesses::standing_for_event`): what it did through those objects
+  cannot have raised a notification that was already there. A program that
+  scans or indexes a file its writer has just closed is one. It must have
+  opened every object of the file it held then more than
+  `EVENT_TIME_SLACK_MS` after the arrival; one that used the file within
+  `RECORD_DELIVERY_WINDOW_MS` before the arrival, kept an older object of it,
+  or holds one whose open the session did not see keeps its standing, and so
+  does every holder while the record may lack operations on the file since,
+  or while the bound on a file's objects dropped one that existed within that
+  window (`PathAccesses::dropped_through_us`);
+- any other holder that opened the file, was the first seen using one of its
   objects, or used one while a handle to it was open (a handle duplicated or
   inherited from another process) is named as a measured writer, and so is
   one the session never saw operate on the file (a handle older than the
@@ -1224,7 +1249,7 @@ hours old. Three changes:
 | Each table operation keeps its kernel time; a lookup takes the operation nearest before the event, never a later one | `PathActorRecords`, `l7_etw::file_writer_at`, `l7_etw::file_namespace_actor_at` |
 | Every answer read from a record, and every answer from the path cache, is read again at 2 s; a nearer record replaces it | `fim::deferred_lookup_kind`, `fim::deferred_outcome`, `FimEventStore::supersede_actor` |
 | A sensitive write with no writer or a guessed one reads the write table again at 2 s and 8 s; the record replaces the guess | `FimEventStore::attribute_measured_actor` |
-| While the session runs, a holder is a guess only when it operated on the file through another process's file object after that object's last handle closed; any other holder stays measured; the order of the holders does not decide | `fim::choose_holder`, `etw_fileio_payload::HolderStanding`, `l7_etw::holder_through_anothers_object` |
+| While the session runs, a holder is a guess only when it operated on the file through another process's file object after that object's last handle closed; any other holder stays measured; the order of the holders does not decide | `fim::choose_holder`, `etw_fileio_payload::HolderStanding`, `l7_etw::holder_is_a_guess` |
 | The session reads the monitor's own opens to name the files it probes | `etw_fileio_payload::FileAccesses::observe` |
 | With no holder of its own and no record, the process that closed the file last is named as a guess | `l7_etw::file_closer_before`, `FimEventStore::infer_writer` |
 | A rename carries the old name's write to the new name at its kernel time | `etw_fileio_payload::carry_write_record` |
@@ -1532,8 +1557,8 @@ reported with no writer and not unmeasured. No write of the file was in
 the tables (none is needed for that notification), and no closer was found:
 handled within the delivery window, the delete's own close is the measured
 closer and names the browser, so the notification was handled later than
-that or the record did not hold the close (which of the two is not
-measured). The second version still read a lookup that found nothing on a
+that or the record did not hold the close (the first, measured since: see
+"2026-12-28 -- an event is dated by its arrival" below). The second version still read a lookup that found nothing on a
 record that looked whole as "measured, nobody".
 The path keys are not the cause: the watch root's forward slash
 (`AppData/Local`) and the kernel's spelling meet in every table
@@ -1694,6 +1719,50 @@ that record asks who may have changed a file.
 A rename carries the requester's write only when it is the nearest before
 the request, so a file the cache had written out before it was moved had no
 writer under its new name; it now keeps it.
+
+### 2026-12-28 -- an event is dated by its arrival; only the holders are read
+
+The file monitor handled each notification on the watcher's own thread and
+dated its event at the end, after the holders of the file had been probed.
+For every event of a file somebody holds, that probe read the whole process
+table, twice, to name one to three processes. Over 16 hours of a Windows 10
+host's file events (58,592), 7,600 consecutive events are 250 to 320 ms apart
+and 820 are 500 to 650 ms apart (a file and its directory both probed), about
+an hour of handling. A burst (a browser compacting a store: a table file
+written, the manifest, the replaced files deleted) was therefore dated later
+and later, and the lookups compare that time with the kernel's: the closer is
+looked for within one second before the event (`RECORD_DELIVERY_WINDOW_MS`).
+Of the 14,458 sensitive writes, 19 had no writer: 18 of them were dated 1.0 to
+4.0 s after the first event of their burst, the last 0.97 s after it. Nine
+were notified with the delete of a table file; nine were dated about 0.6 s
+after a browser's rename of the file: the modification the file system
+notifies with the rename, dated after two reads of the process table.
+
+| Change | Where |
+|---|---|
+| A notification is dated when it arrives, on the watcher's thread, and handled on another | `fim::ReceiptQueue`, `fim::spawn_fim_notification_worker` |
+| Two notifications taken within one tick of the clock keep their order and stay two events | `ReceiptQueue::date` |
+| Only the holders' names and images are read, in one pass; the same on macOS and Linux after `lsof` | `fim::processes_named` |
+| The deferred lookups are counted from the event's time, the last at least 3 s after the handling | `fim::lookups_counted_from` |
+| The holders are judged when they were listed, and settled once the session has delivered up to then | `FimAttributionWorkItem::held_ms` |
+| A holder that opened the file only after the notification arrived is a guess at its writer | `PathAccesses::standing_for_event`, `HolderStanding::OpenedAfter` |
+| How the lookups of the sensitive writes ended, and how long the notifications waited | `fim::writer_outcomes` |
+
+`fim::writer_outcomes` counts, since the process started, the sensitive
+writes that ended with a measured writer, with a guess and with none, the
+last by what the session could say: the access record may lack operations on
+the file, no close of the file seen in the second before the notification, or
+a delete notified with the write that does not explain it. It also counts the
+notifications handled more than a second after they arrived and keeps the
+longest wait. Counts only: no path and no process.
+
+The fixture `a_burst_dates_each_event_by_its_arrival` replays the recorded
+burst with the recorded handling cost on every host, with two others of the
+same burst: a write another process makes before the browser's own, and one
+it makes through a mapped view before the browser deletes the file, each
+answered by the process that made it. What only a Windows host shows is how
+long after the operation the notification arrives, and the cost of handling
+one now.
 
 ### 2026-11-29 -- a reported check is taken over on its identity; each removal measured again
 
@@ -1895,11 +1964,12 @@ has to re-derive that from `EnableFlags`, not as a roadmap.
   or more, which restores the counter's exact order between events, takes
   both clock reads off the per-event path and lets each refresh bracket its
   pair of reads.
-- **A holder that opens the file itself stays measured.** An on-demand or
-  scheduled antivirus scan, a backup or indexing agent, opens the files it
-  reads: when one holds a store at the moment of its event and no record
-  explains the write, it is named as its writer, as before. Only the
-  scan-on-close through the writer's object is told apart.
+- **A holder that had the file open when the notification arrived stays
+  measured.** An on-demand or scheduled antivirus scan, a backup or indexing
+  agent, opens the files it reads: when one opened a store before its event,
+  or within the clocks' slack of it, and no record explains the write, it is
+  named as its writer, as before. The scan-on-close through the writer's
+  object and an open made after the notification are told apart.
 - **An object with no close of its last handle seen proves nothing.** A
   process seen using another's object before any FileIo/Cleanup of it stays
   measured: it may hold a handle to it. The cache's stream objects, which

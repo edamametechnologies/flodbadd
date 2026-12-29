@@ -2047,6 +2047,13 @@ pub enum HolderStanding {
     /// its own that the record holds whole: whatever the process did then is
     /// unknown. Never read as a measured writer.
     Forgotten,
+    /// Asked about an event ([`PathAccesses::standing_for_event`]): the
+    /// process holds the file through objects it opened after the event's
+    /// notification had arrived, and the session saw no operation of it on
+    /// the file within the delivery window before. What it did through them
+    /// cannot have raised that notification: a security product that scans
+    /// a file its writer has just closed opens it itself.
+    OpenedAfter,
 }
 
 /// The file objects of one file, and who the session saw use each.
@@ -2063,6 +2070,10 @@ pub struct PathAccesses {
     /// The spans of kernel time over which the record may lack operations
     /// on the file ([`UnsureSpan`]).
     unsure: Vec<UnsureSpan>,
+    /// Up to when the objects the bound on a file's objects dropped
+    /// ([`OBJECTS_PER_PATH`]) existed: the latest close of one (Unix
+    /// microseconds), `u64::MAX` for one not seen closed.
+    dropped_through_us: Option<u64>,
 }
 
 /// A span of kernel time over which the access record may lack operations
@@ -2411,7 +2422,10 @@ impl PathAccesses {
                         .map(|(i, _)| i)
                 });
             if let Some(index) = drop {
-                self.objects.remove(index);
+                let gone = self.objects.remove(index);
+                self.dropped_through_us = self
+                    .dropped_through_us
+                    .max(Some(gone.closed_at_us.unwrap_or(u64::MAX)));
             }
         }
         if self.objects.len() == self.objects.capacity() {
@@ -2471,6 +2485,7 @@ impl PathAccesses {
             // files. Its spans stay with the path: the new name has its own.
             forgotten: self.forgotten,
             unsure: Vec::new(),
+            dropped_through_us: self.dropped_through_us,
         }
     }
 
@@ -2494,6 +2509,7 @@ impl PathAccesses {
         }
         self.unsure.extend(other.unsure);
         self.compact_unsure();
+        self.dropped_through_us = self.dropped_through_us.max(other.dropped_through_us);
         for record in other.objects {
             self.push(record);
         }
@@ -2578,6 +2594,54 @@ impl PathAccesses {
             HolderStanding::AnothersObject
         } else {
             HolderStanding::Unseen
+        }
+    }
+
+    /// How `pid`, listed among the file's holders at `held_us`, stands to an
+    /// event of the file whose notification arrived at `event_us`: its
+    /// standing at the listing, and [`HolderStanding::OpenedAfter`] when all
+    /// it holds the file through then was opened, by itself, more than
+    /// `slack_us` after the arrival, and it made no operation on the file
+    /// from `window_us` before the arrival on, but through those objects. A
+    /// process that used the file in that window may have raised the
+    /// notification, and keeps its standing; so does one whose object the
+    /// session did not see it open, and every one while the bound on the
+    /// file's objects dropped one that existed in that window.
+    pub fn standing_for_event(
+        &self,
+        pid: u32,
+        event_us: u64,
+        held_us: u64,
+        slack_us: u64,
+        window_us: u64,
+        fresh: impl Fn(std::time::Instant) -> bool,
+    ) -> HolderStanding {
+        let standing = self.standing(pid, held_us, slack_us, &fresh);
+        if standing != HolderStanding::OwnObject
+            || self.forgot(event_us)
+            || self.unsure_between(event_us.saturating_sub(window_us), held_us)
+        {
+            return standing;
+        }
+        let arrived_us = event_us.saturating_add(slack_us);
+        let from_us = event_us.saturating_sub(window_us);
+        if self.dropped_through_us.is_some_and(|us| us >= from_us) {
+            return standing;
+        }
+        let opened_after = self
+            .objects
+            .iter()
+            .filter(|object| {
+                fresh(object.recorded_at) && object.users.iter().any(|user| user.pid == pid)
+            })
+            .all(|object| {
+                (object.opener == Some(pid) && object.first_at_us > arrived_us)
+                    || object.closed_at_us.is_some_and(|closed| closed < from_us)
+            });
+        if opened_after {
+            HolderStanding::OpenedAfter
+        } else {
+            standing
         }
     }
 
@@ -3768,33 +3832,39 @@ pub fn holds_file_from_before(
 }
 
 /// Whether a holder whose standing is `standing` is only a guess at the
-/// file's writer: it held the file through another process's object, or the
-/// record forgot the file around that moment. A process the write table
-/// names (`wrote`) is never a guess.
+/// file's writer: it held the file through another process's object, or
+/// through one it opened after the event, or the record forgot the file
+/// around that moment. A process the write table names (`wrote`) is never a
+/// guess.
 pub fn holder_is_a_guess(standing: HolderStanding, wrote: bool) -> bool {
     matches!(
         standing,
-        HolderStanding::AnothersObject | HolderStanding::Forgotten
+        HolderStanding::AnothersObject | HolderStanding::Forgotten | HolderStanding::OpenedAfter
     ) && !wrote
 }
 
-/// How `pid` stands to the file at `path_key` at `at_ms` (Unix
-/// milliseconds, the asker's clock), by the objects of the file that
-/// existed then ([`PathAccesses::standing`]). `fresh` is the record's TTL.
+/// How `pid`, listed among the holders of the file at `path_key` at
+/// `held_ms`, stands to an event of the file received at `event_ms` (Unix
+/// milliseconds, the asker's clock), by the objects of the file the record
+/// holds ([`PathAccesses::standing_for_event`]). `fresh` is the record's
+/// TTL.
 pub fn holder_standing(
     table: &FileAccessTable,
     path_key: &str,
     pid: u32,
-    at_ms: u64,
+    event_ms: u64,
+    held_ms: u64,
     fresh: impl Fn(std::time::Instant) -> bool,
 ) -> HolderStanding {
     table
         .get(path_key)
         .map_or(HolderStanding::Unseen, |records| {
-            records.standing(
+            records.standing_for_event(
                 pid,
-                at_ms.saturating_mul(1_000),
+                event_ms.saturating_mul(1_000),
+                held_ms.saturating_mul(1_000),
                 EVENT_TIME_SLACK_MS * 1_000,
+                RECORD_DELIVERY_WINDOW_MS * 1_000,
                 fresh,
             )
         })
@@ -4410,7 +4480,20 @@ mod tests {
         }
 
         fn standing(&self, path: &str, pid: u32, at_ms: u64) -> HolderStanding {
-            holder_standing(&self.access_table, &Self::key(path), pid, at_ms, |_| true)
+            self.standing_for(path, pid, at_ms, at_ms)
+        }
+
+        /// How `pid`, listed as a holder at `held_ms`, stands to an event
+        /// received at `event_ms`.
+        fn standing_for(
+            &self,
+            path: &str,
+            pid: u32,
+            event_ms: u64,
+            held_ms: u64,
+        ) -> HolderStanding {
+            let key = Self::key(path);
+            holder_standing(&self.access_table, &key, pid, event_ms, held_ms, |_| true)
         }
 
         fn closer(&self, path: &str, at_ms: u64) -> Option<u32> {
@@ -5299,6 +5382,113 @@ mod tests {
         );
     }
 
+    /// A process that opened the file after a notification had arrived did
+    /// not raise it, as the session reads its operations; asked about an
+    /// event of its own time, the same process holds the file through an
+    /// object of its own. While the record may lack operations on the file
+    /// since the second before the event, it keeps its standing.
+    #[test]
+    fn a_process_that_opened_the_file_since_did_not_raise_the_event() {
+        const BROWSER: u32 = 16_844;
+        const SCANNER: u32 = 3_584;
+        const K: u64 = 0xffff_cf07_a2e5_4410;
+        const SCANNED: u64 = 0xffff_880d_b4f9_4440;
+        let store =
+            r"\Device\HarddiskVolume3\Users\u\AppData\Local\Google\Chrome\User Data\Local State";
+        let t0_us = 1_795_491_700_000_000u64;
+        let mut replay = Replay::new();
+        let events: Vec<(u32, u64, u8, Vec<u8>)> = vec![
+            (BROWSER, 0, FILEIO_CREATE, rec_open(FO, 0x0100_0060, store)),
+            (BROWSER, 900, FILEIO_CLEANUP, rec_simple(FO, K)),
+            (BROWSER, 950, FILEIO_CLOSE, rec_simple(FO, K)),
+            // 0.35 s later, through an open of its own.
+            (
+                SCANNER,
+                350_000,
+                FILEIO_CREATE,
+                rec_open(SCANNED, 0x0100_0060, store),
+            ),
+            (SCANNER, 350_040, FILEIO_QUERY_INFO, rec_info(SCANNED, K, 5)),
+        ];
+        for (pid, at, opcode, payload) in &events {
+            replay.apply(*pid, t0_us + at, *opcode, payload);
+        }
+        let ms = |at_us: u64| (t0_us + at_us) / 1_000;
+        let (event, listed) = (ms(2_000), ms(514_000));
+        let standing = |event_ms: u64| replay.standing_for(store, SCANNER, event_ms, listed);
+        assert_eq!(standing(event), HolderStanding::OpenedAfter);
+        assert!(holder_is_a_guess(standing(event), false));
+        // The write table names it: it wrote the file.
+        assert!(!holder_is_a_guess(standing(event), true));
+        assert_eq!(standing(ms(360_000)), HolderStanding::OwnObject);
+        assert_eq!(standing(ms(301_000)), HolderStanding::OwnObject, "slack");
+        assert_eq!(replay.arbitrated(store, event, None), Some((BROWSER, true)));
+
+        let now = std::time::Instant::now();
+        let op = |pid: u32, object: u64, kind: ObjectUse, at_us: u64| FileOperation {
+            pid,
+            object,
+            kind,
+            at_us,
+            recorded_at: now,
+        };
+        let s = 1_000_000u64;
+        let mut file = PathAccesses::default();
+        file.note(&op(SCANNER, SCANNED, ObjectUse::Open, 12 * s));
+        let at = |file: &PathAccesses| {
+            file.standing_for_event(SCANNER, 10 * s, 13 * s, 50_000, s, |_| true)
+        };
+        assert_eq!(at(&file), HolderStanding::OpenedAfter);
+        // An object it used long before, its handle closed but a view of it
+        // possibly alive: the kernel still holds the object.
+        file.note(&op(SCANNER, FO, ObjectUse::Open, 2 * s));
+        file.note(&op(SCANNER, FO, ObjectUse::Cleanup, 3 * s));
+        assert_eq!(at(&file), HolderStanding::OwnObject);
+        file.note(&op(SCANNER, FO, ObjectUse::Close, 3 * s + 10));
+        assert_eq!(at(&file), HolderStanding::OpenedAfter);
+        file.mark_unsure(9 * s + 500_000, now);
+        assert_eq!(at(&file), HolderStanding::OwnObject);
+
+        // Opened, written, closed and opened again: its object was freed in
+        // the second before the event, or before that.
+        for (closed_us, expected) in [
+            (10 * s - 2_000, HolderStanding::OwnObject),
+            (9 * s, HolderStanding::OwnObject),
+            (9 * s - 1, HolderStanding::OpenedAfter),
+        ] {
+            let mut file = PathAccesses::default();
+            file.note(&op(SCANNER, FO, ObjectUse::Open, 7 * s));
+            file.note(&op(SCANNER, FO, ObjectUse::Cleanup, closed_us - 10));
+            file.note(&op(SCANNER, FO, ObjectUse::Close, closed_us));
+            file.note(&op(SCANNER, SCANNED, ObjectUse::Open, 12 * s));
+            assert_eq!(at(&file), expected, "{closed_us}");
+        }
+
+        // The record dropped what it held about the event, and holds the file
+        // again when the holders are listed.
+        let mut file = PathAccesses::default();
+        file.forget(9 * s, now);
+        file.note(&op(SCANNER, SCANNED, ObjectUse::Open, 12 * s));
+        assert_eq!(at(&file), HolderStanding::OwnObject);
+
+        // It used the file just before the event, and the bound on the
+        // file's objects dropped that object: it keeps its standing. One
+        // dropped that was gone before the window says nothing.
+        for (closed_us, expected) in [
+            (10 * s - 2_000, HolderStanding::OwnObject),
+            (8 * s, HolderStanding::OpenedAfter),
+        ] {
+            let mut file = PathAccesses::default();
+            file.note(&op(SCANNER, FO, ObjectUse::Open, 7 * s));
+            file.note(&op(SCANNER, FO, ObjectUse::Close, closed_us));
+            for i in 0..OBJECTS_PER_PATH as u64 {
+                file.note(&op(SCANNER, 0x100 + i, ObjectUse::Open, 12 * s + i));
+            }
+            assert!(file.object(FO, 7 * s).is_none());
+            assert_eq!(at(&file), expected, "{closed_us}");
+        }
+    }
+
     /// The object record: only an object that existed at the moment asked
     /// about counts, an open ends what its address named, operations read
     /// before their object's open join it, and the objects and their users
@@ -5597,7 +5787,7 @@ mod tests {
         let s = 1_000_000u64;
         let at_ms = |at_us: u64| at_us / 1_000;
         let standing = |path: &str, pid: u32, at_us: u64| {
-            holder_standing(&table, path, pid, at_ms(at_us), |_| true)
+            holder_standing(&table, path, pid, at_ms(at_us), at_ms(at_us), |_| true)
         };
         let observe = |accesses: &mut FileAccesses,
                        pid: Option<u32>,
@@ -5866,7 +6056,7 @@ mod tests {
         assert_eq!(table.len(), 13, "pinned past the bound");
         assert_eq!(table.evictions(), (0, 0));
         assert_eq!(
-            holder_standing(&table, "c:/u/store", WRITER, s / 1_000, |_| true),
+            holder_standing(&table, "c:/u/store", WRITER, s / 1_000, s / 1_000, |_| true),
             HolderStanding::OwnObject
         );
         // One more as the store's pin ends: the store goes first, the files
@@ -5874,7 +6064,7 @@ mod tests {
         let at = t0 + SENSITIVE_FILE_PIN;
         open(&mut accesses, "c:/u/s13", 30, s + 13, at);
         assert_eq!(
-            holder_standing(&table, "c:/u/store", WRITER, s / 1_000, |_| true),
+            holder_standing(&table, "c:/u/store", WRITER, s / 1_000, s / 1_000, |_| true),
             HolderStanding::Forgotten
         );
         assert_eq!(table.evictions(), (1, 0));
@@ -5977,7 +6167,7 @@ mod tests {
         assert!(accesses.unresolved.is_empty(), "nothing queued");
         assert_eq!(table.evictions(), (0, 0));
         assert_eq!(
-            holder_standing(&table, &store, WRITER, s / 1_000, |_| true),
+            holder_standing(&table, &store, WRITER, s / 1_000, s / 1_000, |_| true),
             HolderStanding::OwnObject
         );
     }
@@ -6088,7 +6278,7 @@ mod tests {
         let event_ms = (s + 1_000) / 1_000;
         let fresh = |_| true;
         assert_eq!(
-            holder_standing(&table, "c:/u/store", ENGINE, event_ms, fresh),
+            holder_standing(&table, "c:/u/store", ENGINE, event_ms, event_ms, fresh),
             HolderStanding::AnothersObject
         );
         assert!(closer_at(&table, "c:/u/store", event_ms, None, fresh).is_some());
@@ -6109,7 +6299,7 @@ mod tests {
         let stats = table.stats();
         assert!(stats.evicted_sensitive >= 1, "{stats:?}");
         assert_eq!(stats.evicted_other, 0);
-        let standing = holder_standing(&table, "c:/u/store", ENGINE, event_ms, fresh);
+        let standing = holder_standing(&table, "c:/u/store", ENGINE, event_ms, event_ms, fresh);
         assert_eq!(standing, HolderStanding::Forgotten);
         assert!(
             holder_is_a_guess(standing, false),
@@ -6117,7 +6307,7 @@ mod tests {
         );
         assert!(!holder_is_a_guess(standing, true), "a recorded write stays");
         assert_eq!(
-            holder_standing(&table, "c:/u/store", WRITER, event_ms, fresh),
+            holder_standing(&table, "c:/u/store", WRITER, event_ms, event_ms, fresh),
             HolderStanding::Forgotten
         );
         assert_eq!(closer_at(&table, "c:/u/store", event_ms, None, fresh), None);
@@ -6154,7 +6344,7 @@ mod tests {
         );
         let later_ms = (later + 1_000) / 1_000;
         assert_eq!(
-            holder_standing(&table, "c:/u/store", ENGINE, later_ms, fresh),
+            holder_standing(&table, "c:/u/store", ENGINE, later_ms, later_ms, fresh),
             HolderStanding::AnothersObject
         );
         // The mark goes with the TTL.
@@ -8932,7 +9122,7 @@ mod tests {
         let closer = closer_at(&table, &log, event_ms, Some(later / 1_000 + 1), |_| true);
         assert!(!closer.is_some_and(|closer| closer.pid == H));
         assert_ne!(
-            holder_standing(&table, &log, H, event_ms - 50, |_| true),
+            holder_standing(&table, &log, H, event_ms - 50, event_ms - 50, |_| true),
             HolderStanding::OwnObject
         );
     }
@@ -9065,7 +9255,7 @@ mod tests {
         let s = 1_000_000_000u64;
         let at_ms = |at_us: u64| at_us / 1_000;
         let standing = |path: &str, pid: u32, at_us: u64| {
-            holder_standing(&table, path, pid, at_ms(at_us), |_| true)
+            holder_standing(&table, path, pid, at_ms(at_us), at_ms(at_us), |_| true)
         };
         let op = |accesses: &mut FileAccesses, kind: ObjectUse, named: Option<&str>, at_us: u64| {
             accesses.observe(

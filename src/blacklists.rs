@@ -841,6 +841,68 @@ mod tests {
             .expect("embedded blacklists snapshot must parse as BlacklistsJSON");
     }
 
+    /// The published list is under terms that ask for credit: its source, date
+    /// and copyright line stay with the data, in the binary too.
+    #[test]
+    fn test_embedded_blacklists_snapshot_credits_its_source() {
+        let data: BlacklistsJSON = serde_json::from_str(&blacklists_json()).unwrap();
+        assert!(!data.blacklists.is_empty());
+        for list in &data.blacklists {
+            let description = list.description.as_deref().unwrap_or_default();
+            for part in ["The Spamhaus Project", "Spamhaus DROP List 20", "(c) 20"] {
+                assert!(
+                    description.contains(part),
+                    "{}: no \"{part}\" in \"{description}\"",
+                    list.name
+                );
+            }
+        }
+    }
+
+    /// The documentation ranges stand in for a dangerous public address in
+    /// tests and in simulated attacks, so the published list has to hold them.
+    /// It holds no range a machine uses for itself: 192.0.0.0/29 is the host's
+    /// own on some IPv6-only access networks, and 198.18.0.0/15 (benchmarking)
+    /// serves local containers, cloud desktops and proxies.
+    #[test]
+    fn test_embedded_blacklists_snapshot_holds_the_documentation_ranges() {
+        let data: BlacklistsJSON = serde_json::from_str(&blacklists_json()).unwrap();
+        let names: Vec<String> = data.blacklists.iter().map(|b| b.name.clone()).collect();
+        let lists = Blacklists::new_from_json(data, true);
+        let listed = |ip: &str| {
+            names
+                .iter()
+                .any(|name| lists.is_ip_in_blacklist(ip, name).unwrap())
+        };
+        for ip in ["192.0.2.1", "198.51.100.55", "203.0.113.7"] {
+            assert!(listed(ip), "{ip}");
+        }
+        for ip in [
+            "192.0.0.2",
+            "198.18.0.5",
+            "198.19.249.2",
+            "10.0.0.1",
+            "100.64.0.1",
+            "8.8.8.8",
+        ] {
+            assert!(!listed(ip), "{ip}");
+        }
+    }
+
+    /// Clients refuse a list with a field they do not know and keep the one
+    /// they have: anything new about a list, such as a credit, goes in its
+    /// description.
+    #[test]
+    fn test_a_list_with_an_unknown_field_is_refused() {
+        let published = |extra: &str| {
+            format!(
+                r#"{{"date":"December 28th 2026","signature":"s","blacklists":[{{"name":"n","description":"d","last_updated":"2026-12-28","source_url":"https://example.org","ip_ranges":["203.0.113.0/24"]{extra}}}]}}"#
+            )
+        };
+        assert!(serde_json::from_str::<BlacklistsJSON>(&published("")).is_ok());
+        assert!(serde_json::from_str::<BlacklistsJSON>(&published(r#","credits":"c""#)).is_err());
+    }
+
     async fn initialize_test_blacklists() {
         IP_CACHE.clear();
         BLACKLIST_REVISION.store(0, Ordering::SeqCst);

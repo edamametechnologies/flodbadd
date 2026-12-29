@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT OR GPL-2.0-only */
 /* 
  * L7 eBPF Program for Network Session Tracking
  * 

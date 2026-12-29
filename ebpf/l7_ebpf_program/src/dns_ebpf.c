@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT OR GPL-2.0-only */
 /* 
  * DNS eBPF Program for Process-Aware DNS Resolution Tracking
  * 

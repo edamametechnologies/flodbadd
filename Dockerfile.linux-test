@@ -4,7 +4,7 @@
 # Intended to be used from macOS via `make linux_test_macos`,
 # which mounts the workspace and invokes `make linux_test` inside.
 # -------------------------------------------------------------
-FROM ubuntu:24.04 AS base
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS base
 
 # Install Rust and extra tooling required to compile eBPF objects and run tests
 ENV DEBIAN_FRONTEND=noninteractive
