@@ -13,8 +13,11 @@
 //      renamed them. Kept apart from the writes so a delete never takes the
 //      writer's identity, and a write looked up after the file was removed
 //      never takes the remover's.
+//   5. A creation table populated by the FileIo Create events that open a
+//      file or create it when there is none: no write, but the only record
+//      of who created a file its program writes to later or never.
 //
-// The two tables are the Windows counterpart of the ES file attribution
+// The file tables are the Windows counterpart of the ES file attribution
 // table on macOS (l7_es.rs).  They are consumed by the FIM subsystem in
 // fim.rs to attribute file events to processes at kernel-delivered time,
 // avoiding the race conditions inherent in polling.
@@ -241,6 +244,9 @@ mod win {
         ActorRecord, DeleteOnCloseOpener, FileAccessTable, FileAccesses, ObjectName,
         PathActorRecords,
     };
+    use crate::etw_pid_lives::{
+        is_kept_image, operation_image, runs_since_start, PidHolder, PidLives,
+    };
     use crate::process_events as proc_events;
 
     const KERNEL_LOGGER_NAME: &str = "NT Kernel Logger";
@@ -326,12 +332,11 @@ mod win {
     // build 26200 delivers no ProcessStart to a user session.)
     const IMAGE_LOAD_GUID: GUID = GUID::from_u128(0x2cb15d1d_5fc1_11d2_abe1_00a0c911f518);
     const EVENT_TRACE_TYPE_LOAD: u8 = 10; // Image/Load
-    /// Program-image paths kept for the process table and the audit thread,
-    /// and for how long. A record only ever serves the process it describes
-    /// (same pid, logged at its creation), so the bound is memory, not
-    /// correctness.
-    const PROGRAM_IMAGE_MAX_ENTRIES: usize = 8_192;
-    const PROGRAM_IMAGE_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+    /// Pids whose processes and program images are kept (`PID_LIVES`), and
+    /// for how long after the last event of each. A record only ever serves
+    /// the process it describes, so the bound is memory, not correctness.
+    const PID_LIVES_MAX_ENTRIES: usize = 8_192;
+    const PID_LIVES_TTL: std::time::Duration = std::time::Duration::from_secs(120);
     /// How long an open by a requester known only by a bare image name waits
     /// for that process's program-image record. The two sessions deliver
     /// per-CPU buffers about once a second each, so the record of a process's
@@ -358,6 +363,10 @@ mod win {
         pub pid: u32,
         pub process_name: String,
         pub process_path: String,
+        /// When the process held `pid` (FILETIME): the operation's kernel
+        /// time. `None` for a process identified otherwise, whose name and
+        /// path stand as they are.
+        pub held_pid_at: Option<u64>,
         pub recorded_at: Instant,
         /// In the namespace table: the operation deleted the file (a delete
         /// through an object or by name, or the close of an object opened
@@ -403,25 +412,22 @@ mod win {
     /// whose record went being of no use.
     const FILE_ACCESS_MAX_KEYS: usize = 2 * crate::etw_fileio_payload::FILE_ACCESS_MAX_PATHS;
 
+    /// The process behind a recorded operation, as the session knows it by
+    /// now: the events of a process and its operations are read in any order,
+    /// and the pid may have been another process's when the operation was
+    /// read (`etw_pid_lives`).
     fn etw_actor(record: &ActorRecord<FimEtwAttribution>) -> EtwActor {
         let actor = &record.actor;
-        // An operation read before the image record of its process has the
-        // bare name of the image: that record names it since.
-        let image = PROGRAM_IMAGES.get(&actor.pid).filter(|image| {
-            crate::etw_process_payload::names_operations_image(
-                &actor.process_path,
-                record.at_ms,
-                &image.path,
-                image
-                    .loaded
-                    .and_then(crate::process_events::filetime_unix_ms),
-            )
-        });
+        let holder = actor
+            .held_pid_at
+            .and_then(|at| PID_LIVES.get(&actor.pid).map(|lives| lives.holder_at(at)))
+            .unwrap_or(PidHolder::Unrecorded);
+        let (process_name, process_path) =
+            operation_image(holder, actor.pid, &actor.process_name, &actor.process_path);
         EtwActor {
             pid: actor.pid,
-            process_name: actor.process_name.clone(),
-            process_path: image
-                .map_or_else(|| actor.process_path.clone(), |image| image.path.clone()),
+            process_name,
+            process_path,
             at_ms: record.at_ms,
         }
     }
@@ -470,6 +476,9 @@ mod win {
         file_attribution_table: Arc<ActorTable>,
         /// Who deleted or renamed a path (see the module header, table 4).
         file_namespace_table: Arc<ActorTable>,
+        /// Who opened a path with a request that creates the file when there
+        /// is none (`etw_fileio_payload::creation_behind`).
+        file_creation_table: Arc<ActorTable>,
         /// Who touched a path, by the file's identity
         /// (`etw_fileio_payload::FileAccesses`).
         file_access_table: Arc<FileAccessTable>,
@@ -610,6 +619,7 @@ mod win {
             let connection_table = Arc::new(DashMap::new());
             let file_attribution_table = Arc::new(DashMap::new());
             let file_namespace_table = Arc::new(DashMap::new());
+            let file_creation_table = Arc::new(DashMap::new());
             let file_access_table = Arc::new(FileAccessTable::new("etw_file_accesses"));
             let file_insert_counter = Arc::new(AtomicU64::new(0));
             let file_event_counters = Arc::new(FileEventCounters::default());
@@ -619,6 +629,7 @@ mod win {
             let ct = Arc::clone(&connection_table);
             let ft = Arc::clone(&file_attribution_table);
             let nt = Arc::clone(&file_namespace_table);
+            let creations = Arc::clone(&file_creation_table);
             let at = Arc::clone(&file_access_table);
             let fc = Arc::clone(&file_insert_counter);
             let av = Arc::clone(&available);
@@ -638,7 +649,7 @@ mod win {
             if let Err(e) = std::thread::Builder::new()
                 .name("etw-client".into())
                 .spawn(move || {
-                    Self::run_etw_session(pt, ct, ft, nt, at, fc, av, outcome);
+                    Self::run_etw_session(pt, ct, ft, nt, creations, at, fc, av, outcome);
                 })
             {
                 // The closure, and the outcome sender with it, is dropped:
@@ -671,6 +682,7 @@ mod win {
                 connection_table,
                 file_attribution_table,
                 file_namespace_table,
+                file_creation_table,
                 file_access_table,
                 file_insert_counter,
                 file_event_counters,
@@ -886,6 +898,7 @@ mod win {
             connection_table: Arc<DashMap<TcpConnectionKey, u32>>,
             file_table: Arc<ActorTable>,
             namespace_table: Arc<ActorTable>,
+            creation_table: Arc<ActorTable>,
             access_table: Arc<FileAccessTable>,
             file_counter: Arc<AtomicU64>,
             available: Arc<AtomicBool>,
@@ -910,6 +923,9 @@ mod win {
             });
             THREAD_NAMESPACE_TABLE.with(|t| {
                 *t.borrow_mut() = Some(Arc::clone(&namespace_table));
+            });
+            THREAD_CREATION_TABLE.with(|t| {
+                *t.borrow_mut() = Some(Arc::clone(&creation_table));
             });
             THREAD_FILE_ACCESS_TABLE.with(|t| {
                 *t.borrow_mut() = Some(Arc::clone(&access_table));
@@ -1185,6 +1201,28 @@ mod win {
             Self::lookup_at(&self.file_attribution_table, path, event_ms)
         }
 
+        /// Who is behind the creation of the file at `path`, notified at
+        /// `event_ms` (`creation_behind`, `creation_or_write`).
+        pub fn file_creator_at(&self, path: &str, event_ms: u64) -> Option<EtwActor> {
+            let key = normalize_win_path(path);
+            let removals = self.file_namespace_table.get(&key);
+            let created = self.file_creation_table.get(&key).and_then(|asked| {
+                crate::etw_fileio_payload::creation_behind(
+                    asked.value(),
+                    removals.as_ref().map(|removals| removals.value()),
+                    event_ms,
+                    |attr| attr.pid,
+                    record_is_fresh,
+                )
+                .map(etw_actor)
+            });
+            crate::etw_fileio_payload::creation_or_write(
+                created,
+                self.file_writer_at(path, event_ms),
+                |actor| actor.at_ms,
+            )
+        }
+
         /// The delete or rename nearest before an event on `path` handled
         /// at `event_ms`.
         pub fn file_namespace_actor_at(&self, path: &str, event_ms: u64) -> Option<EtwActor> {
@@ -1285,26 +1323,30 @@ mod win {
             })
         }
 
-        /// The image `pid` ran at `at_ms` (Unix milliseconds): the process
-        /// table's, or that of a process that ended since. `None` when the
-        /// pid is unknown or belonged to another process then.
+        /// The image `pid` ran at `at_ms` (Unix milliseconds), also when it
+        /// had ended a moment before: the kernel closes what a process left
+        /// open. `None` when the pid is unknown or belonged to another
+        /// process then.
         fn process_image_at(&self, pid: u32, at_ms: u64) -> Option<(String, String)> {
             // The same clock as the event header timestamps (FILETIME).
             let at = i64::try_from(at_ms)
                 .ok()
                 .map(|ms| ms * 10_000 + 116_444_736_000_000_000);
-            if let Some(info) = self.process_table.get(&pid) {
-                if !super::file_event_predates_process(at, info.started_at) {
-                    return Some((info.process_name.clone(), info.process_path.clone()));
+            let holder = at
+                .and_then(|at| u64::try_from(at).ok())
+                .and_then(|at| PID_LIVES.get(&pid).map(|lives| lives.closer_at(at)));
+            match holder {
+                Some(PidHolder::Process { name, path }) => {
+                    let path = path.unwrap_or_else(|| name.clone());
+                    return Some((name, path)).filter(|(name, _)| !name.is_empty());
                 }
+                Some(PidHolder::NotRead) => return None,
+                Some(PidHolder::Unrecorded) | None => {}
             }
-            RECENTLY_ENDED
+            self.process_table
                 .get(&pid)
-                .filter(|ended| {
-                    ended.ended.elapsed().as_secs() <= FILE_ATTR_TTL_SECS
-                        && !super::file_event_predates_process(at, ended.started_at)
-                })
-                .map(|ended| (ended.process_name.clone(), ended.process_path.clone()))
+                .filter(|info| !super::file_event_predates_process(at, info.started_at))
+                .map(|info| (info.process_name.clone(), info.process_path.clone()))
         }
 
         // The lookup key is the canonical form. Callers from the `notify`
@@ -1352,7 +1394,9 @@ mod win {
         /// (the session delivers per-CPU buffers out of order, so a
         /// successor's Process/Start can be processed before its
         /// predecessor's last file operation). Then, as for a pid the table
-        /// does not know, only the pid is recorded.
+        /// does not know, only the pid is recorded. The lookups name the
+        /// operation's process by its time (`etw_actor`); this is what they
+        /// answer with where the session recorded nothing else of the pid.
         fn record_file_attribution(
             file_table: &ActorTable,
             file_counter: &AtomicU64,
@@ -1376,13 +1420,15 @@ mod win {
                 process_name,
                 process_path,
                 at,
+                at,
                 deletes,
             );
         }
 
         /// One operation of `pid`, known as `process_name` at
-        /// `process_path`, at `at`, in an attribution table; `deletes` for
-        /// a delete in the namespace table.
+        /// `process_path`, at `at`, in an attribution table; `held_pid_at`
+        /// is when that process held the pid; `deletes` for a delete in the
+        /// namespace table.
         #[allow(clippy::too_many_arguments)]
         fn push_file_attribution(
             file_table: &ActorTable,
@@ -1392,6 +1438,7 @@ mod win {
             process_name: String,
             process_path: String,
             at: Option<i64>,
+            held_pid_at: Option<i64>,
             deletes: bool,
         ) {
             // Store the canonical form so lookups from any path shape
@@ -1411,6 +1458,7 @@ mod win {
                     pid,
                     process_name,
                     process_path,
+                    held_pid_at: held_pid_at.and_then(|at| u64::try_from(at).ok()),
                     recorded_at: Instant::now(),
                     deletes,
                 },
@@ -1453,6 +1501,8 @@ mod win {
     /// Inserts into the namespace table, for its prune cadence (the write
     /// table's count is `file_insert_counter`).
     static NAMESPACE_INSERTS: AtomicU64 = AtomicU64::new(0);
+    /// The same for the creation table.
+    static CREATION_INSERTS: AtomicU64 = AtomicU64::new(0);
 
     // Thread-local storage for the ETW callback to access the shared tables.
     // ETW callbacks are invoked on the ProcessTrace thread, so we set these
@@ -1467,6 +1517,8 @@ mod win {
         static THREAD_FILE_COUNTER: std::cell::RefCell<Option<Arc<AtomicU64>>> =
             const { std::cell::RefCell::new(None) };
         static THREAD_NAMESPACE_TABLE: std::cell::RefCell<Option<Arc<ActorTable>>> =
+            const { std::cell::RefCell::new(None) };
+        static THREAD_CREATION_TABLE: std::cell::RefCell<Option<Arc<ActorTable>>> =
             const { std::cell::RefCell::new(None) };
         static THREAD_FILE_ACCESS_TABLE: std::cell::RefCell<Option<Arc<FileAccessTable>>> =
             const { std::cell::RefCell::new(None) };
@@ -1500,54 +1552,42 @@ mod win {
             const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
     }
 
-    /// The program image the kernel mapped into a new process.
-    struct ProgramImage {
-        /// Win32 form of the image's path (the NT device path when no drive
-        /// maps).
-        path: String,
-        /// When it was mapped (the event's FILETIME): at the process's
-        /// creation, so it identifies which process of the pid it was.
-        loaded: Option<u64>,
+    /// The processes and program images of a pid, and when its last event
+    /// was read.
+    struct RecentPid {
+        lives: PidLives,
         seen: Instant,
     }
 
-    /// Program images by pid: written by the kernel session thread, read by
-    /// it (Process/Start) and by the audit session thread (bare-name
-    /// requesters).
-    static PROGRAM_IMAGES: once_cell::sync::Lazy<DashMap<u32, ProgramImage>> =
-        once_cell::sync::Lazy::new(DashMap::new);
-
-    /// The image of a process that ended a moment ago. A file event is
-    /// settled a few seconds after it happened (`fim`'s deferred lookup),
-    /// and the process that closed a file and exited is gone from the
-    /// process table by then.
-    struct EndedProcess {
-        process_name: String,
-        process_path: String,
-        started_at: Option<i64>,
-        ended: Instant,
+    impl std::ops::Deref for RecentPid {
+        type Target = PidLives;
+        fn deref(&self) -> &PidLives {
+            &self.lives
+        }
     }
 
-    static RECENTLY_ENDED: once_cell::sync::Lazy<DashMap<u32, EndedProcess>> =
+    /// Which process held a pid when, with its image: written by the kernel
+    /// session thread, read by it (`Process/Start`), by the audit session
+    /// thread (bare-name requesters) and by the file lookups, which come
+    /// seconds after the event, when the process is gone from the process
+    /// table.
+    static PID_LIVES: once_cell::sync::Lazy<DashMap<u32, RecentPid>> =
         once_cell::sync::Lazy::new(DashMap::new);
-    const RECENTLY_ENDED_MAX: usize = 2_048;
 
-    fn remember_ended_process(info: &EtwProcessInfo) {
-        if RECENTLY_ENDED.len() >= RECENTLY_ENDED_MAX {
-            RECENTLY_ENDED.retain(|_, ended| ended.ended.elapsed().as_secs() <= FILE_ATTR_TTL_SECS);
-            if RECENTLY_ENDED.len() >= RECENTLY_ENDED_MAX {
-                RECENTLY_ENDED.clear();
+    /// Record an event of `pid`.
+    fn note_pid<T>(pid: u32, note: impl FnOnce(&mut PidLives) -> T) -> T {
+        if PID_LIVES.len() >= PID_LIVES_MAX_ENTRIES && !PID_LIVES.contains_key(&pid) {
+            PID_LIVES.retain(|_, recent| recent.seen.elapsed() < PID_LIVES_TTL);
+            if PID_LIVES.len() >= PID_LIVES_MAX_ENTRIES {
+                PID_LIVES.clear();
             }
         }
-        RECENTLY_ENDED.insert(
-            info.pid,
-            EndedProcess {
-                process_name: info.process_name.clone(),
-                process_path: info.process_path.clone(),
-                started_at: info.started_at,
-                ended: Instant::now(),
-            },
-        );
+        let mut recent = PID_LIVES.entry(pid).or_insert_with(|| RecentPid {
+            lives: PidLives::default(),
+            seen: Instant::now(),
+        });
+        recent.seen = Instant::now();
+        note(&mut recent.lives)
     }
 
     /// The process that made a `PsOpenProcess` call, as the audit thread
@@ -1625,88 +1665,58 @@ mod win {
         else {
             return;
         };
-        let is_program = crate::etw_process_payload::is_program_image(&image);
-        let awaited = START_HOLD.with(|hold| hold.borrow().awaits(pid));
-        if !awaited && !is_program {
+        let awaited = || {
+            PID_LIVES
+                .get(&pid)
+                .is_some_and(|lives| lives.awaits(&image))
+        };
+        if !is_kept_image(&image, awaited) {
             return;
         }
-        let loaded = event_filetime(event);
-        if awaited {
-            let path = crate::win_path_normalize::nt_device_to_drive(&image);
-            START_HOLD.with(|hold| hold.borrow_mut().image_loaded(pid, loaded, &path));
-            if !is_program {
-                name_process_image(pid, loaded, &path);
-                return;
-            }
-        }
-        // The first program image of a process is its own; a later one in
-        // the same process (an image loaded as a library) does not replace
-        // it. A record of an earlier process under a reused pid does.
-        if let Some(existing) = PROGRAM_IMAGES.get(&pid) {
-            if crate::etw_process_payload::same_process_creation(existing.loaded, loaded) {
-                return;
-            }
-        }
-        let path = crate::win_path_normalize::nt_device_to_drive(&image);
-        if PROGRAM_IMAGES.len() >= PROGRAM_IMAGE_MAX_ENTRIES {
-            PROGRAM_IMAGES.retain(|_, image| image.seen.elapsed() < PROGRAM_IMAGE_TTL);
-            if PROGRAM_IMAGES.len() >= PROGRAM_IMAGE_MAX_ENTRIES {
-                PROGRAM_IMAGES.clear();
-            }
-        }
-        name_process_image(pid, loaded, &path);
-        PROGRAM_IMAGES.insert(
-            pid,
-            ProgramImage {
-                path,
-                loaded,
-                seen: Instant::now(),
-            },
-        );
-    }
-
-    /// Give the process created at `loaded` its image path, in the process
-    /// table or, when it ended before its image record was read, among the
-    /// ended ones, where the entry has only the bare name of the same image.
-    fn name_process_image(pid: u32, loaded: Option<u64>, path: &str) {
-        let name_entry = |started_at: Option<i64>, name: &mut String, image: &mut String| {
-            let created = started_at.and_then(|s| u64::try_from(s).ok());
-            if crate::etw_process_payload::same_process_creation(created, loaded)
-                && crate::etw_process_payload::kernel_image_path_upgrades(image, path)
-            {
-                *name = crate::etw_process_payload::image_name(path).to_string();
-                *image = path.to_string();
-            }
+        let Some(loaded) = event_filetime(event) else {
+            return;
         };
-        THREAD_PROCESS_TABLE.with(|t| {
-            if let Some(mut entry) = t.borrow().as_ref().and_then(|table| table.get_mut(&pid)) {
-                let info = &mut *entry;
-                name_entry(
-                    info.started_at,
-                    &mut info.process_name,
-                    &mut info.process_path,
-                );
+        let path = crate::win_path_normalize::nt_device_to_drive(&image);
+        // The process it is the image of, by the kernel's times.
+        let Some(started) = note_pid(pid, |lives| lives.image_mapped(loaded, &path)) else {
+            return;
+        };
+        START_HOLD.with(|hold| {
+            let mut hold = hold.borrow_mut();
+            if hold.awaited_start(pid) == Some(started) {
+                hold.image_loaded(pid, Some(loaded), &path);
             }
         });
-        if let Some(mut entry) = RECENTLY_ENDED.get_mut(&pid) {
-            let ended = &mut *entry;
-            name_entry(
-                ended.started_at,
-                &mut ended.process_name,
-                &mut ended.process_path,
-            );
-        }
+        name_process_image(pid, started, &path);
     }
 
-    /// The program image path of the process `pid` names, when that record
-    /// is provably the same process (created when the image was mapped) of
-    /// the same image.
+    /// Give the process that started at `started` its image path, in the
+    /// process table when it still holds the pid there with only the bare
+    /// name of the same image. The file lookups read `PID_LIVES`.
+    fn name_process_image(pid: u32, started: u64, path: &str) {
+        THREAD_PROCESS_TABLE.with(|t| {
+            if let Some(mut info) = t.borrow().as_ref().and_then(|table| table.get_mut(&pid)) {
+                if info.started_at.and_then(|s| u64::try_from(s).ok()) == Some(started)
+                    && crate::etw_process_payload::kernel_image_path_upgrades(
+                        &info.process_path,
+                        path,
+                    )
+                {
+                    info.process_name = crate::etw_process_payload::image_name(path).to_string();
+                    info.process_path = path.to_string();
+                }
+            }
+        });
+    }
+
+    /// The image path of the process that started at `started_at` under
+    /// `pid`, when it is one of the same image as `bare`.
     fn program_image_for(pid: u32, started_at: Option<u64>, bare: &str) -> Option<String> {
-        PROGRAM_IMAGES.get(&pid).and_then(|image| {
-            (crate::etw_process_payload::same_process_creation(started_at, image.loaded)
-                && crate::etw_process_payload::kernel_image_path_upgrades(bare, &image.path))
-            .then(|| image.path.clone())
-        })
+        let recent = PID_LIVES.get(&pid)?;
+        recent
+            .path_of(started_at?)
+            .filter(|path| crate::etw_process_payload::kernel_image_path_upgrades(bare, path))
+            .map(str::to_string)
     }
 
     /// The requester of an open: the process table's entry (a live kernel
@@ -2951,10 +2961,16 @@ mod win {
                 // or the one mapped into it when that record is already in.
                 // Without either, the event waits for that record
                 // (`etw_start_hold`) and the table has the bare name.
-                let image = p.image(
+                let given = p.image(
                     live.image
-                        .or_else(|| program_image_for(pid, logged, &p.image_file_name)),
+                        .filter(|_| runs_since_start(live.created, logged)),
                 );
+                let own = logged.and_then(|at| {
+                    note_pid(pid, |lives| {
+                        lives.started(at, &p.image_file_name, given.path.as_deref())
+                    })
+                });
+                let image = p.image(own.or(given.path));
 
                 // When the child came to exist: its own creation time while it
                 // is alive (the same kernel clock as its parent's), else the
@@ -3086,10 +3102,27 @@ mod win {
                 let ev = &*(data_ptr as *const ProcessStartEvent);
                 let pid = ev.pid;
 
+                let at = event_filetime(event);
                 THREAD_PROCESS_TABLE.with(|t| {
                     if let Some(table) = t.borrow().as_ref() {
-                        if let Some((_, info)) = table.remove(&pid) {
-                            remember_ended_process(&info);
+                        // The pid's next process can be in the table by now,
+                        // its start read before this end: it stays.
+                        let ended_at = at.and_then(|at| i64::try_from(at).ok());
+                        let ended = table.remove_if(&pid, |_, info| {
+                            !super::file_event_predates_process(ended_at, info.started_at)
+                        });
+                        if let Some(at) = at {
+                            let known = ended.as_ref().and_then(|(_, info)| {
+                                let started = u64::try_from(info.started_at?).ok()?;
+                                Some((
+                                    started,
+                                    info.process_name.as_str(),
+                                    info.process_path.as_str(),
+                                ))
+                            });
+                            note_pid(pid, |lives| lives.ended(at, known));
+                        }
+                        if let Some((_, info)) = ended {
                             let exit = proc_events::ProcessEvent {
                                 timestamp_ms: proc_events::now_ms(),
                                 kind: proc_events::ProcessEventKind::Exit,
@@ -3291,6 +3324,9 @@ mod win {
         /// close of an object opened to delete its file. The namespace
         /// table, marked as a delete (`file_deletion_at`).
         Delete,
+        /// Who opened it with a request that creates the file when there is
+        /// none (`create_disposition_opens_or_creates`): the creation table.
+        Creation,
     }
 
     /// FileIo initiation events run in the calling process's context, so the
@@ -3311,7 +3347,8 @@ mod win {
     /// remover on macOS (Endpoint Security UNLINK).
     unsafe fn handle_fileio_event(event: &EVENT_RECORD, opcode: u8) {
         use crate::etw_fileio_payload::{
-            decode, open_create_options, store_ops_for_open, store_ops_for_set_info, FileIoAction,
+            create_disposition_opens_or_creates, decode, open_create_options, store_ops_for_open,
+            store_ops_for_set_info, FileIoAction,
         };
         use crate::store_writers::ops as store_ops;
 
@@ -3457,9 +3494,14 @@ mod win {
                 if deletes_on_close {
                     record_file_actor(FileActorTable::Namespace, path.clone(), pid, at);
                 }
-                // A creating or truncating open (`read_operation`).
+                // A creating or truncating open (`read_operation`), or one
+                // that creates the file only when there is none.
                 if reading.table_write {
                     record_file_actor(FileActorTable::Write, path, pid, at);
+                } else if open_create_options(data, ptr_size)
+                    .is_some_and(create_disposition_opens_or_creates)
+                {
+                    record_file_actor(FileActorTable::Creation, path, pid, at);
                 }
             }
             FileIoAction::Write { file_object, .. } => {
@@ -3766,6 +3808,9 @@ mod win {
                 actor.process_name.clone(),
                 actor.process_path.clone(),
                 at,
+                // The close can come after the process ended: it is the one
+                // that opened the file.
+                actor.started_at,
                 deletes,
             );
         };
@@ -3786,6 +3831,11 @@ mod win {
                     }
                 })
             }
+            FileActorTable::Creation => THREAD_CREATION_TABLE.with(|ct| {
+                if let Some(creation_table) = ct.borrow().as_ref() {
+                    push(creation_table, &CREATION_INSERTS);
+                }
+            }),
         }
     }
 
@@ -3836,6 +3886,19 @@ mod win {
                         }
                     })
                 }
+                FileActorTable::Creation => THREAD_CREATION_TABLE.with(|ct| {
+                    if let Some(creation_table) = ct.borrow().as_ref() {
+                        FlodbaddL7Etw::record_file_attribution(
+                            creation_table,
+                            &CREATION_INSERTS,
+                            proc_table,
+                            path,
+                            pid,
+                            at,
+                            false,
+                        );
+                    }
+                }),
             }
         });
     }
@@ -4082,6 +4145,10 @@ mod win {
             None
         }
 
+        pub fn file_creator_at(&self, _path: &str, _event_ms: u64) -> Option<EtwActor> {
+            None
+        }
+
         pub fn file_namespace_actor_at(&self, _path: &str, _event_ms: u64) -> Option<EtwActor> {
             None
         }
@@ -4265,6 +4332,16 @@ pub struct EtwActor {
 /// the event is never the answer (`etw_fileio_payload::record_explains_event`).
 pub fn file_writer_at(path: &str, event_ms: u64) -> Option<EtwActor> {
     win::global().file_writer_at(path, event_ms)
+}
+
+/// Who is behind the creation of the file at `path`, notified at `event_ms`
+/// (Unix milliseconds): its writer as [`file_writer_at`] gives it, or the
+/// process whose open created it, when no write follows that open within the
+/// clock slack. A program that asks for the file "or a new one" and writes
+/// later, or never, has no write to be known by
+/// (`etw_fileio_payload::creation_behind`).
+pub fn file_creator_at(path: &str, event_ms: u64) -> Option<EtwActor> {
+    win::global().file_creator_at(path, event_ms)
 }
 
 /// The delete or rename of `path` nearest before an event on it handled at

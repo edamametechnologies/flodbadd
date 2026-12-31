@@ -54,7 +54,7 @@ A manifest provider cannot ride the NT Kernel Logger, which is why
 | `EVENT_TRACE_FLAG_NETWORK_TCPIP` | TcpIp Connect (12), Accept (15), Reconnect (16) | 4-tuple -> PID connection table |
 | `EVENT_TRACE_FLAG_PROCESS` | Process Start (1), End (2), DCStart (3: the rundown of each process already running when the session starts) | Live process table, plus `Exec` / `Exit` / `Running` ring events |
 | `EVENT_TRACE_FLAG_FILE_IO_INIT` | FileIo initiation events (TypeGroup2) in the caller's context: Create (64), Cleanup (65), Close (66), Write (68), SetInfo (69), Delete (70), Rename (71), DeletePath (79), RenamePath (80) | File attribution table (writes), namespace table (deletes, renames), credential-open record (opens of cold credential paths), store-writer record (all but Cleanup / Close; SetInfo feeds only this record) |
-| `EVENT_TRACE_FLAG_IMAGE_LOAD` | Image Load (10); the DCStart rundown and Unload are ignored | The program image (`.exe`) of each new process, by pid: the full path of a process its Start event names by a bare image name (see 2026-10-07 below) |
+| `EVENT_TRACE_FLAG_IMAGE_LOAD` | Image Load (10); the DCStart rundown and Unload are ignored | The program image (`.exe`) of each new process, by pid: the full path of a process its Start event names by a bare image name (see "The process behind an operation" below) |
 
 On a kernel-logger session the `EnableFlags` bitmask is what selects the
 providers. The module additionally calls `EnableTraceEx2` for the TCP/IP and
@@ -174,10 +174,50 @@ kernel saw after it (`record_explains_event`, with `EVENT_TIME_SLACK_MS` for the
 two clocks). `get_file_attribution` and `get_file_namespace_attribution` still
 answer with the latest operation.
 
-The image recorded with a pid comes from the process table, unless the process
-holding the pid there started after the FileIo event (`started_at`, the
-Process/Start timestamp or the kernel creation time): then the pid was still its
-predecessor's, and only `pid-N` is recorded.
+**The creation of a file.** An open that asks for the file "or a new one"
+(`FILE_OPEN_IF`) writes nothing to a file that is there, so it is not a write in
+the table above. The runtime of Git for Windows creates every file with it, and
+so does an append in the C runtime. Such a file can have its first write later:
+seconds later for a log created empty, never for a marker, and tens of
+milliseconds later when the shell opens the file and the program that fills it
+has to start first. These opens go to a third table, the creation
+table, read for the creation of a file that is not sensitive only
+(`file_creator_at`, in the deferred lookup):
+
+- the notification says that a file came to exist, and the first such open of
+  the path in the second before it, after the path was last removed, found none:
+  its process created the file (`creation_behind`);
+- a write after that open and within the clock slack still answers, as before:
+  the program that fills the file at once (`creation_or_write`). A write before
+  the open is a write of the file that had the path before;
+- when two processes opened the path that way in that second, or more opens came
+  than are kept, no one is named: the session reads the request, and the first
+  one can have been refused.
+
+**The process behind an operation.** The kernel logger has one buffer per
+processor, so a process's start, its image, its operations and its end are read
+in any order, and a pid can be handed out again within a second. The session
+therefore keeps, per pid, the starts, the ends and the program images it read,
+each with its kernel time (`etw_pid_lives::PidLives`, at most 8,192 pids, four
+processes each), and a lookup names the process that had started last under the
+pid when the operation happened, with what is known of it when the lookup runs:
+
+- its path is the one Windows gave for the running process, else the first
+  program image mapped while that process held the pid, within a second of its
+  start and under the file name the start gives. A program mapped later in the
+  same process is not its image;
+- without that image it has its bare file name, and no path;
+- an operation after the last known process of the pid ended belongs to a later
+  process whose start has not been read: `pid-N`, no path. A handle closed after
+  the end is the ended process's, as the kernel closes what it left open;
+- a process older than the session has what the process table had when the
+  operation was read (`record_file_attribution`: the table's image, or `pid-N`
+  when the process in the table started after the operation).
+
+A path is never taken from another process: a lost or unread event leaves it out.
+`Process/End` removes the process table's entry only when that process had
+started by then. The module is pure; its tests read the events of two programs
+under one pid in every order (`etw_pid_lives`).
 
 | Property | Value |
 |---|---|
@@ -225,6 +265,10 @@ the last one comes at least 3 s after it
   once the session has delivered past the event (below): on an idle runner a
   write's record was read 2.07 s after it, just after the first lookup, and
   a write 0.3 s after another process's kept that process's name;
+- for an event answered from a record, that same record again: the session names
+  the process behind it from events it may have read since, so the event takes
+  its name and path as they read now. A record without a path at 2 s is looked at
+  again at 8 s;
 - for an event answered from the path cache (Tier 2): the cache holds the
   name an earlier probe gave the path, and a record of the event's own write
   replaces it. The cached name stays only when no record explains the event
@@ -541,7 +585,9 @@ file name. Its path comes from Windows only, in this order:
 
 1. `QueryFullProcessImageNameW` on the process, when the process holding the pid
    was created as the event was logged (`live_process`: creation time and image
-   through one handle);
+   through one handle), and for a start no later than it
+   (`etw_pid_lives::runs_since_start`): the pid's next process is created later,
+   however soon;
 2. the Image/Load record of the image mapped as the process was created
    (`program_image_for`), when it is already in;
 3. for a start, the Image/Load event still to come: the start waits for it in
@@ -1072,8 +1118,9 @@ Session A now takes `EVENT_TRACE_FLAG_IMAGE_LOAD`. The first program image
 (`.exe`) mapped into a process is its own, logged as the process is created,
 with the full NT path:
 
-- `handle_image_load` keeps it per pid (`PROGRAM_IMAGES`, at most 8192
-  entries, pruned past 120 s).
+- `handle_image_load` keeps it per pid (since 2026-12-30 with the starts and
+  ends of the pid's processes, `PID_LIVES`: "The process behind an operation"
+  above).
 - A process-table entry of the same process that has only a bare name takes
   it, and so does Process/Start when its own name is bare.
 - The audit thread resolves a bare-name requester the same way. While the
@@ -1081,8 +1128,9 @@ with the full NT path:
   waits up to 2 s for it, then goes as it is. The waiting opens are a queue
   of at most 512, looked at on each audit event; beyond that the oldest goes
   as it is.
-- "The same process" means the same pid and a creation within 1 s; an unknown
-  time never matches, and a bare name of another image is never replaced
+- "The same process" means the same pid and a creation within 1 s, and since
+  2026-12-30 that no other process held the pid when the image was mapped; an
+  unknown time never matches, and a bare name of another image is never replaced
   (`etw_process_payload::{same_process_creation, kernel_image_path_upgrades}`).
 - The audit path's parent is now verified like the Exec path's: only a
   process created before the requester names it.
@@ -1764,6 +1812,38 @@ answered by the process that made it. What only a Windows host shows is how
 long after the operation the notification arrives, and the cost of handling
 one now.
 
+### 2026-12-30 -- an operation is its process's by the kernel's times
+
+A process that lives a few milliseconds has often ended before its start is read,
+and only its Image/Load record gives its path. Whose image, start, end and
+operation go together is now decided by their kernel times (`etw_pid_lives`) when
+a lookup asks, and an event answered from a record takes the name and path that
+record has at the deferred lookups. "The process behind an operation" above has
+the rules. `examples/etw_short_lived_writers.rs` measures it on a Windows host:
+several hundred programs that write one file and exit, quiet, under load, and in
+the orders above, each event judged once its writer is final.
+
+Measured on hosted Windows Server 2022 and 2025 runners, two runs of each build
+on each, about 6,400 events a system and build: 120 events had a bare file name
+before and none has now; 6 had the path of another program and none has. All of
+them were in rounds where a pid was handed out again within a second.
+
+Measured again with the two builds in turn on one machine, three runs of each on
+each system: 284 bare names and 12 paths of another program before, none after.
+A file a shell creates empty once and another process writes seconds later named
+its creator in none of 180 cases a system before, in all 180 after. The
+processor time of the session's own process stays in the same range (2022: 11.8
+to 12.2 s before, 12.1 to 12.6 s after; 2025: 12.7 to 14.7 s and 12.8 to 13.2 s).
+
+The creation of a file had no actor when its program created it with
+`FILE_OPEN_IF` and wrote to it more than 50 ms later, or not at all: the open is
+no write, and it was recorded nowhere. On a Windows Server 2022 runner 13 of
+4,468 events had no writer, each the creation of a file that a shell opens and a
+`cat.exe` fills; Windows Server 2025 had none in 4,493. "The
+creation of a file" above has the rules. With them, the runs above have no such
+event left but 15, all of a script that removes and creates one file every 0.4
+seconds: more opens than are kept before the deferred lookup runs.
+
 ### 2026-11-29 -- a reported check is taken over on its identity; each removal measured again
 
 A third pass (2026-11-29) reads the creator only from the start record of
@@ -2093,6 +2173,7 @@ flodbadd/
   src/
     l7_etw.rs                 # Both sessions, their tables, both callbacks (Windows)
     etw_fileio_payload.rs     # Pure FileIo decoder, open and set-info mapping, FileObjectPaths
+    etw_pid_lives.rs          # Pure per-pid record: which process held a pid when, and its image
     etw_process_payload.rs    # Pure MOF Process_V3/V4 and Image/Load decoder, process identity predicates
     win_path_normalize.rs     # Canonical Windows path form shared by ETW and FIM
     fim_attribution.rs        # Watch-root and record-only-root confinement, shared with the macOS ES sensor
@@ -2103,6 +2184,7 @@ flodbadd/
     l7.rs                     # L7 resolution dispatch (eBPF -> ETW -> ES -> netstat)
   examples/
     etw_file_writers.rs       # Writer-vs-reader attribution check (publishes no roots, see 7b23842)
+    etw_short_lived_writers.rs # How many events of programs that live milliseconds name their path
     etw_file_deletes.rs       # Delete and rename attribution through a FimWatcher
     process_events_monitor.rs # Ring counters, event rates, task-access edges, --chain, --dump
 ```

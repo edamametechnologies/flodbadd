@@ -38,6 +38,9 @@ pub mod dns_ebpf;
 pub mod error;
 /// ETW kernel `FileIo` payload decoding (pure; tested on every host).
 pub mod etw_fileio_payload;
+/// Which process held a pid at a given time, and its image, whatever the
+/// order the ETW events are read in (pure; tested on every host).
+pub mod etw_pid_lives;
 /// ETW kernel `Process` payload decoding (pure; tested on every host).
 pub mod etw_process_payload;
 /// Process starts held until Windows names their image (pure; tested on every

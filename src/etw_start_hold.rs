@@ -116,6 +116,12 @@ impl StartHold {
         self.waiting.contains_key(&pid)
     }
 
+    /// When the start of `pid` that waits for its image was logged.
+    pub fn awaited_start(&self, pid: u32) -> Option<u64> {
+        let place = usize::try_from(self.waiting.get(&pid)? - self.released).ok()?;
+        self.queue.get(place)?.awaits.as_ref()?.started
+    }
+
     /// An image mapped into `pid` at `loaded` (FILETIME): it is the image of
     /// the start that waits for it when it was mapped as that process was
     /// created and has the name the start gave.

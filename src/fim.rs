@@ -2562,6 +2562,10 @@ struct FimAttributionWorkItem {
     /// closed the file last, are settled once the session has delivered
     /// past the event, or at the last attempt.
     sensitive: bool,
+    /// A file that came to exist, not a sensitive one (those are settled
+    /// from their holders and closers): the process whose open created it
+    /// answers where no write does (`l7_etw::file_creator_at`).
+    created: bool,
     /// Settled already.
     settled: bool,
     /// The holder named its measured writer before the last attempt, read
@@ -2662,6 +2666,7 @@ fn fim_attribution_work_item(
         answered: answer.answered,
         holders: answer.holders,
         sensitive: event.is_sensitive,
+        created: event.event_type == FimEventType::Create && !event.is_sensitive,
         settled: false,
         settled_measured: None,
         unnamed: None,
@@ -2988,6 +2993,9 @@ struct DeferredLookups<'a> {
     /// The ETW record behind an event of this kind on this path at this
     /// time.
     record: &'a dyn Fn(&str, AttributionKind, u64) -> Option<crate::l7_etw::EtwActor>,
+    /// Who is behind the creation of the file at this path, notified at this
+    /// time (`l7_etw::file_creator_at`).
+    creator: &'a dyn Fn(&str, u64) -> Option<crate::l7_etw::EtwActor>,
     /// The delete or rename of the path nearest before this time, when it
     /// deleted the file (`l7_etw::file_deletion_at`).
     deletion: &'a dyn Fn(&str, u64) -> Option<crate::l7_etw::EtwActor>,
@@ -3052,7 +3060,11 @@ const DELETE_NOTIFIED_MODIFY_MAX_LAG_MS: u64 = 5_000;
 /// Looks the item up: `None` when it is done, the item to try again later
 /// otherwise. A record is a measurement: it fills a missing actor, replaces
 /// a guessed one and a cached name, and replaces an answer read from a
-/// record only when it is nearer to the event.
+/// record only when it is nearer to the event. The record that answered is
+/// read again all the same: the session names the process behind it from
+/// events it may have read since (its start, its image), and the event takes
+/// that name and path. A record without a path is looked at once more at the
+/// last attempt.
 ///
 /// A sensitive write is settled once the session has delivered past the
 /// event, so that what it says about the file around the event is complete
@@ -3107,9 +3119,18 @@ fn look_up_work_item(
     // access record says is complete.
     let delivered =
         crate::etw_fileio_payload::delivered_past((lookups.delivered_through)(), work.held_ms);
-    let found = (lookups.record)(&work.path, work.kind, work.event_ms);
+    let found = if work.created {
+        (lookups.creator)(&work.path, work.event_ms)
+    } else {
+        (lookups.record)(&work.path, work.kind, work.event_ms)
+    };
     let outcome = deferred_outcome(found.as_ref().map(|actor| actor.at_ms), work.answered);
     let record_pid = found.as_ref().map(|actor| actor.pid);
+    // The image record of a program that lived a few milliseconds can be
+    // read after its operation: until then its record has no path.
+    let has_path = found
+        .as_ref()
+        .is_some_and(|actor| crate::etw_process_payload::is_rooted_path(&actor.process_path));
     match (outcome, found) {
         (DeferredOutcome::Attribute | DeferredOutcome::Supersede, Some(actor)) => {
             let at_ms = actor.at_ms;
@@ -3132,12 +3153,20 @@ fn look_up_work_item(
             // notification may answer instead (`settle_writer`).
             let provisional =
                 crate::etw_fileio_payload::answer_is_provisional(at_ms, work.event_ms);
-            if !settles || work.settled || (!provisional && (delivered || last)) {
-                return None;
-            }
+            let answers = !settles || work.settled || (!provisional && (delivered || last));
             work.answered = Answered::Record(at_ms);
+            if answers {
+                return if has_path { None } else { next_look(work) };
+            }
         }
-        (DeferredOutcome::Keep, _) => {
+        (DeferredOutcome::Keep, found) => {
+            // The same record, read again: what the session has read since of
+            // the process behind it (its start, its image) names it now.
+            if let Some(actor) = found.filter(|actor| {
+                has_path && !work.settled && work.answered == Answered::Record(actor.at_ms)
+            }) {
+                store.supersede_actor(&work.uid, actor.process_name, actor.process_path, actor.pid);
+            }
             // The record that answered is still the nearest before the
             // event. One from within the delivery window is the event's
             // own, or all the session will give, once the session has
@@ -3148,7 +3177,7 @@ fn look_up_work_item(
                 if !crate::etw_fileio_payload::answer_is_provisional(at_ms, work.event_ms)
                     && (!settles || delivered || last)
                 {
-                    return None;
+                    return if has_path { None } else { next_look(work) };
                 }
             }
         }
@@ -3174,6 +3203,13 @@ fn look_up_work_item(
             }
         }
     }
+    next_look(work)
+}
+
+/// The next attempt of [`look_up_work_item`] and when it is due; `None`
+/// after the last.
+#[cfg(any(target_os = "windows", test))]
+fn next_look(work: &FimAttributionWorkItem) -> Option<(usize, std::time::Instant)> {
     let (attempt, after_ms) = next_attribution_attempt(work.attempt)?;
     Some((
         attempt,
@@ -3495,6 +3531,7 @@ fn process_fim_attribution_work_item(
         work,
         &DeferredLookups {
             record: &record,
+            creator: &crate::l7_etw::file_creator_at,
             deletion: &crate::l7_etw::file_deletion_at,
             holder_is_a_guess: &holder_is_a_guess,
             closer: &closer,
@@ -6564,6 +6601,10 @@ time.sleep(60)
         removals: std::cell::RefCell<
             crate::etw_fileio_payload::PathActorRecords<crate::l7_etw::EtwActor>,
         >,
+        /// The opens that create the file when there is none.
+        asked: std::cell::RefCell<
+            crate::etw_fileio_payload::PathActorRecords<crate::l7_etw::EtwActor>,
+        >,
         /// The kernel times of the records in `removals` that are renames,
         /// not deletes.
         renamed_at: std::cell::RefCell<Vec<u64>>,
@@ -6590,6 +6631,7 @@ time.sleep(60)
             Self {
                 records: std::cell::RefCell::new(Default::default()),
                 removals: std::cell::RefCell::new(Default::default()),
+                asked: std::cell::RefCell::new(Default::default()),
                 renamed_at: std::cell::RefCell::new(Vec::new()),
                 through_anothers: std::cell::RefCell::new(vec![3264]),
                 closer: None,
@@ -6631,6 +6673,22 @@ time.sleep(60)
                     .borrow()
                     .explaining(event_ms, |_| true)
                     .map(|r| r.actor.clone())
+            };
+            let creator = |_: &str, event_ms: u64| {
+                let (asked, removals) = (self.asked.borrow(), self.removals.borrow());
+                let created = crate::etw_fileio_payload::creation_behind(
+                    &asked,
+                    Some(&removals),
+                    event_ms,
+                    |actor| actor.pid,
+                    |_| true,
+                )
+                .map(|r| r.actor.clone());
+                crate::etw_fileio_payload::creation_or_write(
+                    created,
+                    record("", AttributionKind::Writer, event_ms),
+                    |actor| actor.at_ms,
+                )
             };
             let deletion = |_: &str, event_ms: u64| {
                 let removals = self.removals.borrow();
@@ -6697,6 +6755,7 @@ time.sleep(60)
                 work,
                 &DeferredLookups {
                     record: &record,
+                    creator: &creator,
                     deletion: &deletion,
                     holder_is_a_guess: &holder_is_a_guess,
                     closer: &closer,
@@ -7681,6 +7740,131 @@ time.sleep(60)
     #[test]
     fn an_event_without_a_writer_is_unmeasured_on_windows() {
         assert!(unnamed_writer_unmeasured());
+    }
+
+    /// An event answered when its notification was handled, from the record
+    /// of a write whose process had only a name by then: the same record,
+    /// read again once the session has read the process's image, gives the
+    /// event its path. A temp write, looked at twice at most, and a
+    /// sensitive one.
+    #[test]
+    fn the_record_that_answered_gives_the_event_its_path_once_it_has_one() {
+        const CAT: &str = r"c:\Program Files\Git\usr\bin\cat.exe";
+        let named = |at_ms: u64, path: &str| crate::l7_etw::EtwActor {
+            pid: 5_000,
+            process_name: "cat.exe".to_string(),
+            process_path: path.to_string(),
+            at_ms,
+        };
+        for (path, sensitive) in [
+            (r"C:\Users\me\AppData\Local\Temp\t\bin\curl", false),
+            (STORE_PATH, true),
+        ] {
+            // The image is read before the first look, or before the last.
+            for looks_without in [0, 1] {
+                let store = FimEventStore::new();
+                let mut event = attribution_test_event(path, sensitive, FimEventType::Create);
+                event.process_name = Some("cat.exe".to_string());
+                event.process_path = Some("cat.exe".to_string());
+                event.process_pid = Some(5_000);
+                store.insert(event.clone());
+                let at_ms = event_time_ms(event.timestamp) + 7;
+                let injected = Injected::new();
+                let put = |path: &str| {
+                    let mut records = crate::etw_fileio_payload::PathActorRecords::default();
+                    records.push(at_ms, named(at_ms, path));
+                    injected.records.replace(records);
+                };
+                put("cat.exe");
+                let mut work = work_for(
+                    &event,
+                    NotifyAnswer {
+                        answered: Answered::Record(at_ms),
+                        ..NotifyAnswer::default()
+                    },
+                );
+                for _ in 0..looks_without {
+                    work = injected.run(&store, work).expect("looked at again");
+                    assert_eq!(
+                        after(&store, &event).process_path.as_deref(),
+                        Some("cat.exe")
+                    );
+                }
+                put(CAT);
+                assert!(injected.run(&store, work).is_none(), "{path}");
+                let got = after(&store, &event);
+                assert_eq!(got.process_path.as_deref(), Some(CAT), "{path}");
+                assert_eq!(got.process_pid, Some(5_000));
+                assert!(!got.writer_inferred && !got.writer_unmeasured);
+            }
+        }
+    }
+
+    /// A temp file its program creates with a request that would open one
+    /// that is there, and does not write at once, has that program as the
+    /// actor of its creation: named at the first look, also over the writer
+    /// of the file that had the path before. Its modification, and the
+    /// creation of a sensitive file, are answered as before.
+    #[test]
+    fn a_file_created_and_not_written_names_who_created_it() {
+        let path = r"C:\Users\me\AppData\Local\Temp\t\access\calls";
+        let run = |sensitive: bool, event_type: FimEventType, stale: bool| {
+            let store = FimEventStore::new();
+            let event = attribution_test_event(path, sensitive, event_type);
+            store.insert(event.clone());
+            let event_ms = event_time_ms(event.timestamp);
+            let injected = Injected::new();
+            let mut answer = NotifyAnswer::default();
+            if stale {
+                injected.record(event_ms - 400, 700, "earlier.exe");
+                let removed = actor(800, "rm.exe", event_ms - 20);
+                injected.removals.borrow_mut().push(event_ms - 20, removed);
+                answer.answered = Answered::Record(event_ms - 400);
+            }
+            let shell = crate::l7_etw::EtwActor {
+                pid: 3992,
+                process_name: "bash.exe".to_string(),
+                process_path: r"c:\Program Files\Git\usr\bin\bash.exe".to_string(),
+                at_ms: event_ms - 2,
+            };
+            injected.asked.borrow_mut().push(event_ms - 2, shell);
+            injected.record(event_ms + 6_000, 5100, "later.exe");
+            let again = injected.run(&store, work_for(&event, answer));
+            (after(&store, &event).process_pid, again.is_none())
+        };
+        for stale in [false, true] {
+            assert_eq!(run(false, FimEventType::Create, stale), (Some(3992), true));
+        }
+        assert_eq!(run(false, FimEventType::Modify, false), (None, false));
+        assert_ne!(run(true, FimEventType::Create, false).0, Some(3992));
+    }
+
+    /// A record without a path is looked at again once and no more, and a
+    /// name alone stays what the event has.
+    #[test]
+    fn a_record_that_never_gets_a_path_ends_at_the_last_look() {
+        let store = FimEventStore::new();
+        let event = stored(&store, None);
+        let injected = Injected::new();
+        let at_ms = event_time_ms(event.timestamp) - 5;
+        let mut records = crate::etw_fileio_payload::PathActorRecords::default();
+        records.push(
+            at_ms,
+            crate::l7_etw::EtwActor {
+                pid: 5_000,
+                process_name: "cat.exe".to_string(),
+                process_path: "cat.exe".to_string(),
+                at_ms,
+            },
+        );
+        injected.records.replace(records);
+        let work = injected
+            .run(&store, work_for(&event, NotifyAnswer::default()))
+            .expect("looked at again");
+        assert!(injected.run(&store, work).is_none());
+        let got = after(&store, &event);
+        assert_eq!(got.process_path.as_deref(), Some("cat.exe"));
+        assert_eq!(got.process_pid, Some(5_000));
     }
 
     /// A record is the measurement: it replaces a guess, and a record

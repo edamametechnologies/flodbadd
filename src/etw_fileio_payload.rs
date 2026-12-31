@@ -71,6 +71,9 @@ pub const FILEIO_RENAME_PATH: u8 = 80;
 /// even when no FileIo/Write follows.
 const FILE_SUPERSEDE: u32 = 0;
 const FILE_CREATE: u32 = 2;
+/// Opens the file, or creates it when there is none: a request that writes
+/// nothing to a file that is there ([`creation_behind`]).
+const FILE_OPEN_IF: u32 = 3;
 const FILE_OVERWRITE: u32 = 4;
 const FILE_OVERWRITE_IF: u32 = 5;
 
@@ -148,6 +151,12 @@ pub fn create_disposition_is_write(create_options: u32) -> bool {
         create_options >> 24,
         FILE_SUPERSEDE | FILE_CREATE | FILE_OVERWRITE | FILE_OVERWRITE_IF
     )
+}
+
+/// Whether a FileIo/Create with this `CreateOptions` value creates the file
+/// when there is none and leaves one that is there as it was.
+pub fn create_disposition_opens_or_creates(create_options: u32) -> bool {
+    create_options >> 24 == FILE_OPEN_IF
 }
 
 /// Whether a FileIo/Create with this `CreateOptions` value opens the file
@@ -1725,6 +1734,14 @@ impl<V: Clone> PathActorRecords<V> {
             .iter()
             .rev()
             .find(|record| record_explains_event(record.at_ms, event_ms) && keep(&record.actor))
+    }
+
+    /// The newest operation seen by `at_ms` that `keep` accepts.
+    fn newest_by(&self, at_ms: u64, keep: impl Fn(&V) -> bool) -> Option<&ActorRecord<V>> {
+        self.records
+            .iter()
+            .rev()
+            .find(|record| record.at_ms <= at_ms && keep(&record.actor))
     }
 
     /// The newest operation `keep` accepts.
@@ -3985,6 +4002,57 @@ pub fn answer_is_provisional(record_ms: u64, event_ms: u64) -> bool {
     event_ms.saturating_sub(record_ms) > RECORD_DELIVERY_WINDOW_MS
 }
 
+/// The open that created the file whose creation was notified at `event_ms`,
+/// among the opens of its path that create the file when there is none
+/// (`asked`, [`create_disposition_opens_or_creates`]). `removals` are the
+/// deletes and renames of the path.
+///
+/// The session reads the request, not its outcome: on a file that is there
+/// the same request creates nothing, so it is no write and no other event's
+/// answer. The notification is the outcome. The file came to exist a moment
+/// before it, and the first such open since the path was last removed is the
+/// one that found no file. `None` where that cannot be told: several
+/// processes asked within that moment (the first can have been refused), or
+/// more opens than are kept.
+pub fn creation_behind<'a, V: Clone>(
+    asked: &'a PathActorRecords<V>,
+    removals: Option<&PathActorRecords<V>>,
+    event_ms: u64,
+    pid_of: impl Fn(&V) -> u32,
+    keep: impl Fn(&V) -> bool,
+) -> Option<&'a ActorRecord<V>> {
+    let removed_ms = removals
+        .and_then(|removals| removals.newest_by(event_ms, &keep))
+        .map(|removal| removal.at_ms);
+    let own = |record: &&ActorRecord<V>| {
+        record_explains_event(record.at_ms, event_ms)
+            && !answer_is_provisional(record.at_ms, event_ms)
+            && removed_ms.is_none_or(|removed_ms| record.at_ms >= removed_ms)
+            && keep(&record.actor)
+    };
+    let mut opens = asked.records.iter().filter(own);
+    let first = opens.next()?;
+    let one_process = opens.all(|other| pid_of(&other.actor) == pid_of(&first.actor));
+    let forgotten = asked.records.len() >= ACTOR_RECORDS_PER_PATH
+        && asked.records.first().is_some_and(|oldest| own(&oldest));
+    (one_process && !forgotten).then_some(first)
+}
+
+/// Who is behind the creation of a file: whoever wrote it nearest before the
+/// notification (`written`), as for any other event, unless that write came
+/// before the open that created the file (`created`). It is then a write of
+/// the file that had the path before.
+pub fn creation_or_write<T>(
+    created: Option<T>,
+    written: Option<T>,
+    at_ms: impl Fn(&T) -> u64,
+) -> Option<T> {
+    match (created, written) {
+        (Some(created), Some(written)) if at_ms(&written) < at_ms(&created) => Some(created),
+        (created, written) => written.or(created),
+    }
+}
+
 /// How far behind the latest event it has read the session is taken to
 /// have delivered every earlier one: two of its one-second buffer flushes.
 /// Each processor has its own buffer, flushed when it fills and at least
@@ -4851,6 +4919,125 @@ mod tests {
         );
         assert!(replay.access_table.unsure_drops() > 0);
         assert!(replay.objects.is_empty(), "every object was closed");
+    }
+
+    /// The call log of a shell script (`: > calls`, then `>> calls` in other
+    /// shells) and the file its cat.exe fills, as the kernel logs them for a
+    /// runtime that creates every file with `FILE_OPEN_IF`: the open that
+    /// creates the file is no write, and the first write can come seconds
+    /// later or, for a program that has to start first, past the clock slack.
+    /// Who created the file is told from that open, in every order the events
+    /// are read in, and who wrote the path before it was removed is not asked.
+    #[test]
+    fn a_file_created_by_an_open_that_may_open_one_has_a_creator() {
+        const PATH: &str = r"\Device\HarddiskVolume3\Users\me\AppData\Local\Temp\t\calls";
+        const EARLIER: u32 = 700;
+        const REMOVER: u32 = 800;
+        const SHELL: u32 = 3992;
+        const LATER: u32 = 5100;
+        let t0 = 1_798_594_270_000u64;
+        // What the handler does with an open (`handle_fileio_event`).
+        let open = |disposition: u32| {
+            let payload = create(8, disposition << 24 | 0x60, PATH);
+            let action = decode(FILEIO_CREATE, &payload, 8).expect("an open");
+            let options = open_create_options(&payload, 8).expect("its options");
+            (
+                read_operation(FILEIO_CREATE, &action, SHELL).table_write,
+                create_disposition_opens_or_creates(options),
+            )
+        };
+        assert_eq!(open(FILE_OPEN_IF), (false, true));
+        for written in [FILE_SUPERSEDE, FILE_CREATE, FILE_OVERWRITE_IF] {
+            assert_eq!(open(written), (true, false), "{written}");
+        }
+        assert_eq!(open(1), (false, false), "FILE_OPEN");
+
+        // The path's opens, writes and removals, each table's in two orders.
+        let opens = [
+            (t0 - 9_000, EARLIER),
+            (t0 - 400, EARLIER),
+            (t0, SHELL),
+            (t0 + 6_000, LATER),
+        ];
+        let table = |records: &[(u64, u32)], reversed: bool| {
+            let mut table = PathActorRecords::default();
+            let mut records = records.to_vec();
+            if reversed {
+                records.reverse();
+            }
+            for (at, pid) in records {
+                table.push(at, pid);
+            }
+            table
+        };
+        for reversed in [false, true] {
+            let asked = table(&opens, reversed);
+            let removals = table(&[(t0 - 20, REMOVER), (t0 + 9_000, REMOVER)], reversed);
+            let behind = |event_ms: u64, writes: &[(u64, u32)]| {
+                let writes = table(writes, reversed);
+                creation_or_write(
+                    creation_behind(&asked, Some(&removals), event_ms, |pid| *pid, |_| true),
+                    writes.explaining(event_ms, |_| true),
+                    |record| record.at_ms,
+                )
+                .map(|record| record.actor)
+            };
+            let before = (t0 - 399, EARLIER);
+            // Notified 2 ms after the open, or handled late.
+            for event_ms in [t0 + 2, t0 + 900] {
+                assert_eq!(behind(event_ms, &[]), Some(SHELL));
+                assert_eq!(behind(event_ms, &[before]), Some(SHELL), "stale write");
+                assert_eq!(
+                    behind(event_ms, &[before, (t0 + 6_001, LATER)]),
+                    Some(SHELL)
+                );
+            }
+            // A program that writes the new file at once stays its writer.
+            assert_eq!(behind(t0 + 2, &[before, (t0 + 9, LATER)]), Some(LATER));
+            assert_eq!(behind(t0 + 2, &[(t0 + 120, LATER)]), Some(SHELL));
+            // Without the open, as before: a write that explains it or none.
+            let nothing = PathActorRecords::<u32>::default();
+            assert!(
+                creation_behind(&nothing, Some(&removals), t0 + 2, |pid| *pid, |_| true).is_none()
+            );
+        }
+    }
+
+    /// No process is named where the opens do not tell which one found no
+    /// file.
+    #[test]
+    fn a_creation_that_cannot_be_told_has_no_creator() {
+        let t0 = 1_798_594_270_000u64;
+        let creator = |opens: &[(u64, u32)], removed: &[u64], event_ms: u64| {
+            let (mut asked, mut removals) =
+                (PathActorRecords::default(), PathActorRecords::default());
+            opens.iter().for_each(|(at, pid)| asked.push(*at, *pid));
+            removed.iter().for_each(|at| removals.push(*at, 1));
+            creation_behind(&asked, Some(&removals), event_ms, |pid| *pid, |_| true)
+                .map(|record| (record.at_ms, record.actor))
+        };
+        assert_eq!(creator(&[(t0, 7)], &[], t0 + 3), Some((t0, 7)));
+        // The same process twice: the first open is the one.
+        assert_eq!(creator(&[(t0, 7), (t0 + 2, 7)], &[], t0 + 3), Some((t0, 7)));
+        // Two processes: the first can have been refused.
+        assert_eq!(creator(&[(t0, 7), (t0 + 2, 8)], &[], t0 + 3), None);
+        // Before the removal, long before the event, after the event.
+        assert_eq!(creator(&[(t0, 7)], &[t0 + 1], t0 + 3), None);
+        let old = t0 + RECORD_DELIVERY_WINDOW_MS + 1;
+        assert_eq!(creator(&[(t0, 7)], &[], old), None);
+        let late = t0 + 3 + EVENT_TIME_SLACK_MS + 1;
+        assert_eq!(creator(&[(late, 7)], &[], t0 + 3), None);
+        // A removal after the event is another file's end.
+        assert_eq!(creator(&[(t0, 7)], &[t0 + 20], t0 + 3), Some((t0, 7)));
+        // More opens than are kept: one of another process can be gone.
+        let many: Vec<(u64, u32)> = (0..=ACTOR_RECORDS_PER_PATH as u64)
+            .map(|n| (t0 + n, 7))
+            .collect();
+        assert_eq!(creator(&many, &[], t0 + 20), None);
+        // The table's age limit.
+        let mut asked = PathActorRecords::default();
+        asked.push(t0, 7u32);
+        assert!(creation_behind(&asked, None, t0 + 3, |pid| *pid, |_| false).is_none());
     }
 
     /// A record the kernel saw after the event never explains it, and the

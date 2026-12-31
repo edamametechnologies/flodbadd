@@ -316,22 +316,6 @@ pub fn kernel_image_path_upgrades(current: &str, kernel_path: &str) -> bool {
     !is_rooted_path(current) && names_mapped_image(current, kernel_path)
 }
 
-/// Whether `mapped`, the last program image mapped into a pid (at
-/// `mapped_ms`), names the process of that pid that made an operation at
-/// `at_ms` (both Unix milliseconds), known by the bare name `current`: the
-/// image was mapped no later, so its process held the pid then, and it has
-/// that name.
-pub fn names_operations_image(
-    current: &str,
-    at_ms: u64,
-    mapped: &str,
-    mapped_ms: Option<u64>,
-) -> bool {
-    !current.trim().is_empty()
-        && mapped_ms.is_some_and(|mapped_ms| mapped_ms <= at_ms)
-        && kernel_image_path_upgrades(current, mapped)
-}
-
 /// FILETIME units (100 ns) within which two creation stamps of one pid are
 /// the same process: the NT Kernel Logger stamps its `Process/Start` as the
 /// process is created, the Kernel-Process provider carries the creation
@@ -471,25 +455,6 @@ mod tests {
         assert!(!kernel_image_path_upgrades("", library));
         // A program need not be named .exe when the start names it.
         assert!(names_mapped_image("update.tmp", r"C:\t\update.tmp"));
-    }
-
-    /// An operation read before its process's image record is named by that
-    /// record; one of an earlier or another process is not.
-    #[test]
-    fn an_operation_is_named_by_the_image_mapped_before_it() {
-        let image = r"C:\t\tool.exe";
-        assert!(names_operations_image("tool.exe", 200, image, Some(100)));
-        assert!(names_operations_image("tool.exe", 200, image, Some(200)));
-        assert!(!names_operations_image("tool.exe", 200, image, Some(201)));
-        assert!(!names_operations_image("tool.exe", 200, image, None));
-        assert!(!names_operations_image("other.exe", 200, image, Some(100)));
-        assert!(!names_operations_image("", 200, image, Some(100)));
-        assert!(!names_operations_image(
-            r"C:\u\tool.exe",
-            200,
-            image,
-            Some(100)
-        ));
     }
 
     /// The byte of a backslash inside a file name does not make it a path.

@@ -9,8 +9,11 @@
 //! gate showed the consequence as `file_events` findings with a null writer
 //! graded LOW (2026-09-07, ubuntu-arm64).
 //!
-//! fanotify delivers `FAN_MODIFY` / `FAN_CLOSE_WRITE` with the writer's pid
-//! and an open fd on the file, at kernel time. This module marks every FIM
+//! fanotify delivers `FAN_MODIFY` / `FAN_CLOSE_WRITE` with a pid and an open
+//! fd on the file, at kernel time. The first names the process that wrote;
+//! the second names the one that dropped the last copy of a descriptor open
+//! for writing, which can be a child that inherited it and never wrote
+//! ([`close_names_the_writer`]). This module marks every FIM
 //! watch root and its subdirectories (bounded), resolves the path from the
 //! event fd and the writer's image from `/proc/<pid>` while the writer is
 //! still alive, and keeps a short-lived path -> writer table that
@@ -142,6 +145,45 @@ struct WriterAttribution {
     process_name: String,
     process_path: String,
     seen: Instant,
+    /// When its record was read (UNIX milliseconds): what this process had
+    /// done to the file by then is no younger.
+    read_at_ms: u64,
+}
+
+/// Whether a close of a descriptor open for writing, reported for `closer`
+/// without a write of its own, names the file's writer, `recorded` being the
+/// writer the table holds and `changed_at_ms` the file's last change (its
+/// status-change time, which no process can set).
+///
+/// The kernel reports the close for whichever process drops the last copy of
+/// the descriptor. A program that starts another while a file is open hands
+/// it a copy, close-on-exec or not: the copy lasts until the child replaces
+/// its image, and where the parent closed first, the close is the child's,
+/// read once the child already is the other program. `cargo` writes its
+/// `fingerprint/` files on one thread while another starts a build script,
+/// and the build script was named their writer.
+///
+/// So the recorded writer stays where nothing changed the file after its
+/// record. A change since, or no writer on record under this path, leaves the
+/// closer: a write through a shared mapping reports no `FAN_MODIFY`, and a
+/// file made before its directory was marked, or renamed since, has no other
+/// name.
+fn close_names_the_writer(
+    recorded: Option<&WriterAttribution>,
+    closer: u32,
+    changed_at_ms: Option<u64>,
+) -> bool {
+    match (recorded, changed_at_ms) {
+        (Some(writer), Some(changed)) if writer.pid != closer => changed > writer.read_at_ms,
+        _ => true,
+    }
+}
+
+/// The time of a file's last status change (UNIX milliseconds).
+fn changed_at_ms(meta: &std::fs::Metadata) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    let millis = meta.ctime().checked_mul(1_000)? + meta.ctime_nsec() / 1_000_000;
+    u64::try_from(millis).ok()
 }
 
 /// Who created a directory (the creation group's `FAN_CREATE | FAN_ONDIR`),
@@ -1421,6 +1463,8 @@ fn reader_loop(table: Arc<FanotifyTable>) {
                 return;
             }
         };
+        // Every event of this batch was queued by now.
+        let read_at_ms = crate::store_writers::now_ms();
         for event in events {
             if event.mask().bits() & libc::FAN_Q_OVERFLOW != 0 {
                 note_queue_overflow(&table);
@@ -1474,6 +1518,20 @@ fn reader_loop(table: Arc<FanotifyTable>) {
             if process_name.is_empty() && process_path.is_empty() {
                 continue;
             }
+            let key = normalize(&path);
+            if event.mask().bits() & libc::FAN_MODIFY == 0 {
+                let recorded = table
+                    .entries
+                    .get(&key)
+                    .filter(|entry| entry.seen.elapsed() <= ATTRIBUTION_TTL);
+                if !close_names_the_writer(
+                    recorded.as_deref(),
+                    pid,
+                    meta.as_ref().and_then(changed_at_ms),
+                ) {
+                    continue;
+                }
+            }
             if table.entries.len() >= TABLE_MAX_ENTRIES {
                 let cutoff = Instant::now();
                 table
@@ -1481,12 +1539,13 @@ fn reader_loop(table: Arc<FanotifyTable>) {
                     .retain(|_, v| cutoff.duration_since(v.seen) <= ATTRIBUTION_TTL);
             }
             table.entries.insert(
-                normalize(&path),
+                key,
                 WriterAttribution {
                     pid,
                     process_name,
                     process_path,
                     seen: Instant::now(),
+                    read_at_ms,
                 },
             );
         }
@@ -2021,6 +2080,7 @@ fn creation_loop(table: Arc<FanotifyTable>) {
                         process_name,
                         process_path,
                         seen: Instant::now(),
+                        read_at_ms,
                     },
                 );
             }
@@ -2681,6 +2741,131 @@ mod tests {
         // check: `sh` is BusyBox on Alpine, and a shell can exec its last
         // command in place.
         assert_eq!(pid, child_pid, "attributed to {name} {path}");
+    }
+
+    fn recorded(pid: u32, read_at_ms: u64) -> WriterAttribution {
+        WriterAttribution {
+            pid,
+            process_name: "cargo".to_string(),
+            process_path: "/usr/bin/cargo".to_string(),
+            seen: Instant::now(),
+            read_at_ms,
+        }
+    }
+
+    #[test]
+    fn a_close_that_changed_nothing_leaves_the_recorded_writer() {
+        let writer = recorded(10, 5_000);
+        // Unchanged since the writer's record was read, up to that instant.
+        assert!(!close_names_the_writer(Some(&writer), 11, Some(4_990)));
+        assert!(!close_names_the_writer(Some(&writer), 11, Some(5_000)));
+        // The writer's own close renews its record.
+        assert!(close_names_the_writer(Some(&writer), 10, Some(4_990)));
+    }
+
+    #[test]
+    fn a_close_after_a_change_or_without_a_recorded_writer_names_the_closer() {
+        let writer = recorded(10, 5_000);
+        // Changed with no write reported: a shared mapping.
+        assert!(close_names_the_writer(Some(&writer), 11, Some(5_001)));
+        // Not measured: nothing says the recorded writer was the last.
+        assert!(close_names_the_writer(Some(&writer), 11, None));
+        assert!(close_names_the_writer(None, 11, Some(4_990)));
+    }
+
+    /// Same privilege as the end-to-end test below. A process writes a file
+    /// and closes it while a child it has just made still holds the inherited
+    /// descriptor; the child then becomes another program, which drops that
+    /// last copy, and the kernel reports the close as the child's. The writer
+    /// stays the process that wrote. Then the child of a process that wrote
+    /// nothing in the file changes it through a shared mapping, which reports
+    /// no write: that close names it.
+    #[test]
+    #[ignore]
+    fn fanotify_names_who_wrote_and_not_the_child_that_closed_last() {
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+                forget_directory(&self.0);
+            }
+        }
+        let dir =
+            std::env::temp_dir().join(format!("flodbadd-fanotify-closer-{}", std::process::id()));
+        let _cleanup = Cleanup(dir.clone());
+        std::fs::create_dir_all(&dir).unwrap();
+        init(std::slice::from_ref(&dir));
+        assert!(is_active(), "fanotify init failed (are we root?)");
+        let script = r#"
+import mmap, os, sys, time
+base = sys.argv[1]
+sleep = next(p for p in ("/usr/bin/sleep", "/bin/sleep") if os.path.exists(p))
+def child(run):
+    pid = os.fork()
+    if pid == 0:
+        run()
+        os._exit(1)
+    return pid
+closed, go = os.pipe()
+fd = os.open(base + "/inherited", os.O_WRONLY | os.O_CREAT | os.O_CLOEXEC, 0o600)
+os.write(fd, b"written by the parent")
+def replaced():
+    os.close(go)
+    os.read(closed, 1)
+    os.execv(sleep, ["sleep", "60"])
+first = child(replaced)
+os.close(fd)
+os.write(go, b"x")
+with open(base + "/mapped", "wb") as f:
+    f.write(b"0" * 4096)
+time.sleep(1)
+def mapped():
+    fd = os.open(base + "/mapped", os.O_RDWR | os.O_CLOEXEC)
+    view = mmap.mmap(fd, 4096)
+    view[0:1] = b"1"
+    view.close()
+    os.close(fd)
+    os.execv(sleep, ["sleep", "60"])
+second = child(mapped)
+time.sleep(1)
+print(first, second, flush=True)
+time.sleep(60)
+"#;
+        let spawned = std::process::Command::new("python3")
+            .args(["-c", script])
+            .arg(&dir)
+            .stdout(std::process::Stdio::piped())
+            .spawn();
+        let Ok(mut parent) = spawned else {
+            eprintln!("python3 is not installed here (Alpine's container legs)");
+            return;
+        };
+        let mut line = String::new();
+        std::io::BufRead::read_line(
+            &mut std::io::BufReader::new(parent.stdout.take().unwrap()),
+            &mut line,
+        )
+        .unwrap();
+        let children: Vec<u32> = line
+            .split_whitespace()
+            .map(|pid| pid.parse().unwrap())
+            .collect();
+        std::thread::sleep(Duration::from_secs(1));
+        let named = |file: &str| get_file_attribution(&dir.join(file).to_string_lossy());
+        let (inherited, mapped) = (named("inherited"), named("mapped"));
+        let parent_pid = parent.id();
+        for pid in &children {
+            // SAFETY: a signal to a process this test started and has not
+            // waited for.
+            unsafe { libc::kill(*pid as i32, libc::SIGKILL) };
+        }
+        let _ = parent.kill();
+        let _ = parent.wait();
+        assert_eq!(children.len(), 2, "{line}");
+        let (pid, name, path) = inherited.expect("the write is attributed");
+        assert_eq!(pid, parent_pid, "attributed to {name} {path}");
+        let (pid, name, path) = mapped.expect("the mapped change is attributed");
+        assert_eq!(pid, children[1], "attributed to {name} {path}");
     }
 
     /// End-to-end on a real kernel; needs CAP_SYS_ADMIN, so it is ignored by

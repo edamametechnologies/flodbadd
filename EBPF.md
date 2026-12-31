@@ -372,8 +372,10 @@ against the path, which loses the race whenever the writer closes the file
 before the poll. That is the shape of a short script that writes a file and
 exits, and such writes reached consumers with no writer.
 
-fanotify delivers `FAN_MODIFY` / `FAN_CLOSE_WRITE` with the writer's pid and
-an open fd on the file, at kernel time. The module runs two notification
+fanotify delivers `FAN_MODIFY` / `FAN_CLOSE_WRITE` with a pid and an open fd
+on the file, at kernel time. The first names the process that wrote, the
+second the one that dropped the last copy of a descriptor open for writing
+(see "Who a close names" below). The module runs two notification
 groups over the same directories: the writer group, and since 562ef62
 (2026-11-05) a creation group in FID mode, described under "Creation group"
 below.
@@ -429,6 +431,21 @@ so procfs has nothing; the `sched_process_exec` event for that pid still
 carries the image path. The lookup, `process_events::latest_exec_image()`,
 searches the ring in place, newest first (e76fb5b): copying the ring out for
 every such event held its lock long enough to drop the sensor's pushes.
+
+**Who a close names.** A process started while another has a file open for
+writing gets a copy of the descriptor, and keeps it, close-on-exec or not,
+until it replaces its image. When the parent closed first, that is the last
+copy: the kernel reports `FAN_CLOSE_WRITE` for the child, and by the time the
+event is read `/proc/<pid>/exe` is the program the child became. `cargo`
+writes its `fingerprint/` files on one thread while another starts a build
+script or `rustc`, so either was named the writer of a file it never
+touched, a few times per `cargo install`. A close without a write of its own
+therefore replaces the recorded writer only when the file changed after that
+writer's record was read (`close_names_the_writer()`, on the file's
+status-change time, which no process can set). A write through a shared
+mapping reports no `FAN_MODIFY` and still names the process that closes the
+file. Where no writer is on record (the mark landed between the write and the
+close), the closer is taken as before.
 
 `fim::kernel_table_attribution()` reads this table as Tier 1, the same slot
 Endpoint Security occupies on macOS and ETW FileIo on Windows. Tier 1b, Linux
