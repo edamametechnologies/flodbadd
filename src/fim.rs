@@ -10306,12 +10306,18 @@ time.sleep(60)
 
     /// The same with a real program: started from a file that was just copied,
     /// it is not its writer, and a process that holds the file open is found
-    /// beside it. Needs `lsof`, as the lookup does.
+    /// beside it. Needs an `lsof` that answers by field, as the lookup does:
+    /// busybox's (Alpine) takes no option and lists every open file.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn a_program_started_from_a_new_file_is_not_its_writer() {
-        if Command::new("lsof").arg("-v").output().is_err() {
-            eprintln!("no lsof here: not tested");
+        let own = std::process::id().to_string();
+        let answers_by_field = Command::new("lsof")
+            .args(["-n", "-w", "-Fp", "-p", &own])
+            .output()
+            .is_ok_and(|output| output.stdout.starts_with(format!("p{own}\n").as_bytes()));
+        if !answers_by_field {
+            eprintln!("no lsof that answers by field here: not tested");
             return;
         }
         let named = |path: &Path| {

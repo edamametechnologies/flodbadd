@@ -4973,11 +4973,13 @@ mod session_state_tests {
 
     /// Reading the states opens no session: none was asked for by this test
     /// binary where the platform has none, and the test hook is per thread.
+    /// The states of the hook are ones no session has: another test of this
+    /// binary may have opened the real ones, in any state they can have.
     #[test]
     fn the_test_hook_answers_until_its_guard_drops() {
         let states = EtwSessionStates {
-            kernel: EtwSessionState::EndedElsewhere,
-            process_opens: EtwSessionState::Running,
+            kernel: EtwSessionState::Unknown,
+            process_opens: EtwSessionState::Unknown,
         };
         let guard = session_states_for_tests(states);
         assert_eq!(session_states(), Some(states));
