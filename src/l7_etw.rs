@@ -2905,6 +2905,18 @@ mod win {
             at.and_then(super::filetime_to_unix_ms)
                 .unwrap_or_else(crate::store_writers::now_ms),
         );
+        note_removed(path);
+    }
+
+    /// A path removed or renamed away was there, also for an open asked for
+    /// just before whose event was read only after
+    /// ([`crate::credential_opens::record_asked_open`]).
+    fn note_removed(path: &str) {
+        if crate::credential_opens::awaits_a_removal() {
+            crate::credential_opens::note_removed(&crate::win_path_normalize::nt_device_to_drive(
+                path,
+            ));
+        }
     }
 
     /// A path renamed into place: a directory there is a directory moved
@@ -3809,12 +3821,14 @@ mod win {
                         crate::credential_opens::ImageSource::ProcessRecord,
                     );
                     opener.acted_for = acted_for.into_iter().collect();
-                    crate::credential_opens::record_open(
-                        pid,
-                        None,
-                        opener,
-                        &crate::win_path_normalize::nt_device_to_drive(&path),
-                    );
+                    // The event is the request: a file that is not there was
+                    // not read. One this open itself removes was.
+                    let path = crate::win_path_normalize::nt_device_to_drive(&path);
+                    if deletes_on_close {
+                        crate::credential_opens::record_open(pid, None, opener, &path);
+                    } else {
+                        crate::credential_opens::record_asked_open(pid, None, opener, &path);
+                    }
                 }
                 if deletes_on_close {
                     record_file_actor(FileActorTable::Namespace, path.clone(), pid, at);
@@ -3857,6 +3871,7 @@ mod win {
                 // it at the open, and only while the pid is still its own
                 // (once it exited, another process can hold the pid).
                 if let (Some(remover), ObjectName::Known(path)) = (remover, name) {
+                    note_removed(&path);
                     if remover.holds_pid(process_started_at(remover.pid)) {
                         record_file_actor_as(FileActorTable::Delete, path, &remover, at);
                     }

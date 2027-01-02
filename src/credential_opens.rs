@@ -22,9 +22,9 @@
 
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use undeadlock::{CustomMutex, CustomMutexExt};
 
@@ -48,6 +48,10 @@ pub fn credential_open_ttl_ms() -> u64 {
 pub const MAX_PATHS_PER_PID: usize = 32;
 /// Processes with remembered opens (least recently active dropped).
 pub const MAX_PIDS: usize = 4_096;
+/// Opens of a file that was not there ([`record_asked_open`]) kept for a
+/// removal that shows it was (oldest dropped), and for how long.
+const MAX_ABSENT_OPENS: usize = 64;
+const ABSENT_OPEN_TTL_MS: u64 = 30_000;
 /// Kernel watch prefixes per host, across all homes.
 const MAX_WATCH_PREFIXES: usize = 1_024;
 const MAX_HOMES: usize = 64;
@@ -136,12 +140,62 @@ impl PidOpens {
     }
 }
 
+/// An open asked for on a file that was not there when the request was read.
+#[derive(Debug, Clone)]
+struct AbsentOpen {
+    pid: u32,
+    uid: Option<u32>,
+    opener: Opener,
+    file_path: String,
+    asked_ms: u64,
+}
+
 #[derive(Debug, Default)]
 struct OpenTable {
     by_pid: HashMap<u32, PidOpens>,
+    absent: VecDeque<AbsentOpen>,
 }
 
 impl OpenTable {
+    fn note_absent(&mut self, open: AbsentOpen) {
+        self.drop_old_absent(open.asked_ms);
+        if self.absent.len() >= MAX_ABSENT_OPENS {
+            self.absent.pop_front();
+        }
+        self.absent.push_back(open);
+    }
+
+    fn drop_old_absent(&mut self, now_ms: u64) {
+        self.absent
+            .retain(|open| now_ms.saturating_sub(open.asked_ms) <= ABSENT_OPEN_TTL_MS);
+    }
+
+    /// The file, or the directory with its files, was there: the opens kept
+    /// as absent did open it. Returns how many.
+    fn was_there(&mut self, path: &str, now_ms: u64) -> usize {
+        self.drop_old_absent(now_ms);
+        let removed = normalize(path);
+        let (opened, absent): (Vec<_>, Vec<_>) = std::mem::take(&mut self.absent)
+            .into_iter()
+            .partition(|open| {
+                normalize(&open.file_path)
+                    .strip_prefix(removed.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            });
+        self.absent = absent.into();
+        let count = opened.len();
+        for open in opened {
+            self.record_opener(
+                open.pid,
+                open.uid,
+                open.opener,
+                &open.file_path,
+                open.asked_ms,
+            );
+        }
+        count
+    }
+
     fn record_opener(
         &mut self,
         pid: u32,
@@ -263,6 +317,8 @@ fn normalize(path: &str) -> String {
 // kernel-callback threads that must never block, so a contended record is
 // dropped and counted.
 static TABLE: Lazy<CustomMutex<OpenTable>> = Lazy::new(|| CustomMutex::new(OpenTable::default()));
+/// How many opens the table keeps as absent ([`OpenTable::absent`]).
+static ABSENT: AtomicUsize = AtomicUsize::new(0);
 static RECORDED: AtomicU64 = AtomicU64::new(0);
 static DROPPED_LOCKED: AtomicU64 = AtomicU64::new(0);
 
@@ -372,19 +428,10 @@ fn is_hot(hot_subpaths: &[String], lowercase_path: &str) -> bool {
 /// Record one open (called from the kernel-event backends; cheap, never
 /// blocks). Paths outside the cold set and the observer's own opens are
 /// ignored, so a backend that cannot filter in the kernel stays correct.
-pub fn record_open(pid: u32, uid: Option<u32>, mut opener: Opener, file_path: &str) {
-    if pid == 0 || pid == std::process::id() {
+pub fn record_open(pid: u32, uid: Option<u32>, opener: Opener, file_path: &str) {
+    let Some(opener) = recorded_opener(pid, opener, file_path) else {
         return;
-    }
-    if !OWN_IMAGE.is_empty() && normalize(&opener.process_path) == *OWN_IMAGE {
-        return;
-    }
-    if !is_cold_credential_path(file_path) {
-        return;
-    }
-    opener
-        .acted_for
-        .retain(|program| program.pid != pid && !program.process_path.is_empty());
+    };
     let now = now_ms();
     if TABLE
         .try_with(|table| table.record_opener(pid, uid, opener, file_path, now))
@@ -394,6 +441,95 @@ pub fn record_open(pid: u32, uid: Option<u32>, mut opener: Opener, file_path: &s
     } else {
         DROPPED_LOCKED.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// The opener as the table keeps it, or `None` for an open it does not
+/// record: of a path outside the cold set, or the observer's own.
+fn recorded_opener(pid: u32, mut opener: Opener, file_path: &str) -> Option<Opener> {
+    if pid == 0
+        || pid == std::process::id()
+        || (!OWN_IMAGE.is_empty() && normalize(&opener.process_path) == *OWN_IMAGE)
+        || !is_cold_credential_path(file_path)
+    {
+        return None;
+    }
+    opener
+        .acted_for
+        .retain(|program| program.pid != pid && !program.process_path.is_empty());
+    Some(opener)
+}
+
+/// [`record_open`] for a backend that is told of the request and not of its
+/// outcome (the Windows FileIo/Create event). A program that looks for a
+/// credential file that does not exist reads no credential: Node's
+/// `existsSync` of Google's default file, an AWS SDK trying a file its user
+/// never made. The file is looked up once, when the event is read, about a
+/// second after the request; an open of a file that is not there is kept
+/// aside, and recorded if a removal of that file follows ([`note_removed`]).
+pub fn record_asked_open(pid: u32, uid: Option<u32>, opener: Opener, file_path: &str) {
+    let Some(opener) = recorded_opener(pid, opener, file_path) else {
+        return;
+    };
+    if !is_absent(file_path) {
+        return record_open(pid, uid, opener, file_path);
+    }
+    let open = AbsentOpen {
+        pid,
+        uid,
+        opener,
+        file_path: file_path.to_string(),
+        asked_ms: now_ms(),
+    };
+    if TABLE
+        .try_with(|table| {
+            table.note_absent(open);
+            ABSENT.store(table.absent.len(), Ordering::Relaxed);
+        })
+        .is_none()
+    {
+        DROPPED_LOCKED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Whether [`note_removed`] has an open to record: one atomic read, for a
+/// backend that sees every removal of the host.
+pub fn awaits_a_removal() -> bool {
+    ABSENT.load(Ordering::Relaxed) > 0
+}
+
+/// A file or a directory was removed or renamed away: it was there, so an
+/// open of it (of a file in it) that [`record_asked_open`] kept aside is
+/// recorded.
+pub fn note_removed(path: &str) {
+    if !awaits_a_removal() {
+        return;
+    }
+    let now = now_ms();
+    match TABLE.try_with(|table| {
+        let opened = table.was_there(path, now);
+        ABSENT.store(table.absent.len(), Ordering::Relaxed);
+        opened
+    }) {
+        Some(opened) => {
+            RECORDED.fetch_add(opened as u64, Ordering::Relaxed);
+        }
+        None => {
+            DROPPED_LOCKED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Whether the file system says that there is no such file. Any other answer
+/// (no right to look, a volume without a drive letter) is not that.
+fn is_absent(file_path: &str) -> bool {
+    /// ERROR_FILE_NOT_FOUND and ENOENT; ERROR_PATH_NOT_FOUND.
+    const NOT_THERE: [i32; 2] = [2, 3];
+    let path = Path::new(file_path);
+    path.is_absolute()
+        && std::fs::symlink_metadata(path)
+            .err()
+            .and_then(|error| error.raw_os_error())
+            .is_some_and(|code| NOT_THERE.contains(&code))
 }
 
 /// Cold credential files `pid` opened within `credential_open_ttl_ms()`,
@@ -428,8 +564,11 @@ pub fn counters() -> (u64, u64) {
 
 /// Test-only: forget every recorded open.
 pub fn clear_for_tests() {
-    with_table_retrying(TEST_RETRY_BUDGET, |table| table.by_pid.clear())
-        .expect("credential-open table held past the test budget");
+    with_table_retrying(TEST_RETRY_BUDGET, |table| {
+        table.by_pid.clear();
+        table.absent.clear();
+    })
+    .expect("credential-open table held past the test budget");
 }
 
 /// Test-only: record without the own-process filter, so a unit test can
@@ -1557,6 +1696,89 @@ mod tests {
         record_open(4_242_001, None, by(&own), KEY);
         assert!(recent_for_pid(std::process::id(), None).is_empty());
         assert!(recent_for_pid(4_242_001, None).is_empty());
+    }
+
+    /// Pi on Windows (fleet monitoring, 2026-12-31): at its start it asks
+    /// whether Google's default credential file exists, and the alert said
+    /// that it had read it. There was no file.
+    #[test]
+    #[serial_test::serial(credential_opens_table)]
+    fn asking_for_a_credential_file_that_is_not_there_reads_none() {
+        clear_for_tests();
+        let pid = 4_242_201;
+        let home = tempfile::tempdir().unwrap();
+        let file = home
+            .path()
+            .join(".config")
+            .join("gcloud")
+            .join("application_default_credentials.json");
+        let name = file.to_string_lossy().to_string();
+        assert!(is_cold_credential_path(&name));
+
+        record_asked_open(pid, None, by(NODE), &name);
+        assert!(recent_for_pid(pid, Some(NODE)).is_empty());
+
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"{}").unwrap();
+        record_asked_open(pid, None, by(NODE), &name);
+        assert_eq!(recent_for_pid(pid, Some(NODE)), vec![name]);
+    }
+
+    /// Read and removed before the event was: the removal says that the file
+    /// was there, whoever removed it, and of no other file.
+    #[test]
+    #[serial_test::serial(credential_opens_table)]
+    fn a_credential_file_removed_after_the_open_was_read() {
+        clear_for_tests();
+        let (reader, other) = (4_242_202, 4_242_203);
+        let home = tempfile::tempdir().unwrap();
+        let key = |name: &str| {
+            let path = home.path().join(".ssh").join(name);
+            path.to_string_lossy().to_string()
+        };
+        record_asked_open(reader, None, by(NODE), &key("id_ed25519"));
+        record_asked_open(other, None, by(NODE), &key("id_rsa"));
+
+        note_removed(&key("id_ecdsa"));
+        note_removed(&key("id_ed"));
+        assert!(recent_for_pid(reader, Some(NODE)).is_empty());
+
+        note_removed(&key("id_ed25519").to_ascii_uppercase());
+        assert_eq!(recent_for_pid(reader, Some(NODE)), vec![key("id_ed25519")]);
+        assert!(recent_for_pid(other, Some(NODE)).is_empty());
+
+        // Its directory went, with the file in it.
+        note_removed(&home.path().join(".ssh").to_string_lossy());
+        assert_eq!(recent_for_pid(other, Some(NODE)), vec![key("id_rsa")]);
+        assert!(!awaits_a_removal());
+    }
+
+    #[test]
+    fn the_opens_kept_as_absent_are_bounded_and_expire() {
+        let mut table = OpenTable::default();
+        let open = |n: usize, asked_ms: u64| AbsentOpen {
+            pid: 5_000 + n as u32,
+            uid: None,
+            opener: by(NODE),
+            file_path: format!("/Users/u/.ssh/id_{n}"),
+            asked_ms,
+        };
+        for n in 0..MAX_ABSENT_OPENS + 1 {
+            table.note_absent(open(n, 1_000));
+        }
+        assert_eq!(table.absent.len(), MAX_ABSENT_OPENS);
+        assert_eq!(table.was_there("/Users/u/.ssh/id_0", 1_000), 0);
+        assert_eq!(table.was_there("/Users/u/.ssh/id_1", 1_000), 1);
+        let late = 1_001 + ABSENT_OPEN_TTL_MS;
+        assert_eq!(table.was_there("/Users/u/.ssh/id_2", late), 0);
+        assert!(table.absent.is_empty());
+    }
+
+    /// A path the file system cannot be asked about was not shown absent.
+    #[test]
+    fn a_path_without_a_drive_is_not_absent() {
+        assert!(!is_absent(r"\Device\HarddiskVolume9\Users\u\.ssh\id_rsa"));
+        assert!(!is_absent(".ssh/id_rsa"));
     }
 
     // Kernel watch prefixes feed Endpoint Security and fanotify only; Windows

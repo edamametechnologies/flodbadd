@@ -671,6 +671,17 @@ cold credential set. That set is published data read through
 `sensitive_paths`, not a list in this module. The record is not confined to
 the FIM watch roots.
 
+FileIo/Create is the request to open, not its outcome, and a program that asks
+whether a file exists makes one too. `credential_opens::record_asked_open`
+therefore looks the file up when the event is read: where the file system
+answers that there is no such file, nothing was read and nothing is recorded.
+Found with the Pi agent, which looks for Google's default credential file at
+its start on hosts that have none. The open is kept aside (64 at most, 30 s),
+and recorded after all when a removal or a rename of that file, or of a
+directory above it, follows in the stream: the file was there. An open that
+itself deletes the file on close is recorded at once, and so is one on a path
+without a drive letter, which is not looked up.
+
 | Property | Value |
 |---|---|
 | Key | One slot per (pid, path), holding the time of the last open |
