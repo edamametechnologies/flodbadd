@@ -100,13 +100,14 @@ During warm‑up, sessions are marked with `anomaly:normal/warming_up` (non‑de
 - No feature is treated as categorical any more: the process and the destination port are frequency-encoded and go through the numeric checks above. The `Unusual` descriptor remains in the code for categorical features, but no feature is defined as one.
 - The feature names are `ProcessPrevalence`, `Duration`, `Bytes`, `Packets`, `SegmentInterarrival`, `InOutRatio`, `AvgPacketSize`, `InterarrivalRegularity`, `PacketRate`, `MissedData`, `Segments` and `DstPort`. The statistics and the compared values are the stored feature values (log-scaled, not standardised).
 - If no specific features stand out but the overall score is high, we return `OverallScoreHigh`.
+- The last descriptor is `VolumeSide:Inbound`, `Outbound`, `Both` or `Neither` (`VolumeSide`): which way the session's volume is unusual against the window, from the bytes received (z ≥ 2.5, or an `InOutRatio` that far above its mean) and the bytes sent (z ≥ 1.5: an upload is called ordinary less easily). `InOutRatio` alone does not tell it: the ratio is raw, so its mean and deviation follow a few large downloads. It is left out while the window has no session that moved bytes both ways. Neither the score nor the band reads it.
 
 The diagnostic of a suspicious or abnormal session starts with the score and both thresholds, `score=<s>;susp=<t>;abn=<u>` (four decimals each), then a space and the feature descriptors, so a consumer can grade the strength of an anomaly instead of reading one boolean. Normal sessions carry no diagnostic.
 
 Examples:
-- `anomaly:abnormal/score=<s>;susp=<t>;abn=<u> Duration:UnusuallyHigh/Bytes:UnusuallyHigh`
-- `anomaly:suspicious/score=<s>;susp=<t>;abn=<u> SegmentInterarrival:UnusuallyHigh/PacketRate:UnusuallyHigh`
-- `anomaly:abnormal/score=<s>;susp=<t>;abn=<u> OverallScoreHigh`
+- `anomaly:abnormal/score=<s>;susp=<t>;abn=<u> Duration:UnusuallyHigh/Bytes:UnusuallyHigh/VolumeSide:Inbound`
+- `anomaly:suspicious/score=<s>;susp=<t>;abn=<u> SegmentInterarrival:UnusuallyHigh/PacketRate:UnusuallyHigh/VolumeSide:Neither`
+- `anomaly:abnormal/score=<s>;susp=<t>;abn=<u> OverallScoreHigh/VolumeSide:Neither`
 
 ## Analysis Loop and Throttling
 

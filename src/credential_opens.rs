@@ -21,6 +21,7 @@
 // (a backend that cannot start never records and readers see nothing).
 
 use once_cell::sync::Lazy;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -60,10 +61,68 @@ const READ_RETRY_BUDGET: Duration = Duration::from_millis(25);
 /// 2026-10-09).
 const TEST_RETRY_BUDGET: Duration = Duration::from_secs(5);
 
+/// Where the path of a program comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageSource {
+    /// The notification of the open names the program that made it (macOS
+    /// Endpoint Security).
+    OpenEvent,
+    /// The sensor's record of the process, made at its start or, for one
+    /// older than the sensor, when the sensor started.
+    ProcessRecord,
+    /// Read from the process after the open; it had started by the time the
+    /// open was read (Linux).
+    LiveProcess,
+}
+
+/// What makes a program the one another acts for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActedForReason {
+    /// The system holds it responsible for the process (macOS: an
+    /// application for the services and the programs that run for it).
+    Responsible,
+    /// It started the process.
+    Parent,
+}
+
+/// A program a credential file was opened for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActedFor {
+    pub pid: u32,
+    pub process_path: String,
+    pub reason: ActedForReason,
+    pub image_source: ImageSource,
+}
+
+/// The program that opened a credential file. What is not known is left
+/// out, never guessed: no source where no path was found, and no program it
+/// acted for where none could be named.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Opener {
+    pub process_path: String,
+    pub image_source: Option<ImageSource>,
+    /// At most one for each reason, the responsible one first.
+    pub acted_for: Vec<ActedFor>,
+}
+
+impl Opener {
+    /// The program at `process_path`, its path from `source`.
+    pub fn new(process_path: impl Into<String>, source: ImageSource) -> Self {
+        let process_path = process_path.into();
+        Self {
+            image_source: (!process_path.is_empty()).then_some(source),
+            process_path,
+            acted_for: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct PidOpens {
     uid: Option<u32>,
-    process_path: String,
+    opener: Opener,
     last_open_ms_by_path: HashMap<String, u64>,
 }
 
@@ -83,22 +142,28 @@ struct OpenTable {
 }
 
 impl OpenTable {
-    fn record(
+    fn record_opener(
         &mut self,
         pid: u32,
         uid: Option<u32>,
-        process_path: &str,
+        opener: Opener,
         file_path: &str,
         now_ms: u64,
     ) {
         let entry = self.by_pid.entry(pid).or_default();
-        if !same_image(&entry.process_path, process_path) {
+        if !same_image(&entry.opener.process_path, &opener.process_path) {
             // Pid reused by another image (or the process exec'd): what the
             // old image read is not evidence about this one.
             *entry = PidOpens::default();
         }
-        if entry.process_path.is_empty() {
-            entry.process_path = process_path.to_string();
+        if entry.opener.process_path.is_empty()
+            || (is_bare_name(&entry.opener.process_path) && !is_bare_name(&opener.process_path))
+        {
+            entry.opener.process_path = opener.process_path;
+            entry.opener.image_source = opener.image_source;
+        }
+        if !opener.acted_for.is_empty() {
+            entry.opener.acted_for = opener.acted_for;
         }
         if uid.is_some() {
             entry.uid = uid;
@@ -143,13 +208,16 @@ impl OpenTable {
         });
     }
 
-    fn recent(&self, pid: u32, process_path: Option<&str>, now_ms: u64) -> Vec<String> {
-        let Some(opens) = self.by_pid.get(&pid) else {
-            return Vec::new();
-        };
+    fn recent_with_opener(
+        &self,
+        pid: u32,
+        process_path: Option<&str>,
+        now_ms: u64,
+    ) -> Option<(Vec<String>, Opener)> {
+        let opens = self.by_pid.get(&pid)?;
         if let Some(wanted) = process_path.filter(|p| !p.trim().is_empty()) {
-            if !same_image(&opens.process_path, wanted) {
-                return Vec::new();
+            if !same_image(&opens.opener.process_path, wanted) {
+                return None;
             }
         }
         let ttl_ms = credential_open_ttl_ms();
@@ -159,17 +227,32 @@ impl OpenTable {
             .filter(|(_, ts)| now_ms.saturating_sub(**ts) <= ttl_ms)
             .map(|(path, ts)| (path, *ts))
             .collect();
+        if fresh.is_empty() {
+            return None;
+        }
         fresh.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-        fresh.into_iter().map(|(path, _)| path.clone()).collect()
+        let paths = fresh.into_iter().map(|(path, _)| path.clone()).collect();
+        Some((paths, opens.opener.clone()))
     }
 }
 
 /// Unknown on either side is not a mismatch: a backend that could not
-/// resolve the image must not erase what it recorded.
+/// resolve the image must not erase what it recorded. A side known by its
+/// file name only (a Windows process whose image record had not been read)
+/// is compared by that name: read as another image, its opens were lost.
 fn same_image(a: &str, b: &str) -> bool {
     let a = normalize(a);
     let b = normalize(b);
-    a.is_empty() || b.is_empty() || a == b
+    if a.is_empty() || b.is_empty() || a == b {
+        return true;
+    }
+    let file_name = |path: &str| path.rsplit('/').next().unwrap_or(path).to_string();
+    (is_bare_name(&a) || is_bare_name(&b)) && file_name(&a) == file_name(&b)
+}
+
+/// An image known by its file name, without a directory.
+fn is_bare_name(image: &str) -> bool {
+    !image.is_empty() && !image.contains(['/', '\\'])
 }
 
 fn normalize(path: &str) -> String {
@@ -289,19 +372,22 @@ fn is_hot(hot_subpaths: &[String], lowercase_path: &str) -> bool {
 /// Record one open (called from the kernel-event backends; cheap, never
 /// blocks). Paths outside the cold set and the observer's own opens are
 /// ignored, so a backend that cannot filter in the kernel stays correct.
-pub fn record_open(pid: u32, uid: Option<u32>, process_path: &str, file_path: &str) {
+pub fn record_open(pid: u32, uid: Option<u32>, mut opener: Opener, file_path: &str) {
     if pid == 0 || pid == std::process::id() {
         return;
     }
-    if !OWN_IMAGE.is_empty() && normalize(process_path) == *OWN_IMAGE {
+    if !OWN_IMAGE.is_empty() && normalize(&opener.process_path) == *OWN_IMAGE {
         return;
     }
     if !is_cold_credential_path(file_path) {
         return;
     }
+    opener
+        .acted_for
+        .retain(|program| program.pid != pid && !program.process_path.is_empty());
     let now = now_ms();
     if TABLE
-        .try_with(|table| table.record(pid, uid, process_path, file_path, now))
+        .try_with(|table| table.record_opener(pid, uid, opener, file_path, now))
         .is_some()
     {
         RECORDED.fetch_add(1, Ordering::Relaxed);
@@ -316,12 +402,20 @@ pub fn record_open(pid: u32, uid: Option<u32>, process_path: &str, file_path: &s
 /// retried for `READ_RETRY_BUDGET`, then reads empty (fail-open, same as the
 /// process-event ring).
 pub fn recent_for_pid(pid: u32, process_path: Option<&str>) -> Vec<String> {
+    recent_with_opener(pid, process_path)
+        .map(|(paths, _)| paths)
+        .unwrap_or_default()
+}
+
+/// What [`recent_for_pid`] returns, with the program that made those opens as
+/// the sensor named it. `None` without a recent open.
+pub fn recent_with_opener(pid: u32, process_path: Option<&str>) -> Option<(Vec<String>, Opener)> {
     let now = now_ms();
     with_table_retrying(READ_RETRY_BUDGET, |table| {
         table.prune(now);
-        table.recent(pid, process_path, now)
+        table.recent_with_opener(pid, process_path, now)
     })
-    .unwrap_or_default()
+    .flatten()
 }
 
 /// `(recorded, dropped_locked)` since start.
@@ -342,10 +436,17 @@ pub fn clear_for_tests() {
 /// stand in for another process. Waits for a contended table: a record a
 /// test made must be there.
 pub fn record_open_for_tests(pid: u32, process_path: &str, file_path: &str) {
+    let opener = Opener::new(process_path, ImageSource::OpenEvent);
+    record_opener_for_tests(pid, opener, file_path);
+}
+
+/// Test-only: [`record_open_for_tests`] with what the sensor knows of the
+/// program.
+pub fn record_opener_for_tests(pid: u32, opener: Opener, file_path: &str) {
     if is_cold_credential_path(file_path) {
         let now = now_ms();
         with_table_retrying(TEST_RETRY_BUDGET, |table| {
-            table.record(pid, None, process_path, file_path, now)
+            table.record_opener(pid, None, opener.clone(), file_path, now)
         })
         .expect("credential-open table held past the test budget");
     }
@@ -628,6 +729,7 @@ fn directories_below(root: PathBuf) -> Vec<PathBuf> {
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
 mod linux {
     use super::*;
+    use crate::linux_process::{BootTicks, ProcessRef};
     use nix::sys::fanotify::{EventFFlags, Fanotify, InitFlags, MarkFlags, MaskFlags};
     use nix::sys::inotify::{AddWatchFlags, InitFlags as InotifyInitFlags, Inotify};
     use once_cell::sync::OnceCell;
@@ -867,6 +969,67 @@ mod linux {
             .and_then(|uid| uid.parse().ok())
     }
 
+    /// The user and the program of the process behind an open, as far as
+    /// they could be told: the process that holds `pid` when it had started
+    /// by `read_at`, when the open's batch had been read, else the sensor's
+    /// record of one that had and has ended. A process that started later
+    /// made no open of the batch.
+    fn opening_process(pid: u32, read_at: Option<BootTicks>) -> (Option<u32>, Opener) {
+        let Some(read_at) = read_at else {
+            return Default::default();
+        };
+        ProcessRef::holding_at(pid, read_at)
+            .and_then(|process| {
+                process.read(|pid| {
+                    let path = crate::linux_process::exe_path(pid).unwrap_or_default();
+                    let mut opener = Opener::new(path, ImageSource::LiveProcess);
+                    opener.acted_for = parent_of(process).into_iter().collect();
+                    Some((proc_uid(pid), opener))
+                })
+            })
+            .or_else(|| ended_process(pid, read_at))
+            .unwrap_or_default()
+    }
+
+    /// The parent of a live process: its image now, else the one on record.
+    fn parent_of(process: ProcessRef) -> Option<ActedFor> {
+        let (pid, parent) = process.parent()?;
+        let parent = parent?;
+        let (process_path, image_source) = match parent.image_path() {
+            Some(path) => (path, ImageSource::LiveProcess),
+            None => (parent.recorded_image()?, ImageSource::ProcessRecord),
+        };
+        Some(ActedFor {
+            pid,
+            process_path,
+            reason: ActedForReason::Parent,
+            image_source,
+        })
+    }
+
+    /// A process that has ended, from the record of its start, which names
+    /// its parent too. The records hold the machine's pids and times: in a
+    /// namespace of its own this process is given others.
+    fn ended_process(pid: u32, read_at: BootTicks) -> Option<(Option<u32>, Opener)> {
+        if !crate::linux_process::in_initial_namespaces() {
+            return None;
+        }
+        let record = crate::process_events::record_started_by(pid, read_at.unix_ms()?)?;
+        let mut opener = Opener::new(record.process_path, ImageSource::ProcessRecord);
+        opener.acted_for = record
+            .ppid
+            .zip(record.parent_process_path)
+            .map(|(pid, process_path)| ActedFor {
+                pid,
+                process_path,
+                reason: ActedForReason::Parent,
+                image_source: ImageSource::ProcessRecord,
+            })
+            .into_iter()
+            .collect();
+        Some((record.uid, opener))
+    }
+
     fn reader_loop(watcher: Arc<Watcher>) {
         loop {
             let events = match watcher.fan.read_events() {
@@ -877,6 +1040,8 @@ mod linux {
                     return;
                 }
             };
+            // Every open of this batch was made by now.
+            let read_at = BootTicks::now();
             for event in events {
                 let Some(fd) = event.fd() else {
                     continue;
@@ -890,10 +1055,12 @@ mod linux {
                 else {
                     continue;
                 };
-                let process_path = std::fs::read_link(format!("/proc/{pid}/exe"))
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                record_open(pid, proc_uid(pid), &process_path, &path.to_string_lossy());
+                // A mark on the home reports every dotfile of it.
+                let path = path.to_string_lossy();
+                if is_cold_credential_path(&path) {
+                    let (uid, opener) = opening_process(pid, read_at);
+                    record_open(pid, uid, opener, &path);
+                }
             }
         }
     }
@@ -902,6 +1069,52 @@ mod linux {
     mod live_tests {
         use super::*;
         use std::time::Instant;
+
+        /// A process that had started by the read of the batch is the opener,
+        /// with the program that started it; one that started later is not,
+        /// and nothing is said of it.
+        #[test]
+        fn the_opener_had_started_by_the_read_of_its_batch() {
+            let before = BootTicks::now();
+            std::thread::sleep(Duration::from_millis(30));
+            let mut child = std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .expect("sleep starts");
+            let pid = child.id();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while crate::linux_process::arguments_of(pid)
+                .first()
+                .map(String::as_str)
+                != Some("sleep")
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let image = crate::linux_process::exe_path(pid);
+            let (uid, opener) = opening_process(pid, BootTicks::now());
+            let later = opening_process(pid, before);
+            let unread = opening_process(pid, None);
+            child.kill().unwrap();
+            child.wait().unwrap();
+            assert_eq!(uid, Some(nix::unistd::getuid().as_raw()));
+            assert_eq!(Some(opener.process_path), image);
+            assert_eq!(opener.image_source, Some(ImageSource::LiveProcess));
+            assert_eq!(
+                opener.acted_for,
+                [ActedFor {
+                    pid: std::process::id(),
+                    process_path: std::env::current_exe()
+                        .unwrap()
+                        .to_string_lossy()
+                        .to_string(),
+                    reason: ActedForReason::Parent,
+                    image_source: ImageSource::LiveProcess,
+                }]
+            );
+            assert_eq!(later, Default::default());
+            assert_eq!(unread, Default::default());
+        }
 
         /// The paths of the opens `watcher` reports within `timeout`
         /// (non-blocking descriptor: the test polls).
@@ -1047,6 +1260,23 @@ mod tests {
     }
 
     use super::*;
+
+    impl OpenTable {
+        fn record(&mut self, pid: u32, uid: Option<u32>, image: &str, file: &str, now_ms: u64) {
+            let opener = Opener::new(image, ImageSource::OpenEvent);
+            self.record_opener(pid, uid, opener, file, now_ms);
+        }
+
+        fn recent(&self, pid: u32, image: Option<&str>, now_ms: u64) -> Vec<String> {
+            self.recent_with_opener(pid, image, now_ms)
+                .map(|(paths, _)| paths)
+                .unwrap_or_default()
+        }
+    }
+
+    fn by(image: &str) -> Opener {
+        Opener::new(image, ImageSource::OpenEvent)
+    }
 
     const NODE: &str = "/opt/homebrew/bin/node";
     const KEY: &str = "/Users/u/.config/solana/id.json";
@@ -1217,6 +1447,64 @@ mod tests {
         );
     }
 
+    /// An image first known by its file name is the same program once its
+    /// path is known, and another one's file name is not.
+    #[test]
+    fn an_open_recorded_under_a_bare_name_is_found_under_the_path() {
+        let mut table = OpenTable::default();
+        let path = r"C:\Program Files\Tool\cat.exe";
+        table.record(7, None, "cat.exe", KEY, 1_000);
+        assert_eq!(table.recent(7, Some(path), 1_001), vec![KEY]);
+        assert!(table.recent(7, Some(r"C:\Tool\dog.exe"), 1_001).is_empty());
+        // The path replaces the name, and the opens stay.
+        table.record(7, None, path, "/Users/u/.ssh/id_ed25519", 1_002);
+        assert_eq!(table.by_pid[&7].opener.process_path, path);
+        assert_eq!(table.recent(7, Some(path), 1_003).len(), 2);
+        assert!(table
+            .recent(7, Some(r"C:\Users\u\cat.exe"), 1_003)
+            .is_empty());
+        // A later open under the name alone does not take the path away.
+        table.record(7, None, "cat.exe", KEY, 1_004);
+        assert_eq!(table.by_pid[&7].opener.process_path, path);
+    }
+
+    /// The opens of a process come with the program that made them, what it
+    /// acted for, and where each name is from; a later open by another image
+    /// of the pid takes none of it over.
+    #[test]
+    fn an_open_says_who_made_it_for_whom_and_how_each_is_known() {
+        const CAT: &str = "/bin/cat";
+        let acted_for = |pid, path: &str, reason| ActedFor {
+            pid,
+            process_path: path.to_string(),
+            reason,
+            image_source: ImageSource::ProcessRecord,
+        };
+        let shell = acted_for(690, "/bin/zsh", ActedForReason::Parent);
+        let terminal = acted_for(
+            400,
+            "/Applications/Terminal.app/Contents/MacOS/Terminal",
+            ActedForReason::Responsible,
+        );
+        let mut table = OpenTable::default();
+        let mut opener = by(CAT);
+        opener.acted_for = vec![terminal.clone(), shell.clone()];
+        table.record_opener(700, Some(501), opener.clone(), KEY, 1);
+        assert_eq!(
+            table.recent_with_opener(700, Some(CAT), 2),
+            Some((vec![KEY.to_string()], opener.clone()))
+        );
+        // An open the sensor could not name takes no name away.
+        table.record_opener(700, None, Opener::default(), KEY, 3);
+        assert_eq!(table.recent_with_opener(700, None, 4).unwrap().1, opener);
+        // The pid on another image: what was known of the first is gone.
+        table.record(700, None, "/usr/bin/curl", KEY, 5);
+        let (_, curl) = table.recent_with_opener(700, None, 6).unwrap();
+        assert_eq!(curl, by("/usr/bin/curl"));
+        // No path, no source.
+        assert_eq!(Opener::new("", ImageSource::LiveProcess), Opener::default());
+    }
+
     /// A holder that keeps the table (as a preempted holder does on a loaded
     /// host) delays the test recorder and the retrying readers; neither
     /// loses the read. `record_open`, called from kernel callbacks, still
@@ -1251,7 +1539,7 @@ mod tests {
 
         let holder = hold(Duration::from_millis(50));
         let dropped_before = counters().1;
-        record_open(pid, None, NODE, "/Users/u/.ssh/id_ed25519");
+        record_open(pid, None, by(NODE), "/Users/u/.ssh/id_ed25519");
         holder.join().unwrap();
         assert!(counters().1 > dropped_before, "kernel records never wait");
         assert_eq!(recent_for_pid(pid, Some(NODE)), vec![KEY]);
@@ -1261,12 +1549,12 @@ mod tests {
     #[serial_test::serial(credential_opens_table)]
     fn the_observer_never_records_its_own_opens() {
         clear_for_tests();
-        record_open(std::process::id(), None, NODE, KEY);
+        record_open(std::process::id(), None, by(NODE), KEY);
         let own = std::env::current_exe()
             .unwrap()
             .to_string_lossy()
             .to_string();
-        record_open(4_242_001, None, &own, KEY);
+        record_open(4_242_001, None, by(&own), KEY);
         assert!(recent_for_pid(std::process::id(), None).is_empty());
         assert!(recent_for_pid(4_242_001, None).is_empty());
     }

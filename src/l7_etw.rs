@@ -115,6 +115,31 @@ pub fn task_access_mode_for_desired_access(desired_access: u32) -> Option<u32> {
     None
 }
 
+/// Whether an `OpenProcess` mask that [`task_access_mode_for_desired_access`]
+/// does not grade asks for memory rights in generic spelling only
+/// (`GENERIC_ALL`, `GENERIC_READ`, `GENERIC_WRITE`, `MAXIMUM_ALLOWED`). Such
+/// an open is not forwarded; it is counted
+/// ([`generic_opens_not_graded`]), so its absence from the stream reads as
+/// not measured. `GENERIC_EXECUTE` maps onto no memory right.
+#[cfg(any(all(target_os = "windows", feature = "etw"), test))]
+fn asks_in_generic_rights_only(desired_access: u32) -> bool {
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const GENERIC_ALL: u32 = 0x1000_0000;
+    const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+    task_access_mode_for_desired_access(desired_access).is_none()
+        && desired_access & (GENERIC_READ | GENERIC_WRITE | GENERIC_ALL | MAXIMUM_ALLOWED) != 0
+}
+
+/// Whether a loss the kernel session reported at `last_loss_ms` (0: none)
+/// can have taken operations around `at_ms`: the report arrives with or after
+/// what it stands for, so a loss reported from a second before `at_ms` on (the
+/// window a closer is looked for in) can.
+#[cfg(any(all(target_os = "windows", feature = "etw"), test))]
+fn loss_can_cover(last_loss_ms: u64, at_ms: u64) -> bool {
+    last_loss_ms != 0 && last_loss_ms.saturating_add(1_000) >= at_ms
+}
+
 /// Whether a file event at `event_at` happened before the process now holding
 /// its pid in the process table started (`process_started_at`); both are
 /// FILETIMEs. Then the pid belonged to an earlier process at the time, and
@@ -127,6 +152,18 @@ pub fn file_event_predates_process(event_at: Option<i64>, process_started_at: Op
     matches!(
         (event_at, process_started_at),
         (Some(event_at), Some(started_at)) if event_at < started_at
+    )
+}
+
+/// Whether the process-table row of a parent pid can be the parent of a
+/// process started at `child_started_at`: a row that started later is of a
+/// process the pid was handed to after the parent exited. Both are
+/// FILETIMEs; `true` when either is unknown, the row being the pid's only
+/// candidate.
+pub fn row_can_be_parent(parent_started_at: Option<i64>, child_started_at: Option<i64>) -> bool {
+    !matches!(
+        (parent_started_at, child_started_at),
+        (Some(parent), Some(child)) if parent > child
     )
 }
 
@@ -215,6 +252,151 @@ pub fn implausible_counter_elapsed_ms(
     (!plausible).then(|| i64::try_from(elapsed_ms).unwrap_or(i64::MAX))
 }
 
+/// Where one of this process's two Windows trace sessions stands
+/// ([`session_states`]): why a sensor that delivered, or never did, delivers
+/// nothing now.
+///
+/// Serialized by name ([`EtwSessionState::as_str`]) and read by name, so that
+/// a state a newer process sends (the helper's, through the coverage
+/// snapshot) reads as [`EtwSessionState::Unknown`] and never fails the record
+/// it arrives in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EtwSessionState {
+    /// Not open: still starting, or its start was refused (it needs
+    /// Administrator rights).
+    NotOpen,
+    /// Open, its events read.
+    Running,
+    /// It ended because this process shut its sessions down ([`shutdown`]).
+    EndedHere,
+    /// It was open and ended, and this process did not end it. Nothing opens
+    /// it again in this process: what it fed is not measured from then until
+    /// the process restarts.
+    EndedElsewhere,
+    /// A state a newer process sent. Says nothing either way.
+    Unknown,
+}
+
+const ETW_SESSION_STATE_NAMES: &[(EtwSessionState, &str)] = &[
+    (EtwSessionState::NotOpen, "not_open"),
+    (EtwSessionState::Running, "running"),
+    (EtwSessionState::EndedHere, "ended_here"),
+    (EtwSessionState::EndedElsewhere, "ended_elsewhere"),
+    (EtwSessionState::Unknown, "unknown"),
+];
+
+impl EtwSessionState {
+    /// Stable name, for the coverage snapshot and logs.
+    pub fn as_str(self) -> &'static str {
+        ETW_SESSION_STATE_NAMES
+            .iter()
+            .find(|(state, _)| *state == self)
+            .map_or("unknown", |(_, name)| name)
+    }
+
+    /// The state a name stands for; [`EtwSessionState::Unknown`] for a name
+    /// this build does not know.
+    pub fn from_name(name: &str) -> Self {
+        ETW_SESSION_STATE_NAMES
+            .iter()
+            .find(|(_, known)| *known == name)
+            .map_or(EtwSessionState::Unknown, |(state, _)| *state)
+    }
+}
+
+impl serde::Serialize for EtwSessionState {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for EtwSessionState {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        Ok(EtwSessionState::from_name(&name))
+    }
+}
+
+/// The two trace sessions of this process, which open and end separately.
+/// Only a state's name is tolerant, as for the macOS clients
+/// (`crate::l7_es::EsClientStates`): both fields stay for good.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EtwSessionStates {
+    /// The kernel session: starts and ends of programs, connections, and the
+    /// file operations the file monitor names a writer from.
+    pub kernel: EtwSessionState,
+    /// The audit session: opens of one process by another (task access).
+    pub process_opens: EtwSessionState,
+}
+
+/// What a session's thread keeps of its [`EtwSessionState`]. Platform-neutral
+/// so its rules are tested on every host.
+#[cfg_attr(not(all(target_os = "windows", feature = "etw")), allow(dead_code))]
+struct SessionStateCell(std::sync::atomic::AtomicU8);
+
+#[cfg_attr(not(all(target_os = "windows", feature = "etw")), allow(dead_code))]
+impl SessionStateCell {
+    const NOT_OPEN: u8 = 0;
+    const RUNNING: u8 = 1;
+    const ENDED_HERE: u8 = 2;
+    const ENDED_ELSEWHERE: u8 = 3;
+
+    const fn new() -> Self {
+        Self(std::sync::atomic::AtomicU8::new(Self::NOT_OPEN))
+    }
+
+    /// The session is open and its events are read, for the first time or
+    /// again.
+    fn opened(&self) {
+        self.0
+            .store(Self::RUNNING, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Reading an open session's events returned: the session ended.
+    /// `shut_down`: this process had shut its sessions down by then. Returns
+    /// whether it ended without this process.
+    fn ended(&self, shut_down: bool) -> bool {
+        let code = if shut_down {
+            Self::ENDED_HERE
+        } else {
+            Self::ENDED_ELSEWHERE
+        };
+        self.0.store(code, std::sync::atomic::Ordering::Release);
+        !shut_down
+    }
+
+    fn state(&self) -> EtwSessionState {
+        match self.0.load(std::sync::atomic::Ordering::Acquire) {
+            Self::RUNNING => EtwSessionState::Running,
+            Self::ENDED_HERE => EtwSessionState::EndedHere,
+            Self::ENDED_ELSEWHERE => EtwSessionState::EndedElsewhere,
+            _ => EtwSessionState::NotOpen,
+        }
+    }
+}
+
+/// `ERROR_SUCCESS` and `ERROR_WMI_INSTANCE_NOT_FOUND`, the two answers of
+/// `ProcessTrace` that say its session is gone. Checked against the `windows`
+/// crate where it is built.
+#[cfg_attr(not(all(target_os = "windows", feature = "etw")), allow(dead_code))]
+const TRACE_ENDED: u32 = 0;
+#[cfg_attr(not(all(target_os = "windows", feature = "etw")), allow(dead_code))]
+const TRACE_SESSION_NOT_FOUND: u32 = 4201;
+
+/// Whether this process still has to close its session once `ProcessTrace`
+/// returned `status`. A handle names a session only while that session is
+/// open, so one that has ended is not stopped by its handle again:
+///
+/// - `closed_here`: `shutdown` already closed it;
+/// - `status` says that it ended, or that it is no longer there.
+///
+/// With any other status reading its events failed and it may still be open.
+/// Platform-neutral so its rules are tested on every host.
+#[cfg_attr(not(all(target_os = "windows", feature = "etw")), allow(dead_code))]
+fn session_left_to_close(status: u32, closed_here: bool) -> bool {
+    !closed_here && !matches!(status, TRACE_ENDED | TRACE_SESSION_NOT_FOUND)
+}
+
 #[cfg(all(target_os = "windows", feature = "etw"))]
 mod win {
     use super::*;
@@ -248,6 +430,14 @@ mod win {
         is_kept_image, operation_image, runs_since_start, PidHolder, PidLives,
     };
     use crate::process_events as proc_events;
+
+    const _: () = {
+        assert!(super::TRACE_ENDED == windows::Win32::Foundation::ERROR_SUCCESS.0);
+        assert!(
+            super::TRACE_SESSION_NOT_FOUND
+                == windows::Win32::Foundation::ERROR_WMI_INSTANCE_NOT_FOUND.0
+        );
+    };
 
     const KERNEL_LOGGER_NAME: &str = "NT Kernel Logger";
 
@@ -299,6 +489,11 @@ mod win {
     const RT_LOST_EVENT_GUID: GUID = GUID::from_u128(0x6a399ae0_4bc6_4de9_870b_3657f8947e7e);
     /// Lost-event reports the kernel session delivered.
     static LOST_EVENT_REPORTS: AtomicU64 = AtomicU64::new(0);
+    /// When the last of them was received (Unix milliseconds); 0 before one.
+    static LAST_LOST_EVENT_REPORT_MS: AtomicU64 = AtomicU64::new(0);
+    /// Process opens left out of the stream because they ask in generic
+    /// rights only (`super::asks_in_generic_rights_only`).
+    static GENERIC_OPENS_NOT_GRADED: AtomicU64 = AtomicU64::new(0);
     /// Events whose counter reading converted implausibly far from the
     /// present clock (`super::implausible_counter_elapsed_ms`).
     static CLOCK_CONVERSION_ANOMALIES: AtomicU64 = AtomicU64::new(0);
@@ -709,15 +904,21 @@ mod win {
         ) {
             use sysinfo::{Pid, ProcessRefreshKind, RefreshKind, System, Users};
             let started = std::time::Instant::now();
-            let mut system = System::new_with_specifics(
+            let mut system = match System::new_with_specifics(
                 RefreshKind::nothing()
                     .with_processes(ProcessRefreshKind::everything().without_cpu()),
-            );
+            ) {
+                Ok(system) => system,
+                Err(error) => {
+                    warn!("ETW process_table not primed: {error}");
+                    return;
+                }
+            };
             system.refresh_specifics(
                 RefreshKind::nothing()
                     .with_processes(ProcessRefreshKind::everything().without_cpu()),
             );
-            let users = Users::new_with_refreshed_list();
+            let users = Users::new_with_refreshed_list().ok();
 
             let mut primed = 0u64;
             for (pid, proc_) in system.processes() {
@@ -730,7 +931,7 @@ mod win {
                 let ppid = proc_.parent().map(Pid::as_u32).unwrap_or(0);
                 let username = proc_
                     .user_id()
-                    .and_then(|uid| users.get_user_by_id(uid))
+                    .and_then(|uid| users.as_ref()?.get_user_by_id(uid))
                     .map(|u| u.name().to_string())
                     .unwrap_or_default();
                 let session_id = proc_.session_id().map(Pid::as_u32).unwrap_or(0);
@@ -786,12 +987,13 @@ mod win {
                 let stop_props = &mut *(stop_buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES);
                 stop_props.Wnode.BufferSize = buf_size as u32;
                 stop_props.LoggerNameOffset = std::mem::size_of::<EVENT_TRACE_PROPERTIES>() as u32;
-                let _ = ControlTraceW(
+                let replaced = ControlTraceW(
                     CONTROLTRACE_HANDLE::default(),
                     PCWSTR(name_wide.as_ptr()),
                     stop_props,
                     EVENT_TRACE_CONTROL_STOP,
                 );
+                note_session_replaced("audit-api-calls", replaced.is_ok());
 
                 let mut trace_buf = vec![0u8; buf_size];
                 let props = &mut *(trace_buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES);
@@ -876,20 +1078,24 @@ mod win {
                     return;
                 }
                 note_session_clock("audit", logfile.LogfileHeader.ReservedFlags);
+                AUDIT_STATE.opened();
                 info!("ETW audit-api-calls session open (PsOpenProcess task-access stream)");
                 let handles = [trace_handle];
-                let _ = ProcessTrace(&handles, None, None);
+                let status = ProcessTrace(&handles, None, None).0;
                 // The session ended (`shutdown`, or another controller stopped
-                // it): it is no longer ours to stop.
-                AUDIT_SESSION.ended();
+                // it) and is no longer ours to stop, or reading it failed.
+                let closed_here = !AUDIT_SESSION.ended();
+                note_session_ended("audit-api-calls", &AUDIT_STATE);
                 let _ = CloseTrace(trace_handle);
-                let _ = ControlTraceW(
-                    session_handle,
-                    PCWSTR::null(),
-                    props,
-                    EVENT_TRACE_CONTROL_STOP,
-                );
-                debug!("ETW audit-api-calls session ended");
+                if super::session_left_to_close(status, closed_here) {
+                    debug!("ETW audit-api-calls: reading the session returned {status}");
+                    let _ = ControlTraceW(
+                        session_handle,
+                        PCWSTR::null(),
+                        props,
+                        EVENT_TRACE_CONTROL_STOP,
+                    );
+                }
             }
         }
 
@@ -948,12 +1154,13 @@ mod win {
                 stop_props.Wnode.Guid = SYSTEM_TRACE_CONTROL_GUID;
                 stop_props.LoggerNameOffset = std::mem::size_of::<EVENT_TRACE_PROPERTIES>() as u32;
 
-                let _ = ControlTraceW(
+                let replaced = ControlTraceW(
                     CONTROLTRACE_HANDLE::default(),
                     PCWSTR(logger_name_wide.as_ptr()),
                     stop_props,
                     EVENT_TRACE_CONTROL_STOP,
                 );
+                note_session_replaced("kernel trace", replaced.is_ok());
 
                 // Allocate buffer for the new trace session
                 let mut trace_buf = vec![0u8; buf_size];
@@ -1083,30 +1290,34 @@ mod win {
                 KERNEL_SESSION_CLOCK.store(logfile.LogfileHeader.ReservedFlags, Ordering::Relaxed);
                 note_session_clock("kernel", logfile.LogfileHeader.ReservedFlags);
                 available.store(true, Ordering::Release);
+                KERNEL_STATE.opened();
                 outcome.report(true);
                 info!("ETW trace session open and consuming events");
 
                 // ProcessTrace blocks until the session is stopped or an error occurs
                 let handles = [trace_handle];
-                let _ = ProcessTrace(&handles, None, None);
+                let status = ProcessTrace(&handles, None, None).0;
                 // The session ended (`shutdown`, or another controller stopped
-                // it): it is no longer ours to stop, and nothing is feeding
-                // the tables any more.
+                // it) and is no longer ours to stop, or reading it failed;
+                // nothing is feeding the tables any more.
                 push_all(START_HOLD.with(|hold| hold.borrow_mut().drain()));
-                KERNEL_SESSION.ended();
+                let closed_here = !KERNEL_SESSION.ended();
                 available.store(false, Ordering::Release);
-                info!("ETW kernel trace session ended");
+                note_session_ended("kernel trace", &KERNEL_STATE);
                 // Recorded as lost events: the store files are complete
                 // from the next session's delivery.
                 crate::store_writers::note_lost(crate::store_writers::now_ms());
 
                 let _ = CloseTrace(trace_handle);
-                let _ = ControlTraceW(
-                    session_handle,
-                    PCWSTR::null(),
-                    props,
-                    EVENT_TRACE_CONTROL_STOP,
-                );
+                if super::session_left_to_close(status, closed_here) {
+                    debug!("ETW kernel trace: reading the session returned {status}");
+                    let _ = ControlTraceW(
+                        session_handle,
+                        PCWSTR::null(),
+                        props,
+                        EVENT_TRACE_CONTROL_STOP,
+                    );
+                }
             }
         }
 
@@ -1155,10 +1366,15 @@ mod win {
                 }
                 if base_l7.parent_process_name.is_empty() {
                     base_l7.parent_pid = Some(info.ppid);
-                    if let Some(parent) = self.process_table.get(&info.ppid) {
+                    let holder = |pid: u32, child_started_at: Option<i64>| {
+                        self.process_table.get(&pid).filter(|row| {
+                            super::row_can_be_parent(row.started_at, child_started_at)
+                        })
+                    };
+                    if let Some(parent) = holder(info.ppid, info.started_at) {
                         base_l7.parent_process_name = parent.process_name.clone();
                         base_l7.parent_process_path = parent.process_path.clone();
-                        if let Some(gp) = self.process_table.get(&parent.ppid) {
+                        if let Some(gp) = holder(parent.ppid, parent.started_at) {
                             base_l7.grandparent_pid = Some(parent.ppid);
                             base_l7.grandparent_process_name = gp.process_name.clone();
                             base_l7.grandparent_process_path = gp.process_path.clone();
@@ -1719,6 +1935,15 @@ mod win {
             .map(str::to_string)
     }
 
+    /// The image path of the process that started at `started_ms` (Unix
+    /// milliseconds) under `pid`, as the session knows it by now.
+    pub fn image_of_process(pid: u32, started_ms: u64) -> Option<String> {
+        PID_LIVES
+            .get(&pid)?
+            .path_of_started_ms(started_ms)
+            .map(str::to_string)
+    }
+
     /// The requester of an open: the process table's entry (a live kernel
     /// query when the entry has no image), upgraded to the program image
     /// path of the same process when the entry has only a bare name.
@@ -1774,6 +1999,37 @@ mod win {
                     .filter(|path| crate::etw_process_payload::names_started_image(&bare, path))
             })
             .or(Some(bare))
+    }
+
+    /// The image the table has for the process that opens a credential file
+    /// at `at`, and the program that started it: of the row, so none when the
+    /// row's process started after the open, and from a row of the parent's
+    /// pid that is no younger. A start nobody read names no parent.
+    fn opener_in_table(
+        table: &DashMap<u32, EtwProcessInfo>,
+        pid: u32,
+        at: Option<i64>,
+    ) -> (String, Option<crate::credential_opens::ActedFor>) {
+        use crate::credential_opens::{ActedFor, ActedForReason, ImageSource};
+        // Copied out: the parent's row may be in the same shard.
+        let Some((path, ppid, started_at)) = table
+            .get(&pid)
+            .map(|row| (row.process_path.clone(), row.ppid, row.started_at))
+        else {
+            return Default::default();
+        };
+        let started_by = |by: Option<i64>, row: Option<i64>| matches!((by, row), (Some(by), Some(started)) if started <= by);
+        let parent = Some(ppid)
+            .filter(|ppid| *ppid != 0 && started_by(at, started_at))
+            .and_then(|ppid| table.get(&ppid))
+            .filter(|parent| started_by(started_at, parent.started_at))
+            .map(|parent| ActedFor {
+                pid: ppid,
+                process_path: parent.process_path.clone(),
+                reason: ActedForReason::Parent,
+                image_source: ImageSource::ProcessRecord,
+            });
+        (path, parent)
     }
 
     /// The requester's parent, named only when the process holding the
@@ -2093,6 +2349,9 @@ mod win {
         // `ptrace_may_access` kprobe this records the attempt, and a denied
         // open of a sensitive target is evidence in its own right.
         let Some(task_access_mode) = task_access_mode_for_desired_access(desired_access) else {
+            if super::asks_in_generic_rights_only(desired_access) {
+                GENERIC_OPENS_NOT_GRADED.fetch_add(1, Ordering::Relaxed);
+            }
             return;
         };
         let record = TaskAccessRecord {
@@ -2374,6 +2633,49 @@ mod win {
     }
 
     #[cfg(test)]
+    mod opener_tests {
+        use super::*;
+
+        fn row(pid: u32, ppid: u32, path: &str, started_at: Option<i64>) -> EtwProcessInfo {
+            EtwProcessInfo {
+                pid,
+                ppid,
+                process_name: String::new(),
+                process_path: path.to_string(),
+                username: String::new(),
+                session_id: 0,
+                exit_code: None,
+                started_at,
+            }
+        }
+
+        /// The reader of a credential file comes with the program that
+        /// started it, when both starts say so.
+        #[test]
+        fn a_reader_is_named_with_the_program_that_started_it() {
+            const SHELL: &str = r"C:\Windows\System32\cmd.exe";
+            const TOOL: &str = r"C:\Tools\cat.exe";
+            let table = DashMap::new();
+            table.insert(40, row(40, 4, SHELL, Some(1_000)));
+            table.insert(70, row(70, 40, TOOL, Some(2_000)));
+            let parent_at = |at| opener_in_table(&table, 70, at).1;
+            let parent = parent_at(Some(3_000)).expect("the shell");
+            assert_eq!((parent.pid, parent.process_path.as_str()), (40, SHELL));
+            assert_eq!(opener_in_table(&table, 70, None).0, TOOL);
+            // The row is of a process that started after the open.
+            assert!(parent_at(Some(1_999)).is_none());
+            assert!(parent_at(None).is_none());
+            // The parent's pid went to a later process, or nobody read its
+            // start.
+            table.insert(40, row(40, 4, SHELL, Some(2_001)));
+            assert!(parent_at(Some(3_000)).is_none());
+            table.insert(40, row(40, 4, SHELL, None));
+            assert!(parent_at(Some(3_000)).is_none());
+            assert_eq!(opener_in_table(&table, 71, Some(3_000)), Default::default());
+        }
+    }
+
+    #[cfg(test)]
     mod os_shipped_tests {
         use super::is_os_shipped_windows_image;
 
@@ -2503,13 +2805,23 @@ mod win {
             // The session dropped events before this consumer read them:
             // the store-writer record is told, so its readers know its rows
             // are complete from now only.
+            let now_ms = crate::store_writers::now_ms();
             LOST_EVENT_REPORTS.fetch_add(1, Ordering::Relaxed);
-            crate::store_writers::note_lost(crate::store_writers::now_ms());
+            LAST_LOST_EVENT_REPORT_MS.store(now_ms, Ordering::Relaxed);
+            crate::store_writers::note_lost(now_ms);
         }
     }
 
     pub fn lost_event_reports() -> u64 {
         LOST_EVENT_REPORTS.load(Ordering::Relaxed)
+    }
+
+    pub fn may_have_lost_events_at(at_ms: u64) -> bool {
+        super::loss_can_cover(LAST_LOST_EVENT_REPORT_MS.load(Ordering::Relaxed), at_ms)
+    }
+
+    pub fn generic_opens_not_graded() -> u64 {
+        GENERIC_OPENS_NOT_GRADED.load(Ordering::Relaxed)
     }
 
     pub fn clock_conversion_anomalies() -> u64 {
@@ -3477,17 +3789,30 @@ mod win {
                     && path.to_ascii_lowercase().contains(profile_marker)
                     && crate::credential_opens::is_cold_credential_path(&path)
                 {
-                    let process_path = THREAD_PROCESS_TABLE
+                    let (known, acted_for) = THREAD_PROCESS_TABLE
                         .with(|pt| {
                             pt.borrow()
                                 .as_ref()
-                                .and_then(|t| t.get(&pid).map(|info| info.process_path.clone()))
+                                .map(|table| opener_in_table(table, pid, at))
                         })
                         .unwrap_or_default();
+                    // The process that held the pid at the open, where the
+                    // session's own events say it: the table can hold a
+                    // later one, or have no path yet.
+                    let holder = at
+                        .and_then(|at| u64::try_from(at).ok())
+                        .and_then(|at| PID_LIVES.get(&pid).map(|lives| lives.holder_at(at)))
+                        .unwrap_or(PidHolder::Unrecorded);
+                    let (_, process_path) = operation_image(holder, pid, "", &known);
+                    let mut opener = crate::credential_opens::Opener::new(
+                        process_path,
+                        crate::credential_opens::ImageSource::ProcessRecord,
+                    );
+                    opener.acted_for = acted_for.into_iter().collect();
                     crate::credential_opens::record_open(
                         pid,
                         None,
-                        &process_path,
+                        opener,
                         &crate::win_path_normalize::nt_device_to_drive(&path),
                     );
                 }
@@ -3997,6 +4322,39 @@ mod win {
     static SHUTDOWN: AtomicBool = AtomicBool::new(false);
     static KERNEL_SESSION: SessionControl = SessionControl::new();
     static AUDIT_SESSION: SessionControl = SessionControl::new();
+    static KERNEL_STATE: super::SessionStateCell = super::SessionStateCell::new();
+    static AUDIT_STATE: super::SessionStateCell = super::SessionStateCell::new();
+
+    /// The states of the sessions, without asking for them: `None` before
+    /// something did (the capture or the file monitor).
+    pub fn session_states() -> Option<super::EtwSessionStates> {
+        INSTANCE.get().map(|_| super::EtwSessionStates {
+            kernel: KERNEL_STATE.state(),
+            process_opens: AUDIT_STATE.state(),
+        })
+    }
+
+    /// A session of the same name was open when this process opened its own
+    /// in its place: another program's, or the one of an EDAMAME process that
+    /// ended without closing it.
+    fn note_session_replaced(session: &str, replaced: bool) {
+        if replaced {
+            info!("ETW: a {session} session was already open; this process opens its own instead");
+        }
+    }
+
+    /// An open session's events stopped coming: whether this process ended it
+    /// is kept for [`session_states`], whose reader says what it means.
+    fn note_session_ended(session: &str, state: &super::SessionStateCell) {
+        if state.ended(SHUTDOWN.load(Ordering::SeqCst)) {
+            info!(
+                "ETW {session} session ended, and not by this process: what it delivered is not \
+                 measured until this process restarts"
+            );
+        } else {
+            info!("ETW {session} session ended");
+        }
+    }
 
     /// One trace session this process started. ETW sessions are kernel
     /// objects that outlive the process that started them: a real-time
@@ -4031,8 +4389,10 @@ mod win {
             !SHUTDOWN.load(Ordering::SeqCst)
         }
 
-        fn ended(&self) {
-            self.live.store(false, Ordering::SeqCst);
+        /// The session is no longer ours to stop from `shutdown`. `false`
+        /// when `shutdown` had taken it already, and so closed it.
+        fn ended(&self) -> bool {
+            self.live.swap(false, Ordering::SeqCst)
         }
 
         /// Stop the session if this process still runs it. Returns whether a
@@ -4210,6 +4570,22 @@ mod win {
         0
     }
 
+    pub fn session_states() -> Option<super::EtwSessionStates> {
+        None
+    }
+
+    pub fn image_of_process(_pid: u32, _started_ms: u64) -> Option<String> {
+        None
+    }
+
+    pub fn may_have_lost_events_at(_at_ms: u64) -> bool {
+        false
+    }
+
+    pub fn generic_opens_not_graded() -> u64 {
+        0
+    }
+
     pub fn clock_conversion_anomalies() -> u64 {
         0
     }
@@ -4230,6 +4606,44 @@ pub use win::EtwProcessInfo;
 /// this on its shutdown path. Idempotent and final for the process.
 pub fn shutdown() {
     win::shutdown();
+}
+
+/// The states of this process's trace sessions, read from two atomics: cheap
+/// enough for any cadence, and never what opens them (unlike
+/// [`is_available`]). `None` where no session exists: another platform, a
+/// build without `etw`, or before anything asked for them (the capture or the
+/// file monitor opens them).
+pub fn session_states() -> Option<EtwSessionStates> {
+    if let Some(states) = TEST_SESSION_STATES.with(std::cell::Cell::get) {
+        return Some(states);
+    }
+    win::session_states()
+}
+
+// A test's own session states, read before the sessions'
+// (`session_states_for_tests`), as `crate::l7_es::client_states_for_tests`:
+// per thread, compiled in every build and on every platform.
+thread_local! {
+    static TEST_SESSION_STATES: std::cell::Cell<Option<EtwSessionStates>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Test hook: until the guard drops, [`session_states`] on this thread reads
+/// `states`, on every platform, instead of the sessions' own.
+pub fn session_states_for_tests(states: EtwSessionStates) -> SessionStatesGuard {
+    TEST_SESSION_STATES.with(|cell| cell.set(Some(states)));
+    SessionStatesGuard(std::marker::PhantomData)
+}
+
+/// Ends this thread's session states (`session_states_for_tests`). Not
+/// `Send`: dropped on another thread, it would clear that thread's states and
+/// leave the setter's.
+pub struct SessionStatesGuard(std::marker::PhantomData<*const ()>);
+
+impl Drop for SessionStatesGuard {
+    fn drop(&mut self) {
+        TEST_SESSION_STATES.with(|cell| cell.set(None));
+    }
 }
 
 pub fn get_l7_for_session(session: &Session) -> Option<SessionL7> {
@@ -4448,6 +4862,29 @@ pub fn lost_event_reports() -> u64 {
     win::lost_event_reports()
 }
 
+/// The image path of the process that started at `started_ms` (Unix
+/// milliseconds) under `pid`, as the kernel session's process and image
+/// events give it by now. `None` without a session, or for a process whose
+/// image was not read.
+pub fn image_of_process(pid: u32, started_ms: u64) -> Option<String> {
+    win::image_of_process(pid, started_ms)
+}
+
+/// Whether the kernel session may have lost operations around `at_ms`: it
+/// reported a loss from a second before it on. What the tables do not hold
+/// then was not measured. False without a session.
+pub fn may_have_lost_events_at(at_ms: u64) -> bool {
+    win::may_have_lost_events_at(at_ms)
+}
+
+/// Process opens the task-access stream left out since the process started
+/// because they ask in generic rights only (`GENERIC_ALL`, `GENERIC_READ`,
+/// `GENERIC_WRITE`, `MAXIMUM_ALLOWED`): not graded, so not measured. 0
+/// without a session.
+pub fn generic_opens_not_graded() -> u64 {
+    win::generic_opens_not_graded()
+}
+
 /// Events whose counter reading converted implausibly far from the present
 /// clock since the process started ([`implausible_counter_elapsed_ms`]): the
 /// counter the session stamps with and the one read at delivery do not share
@@ -4465,6 +4902,90 @@ pub fn kernel_session_clock() -> Option<u32> {
 
 pub fn file_event_stats() -> u64 {
     win::global().file_event_stats()
+}
+
+#[cfg(test)]
+mod session_state_tests {
+    use super::*;
+
+    #[test]
+    fn a_session_this_process_did_not_end_is_told_from_one_it_shut_down() {
+        let session = SessionStateCell::new();
+        assert_eq!(session.state(), EtwSessionState::NotOpen);
+        session.opened();
+        assert_eq!(session.state(), EtwSessionState::Running);
+        assert!(session.ended(false), "nothing here ended it");
+        assert_eq!(session.state(), EtwSessionState::EndedElsewhere);
+
+        let shut_down = SessionStateCell::new();
+        shut_down.opened();
+        assert!(!shut_down.ended(true));
+        assert_eq!(shut_down.state(), EtwSessionState::EndedHere);
+    }
+
+    #[test]
+    fn a_session_that_ended_is_not_stopped_again() {
+        // `shutdown` closed it, whatever the reading returned.
+        for status in [TRACE_ENDED, TRACE_SESSION_NOT_FOUND, 1223, 5] {
+            assert!(!session_left_to_close(status, true), "{status}");
+        }
+        // It ended without this process, or is no longer there.
+        assert!(!session_left_to_close(TRACE_ENDED, false));
+        assert!(!session_left_to_close(TRACE_SESSION_NOT_FOUND, false));
+        // Reading it failed (ERROR_CANCELLED, ERROR_ACCESS_DENIED,
+        // ERROR_NOACCESS): it may still be open, and nobody else closes it.
+        for status in [1223, 5, 998] {
+            assert!(session_left_to_close(status, false), "{status}");
+        }
+    }
+
+    #[test]
+    fn a_session_opened_again_reads_running() {
+        let session = SessionStateCell::new();
+        session.opened();
+        session.ended(false);
+        session.opened();
+        assert_eq!(session.state(), EtwSessionState::Running);
+    }
+
+    #[test]
+    fn every_state_reads_back_by_name_and_a_later_one_as_unknown() {
+        for (state, name) in ETW_SESSION_STATE_NAMES {
+            assert_eq!(
+                serde_json::to_value(state).unwrap(),
+                serde_json::json!(name)
+            );
+            assert_eq!(
+                serde_json::from_value::<EtwSessionState>(serde_json::json!(name)).unwrap(),
+                *state
+            );
+        }
+        let later =
+            serde_json::json!({"kernel": "paused_by_a_later_rule", "process_opens": "running"});
+        assert_eq!(
+            serde_json::from_value::<EtwSessionStates>(later).unwrap(),
+            EtwSessionStates {
+                kernel: EtwSessionState::Unknown,
+                process_opens: EtwSessionState::Running,
+            }
+        );
+    }
+
+    /// Reading the states opens no session: none was asked for by this test
+    /// binary where the platform has none, and the test hook is per thread.
+    #[test]
+    fn the_test_hook_answers_until_its_guard_drops() {
+        let states = EtwSessionStates {
+            kernel: EtwSessionState::EndedElsewhere,
+            process_opens: EtwSessionState::Running,
+        };
+        let guard = session_states_for_tests(states);
+        assert_eq!(session_states(), Some(states));
+        drop(guard);
+        assert_ne!(session_states(), Some(states));
+        #[cfg(not(all(target_os = "windows", feature = "etw")))]
+        assert_eq!(session_states(), None);
+    }
 }
 
 #[cfg(test)]
@@ -4543,6 +5064,34 @@ mod tests {
         assert_eq!(grade(0), None);
     }
 
+    /// What is not forwarded for its spelling is told from what asks for no
+    /// memory right.
+    #[test]
+    fn an_open_left_out_for_its_generic_spelling_is_counted() {
+        for generic in [0x8000_0000, 0x4000_0000, 0x1000_0000, 0x0200_0000] {
+            assert!(asks_in_generic_rights_only(generic), "{generic:#x}");
+            assert!(
+                asks_in_generic_rights_only(generic | QUERY_LIMITED_INFORMATION | SYNCHRONIZE),
+                "{generic:#x}"
+            );
+            // Forwarded for the specific right it also asks for.
+            assert!(!asks_in_generic_rights_only(generic | VM_READ));
+        }
+        for nothing in [0, 0x2000_0000, QUERY_INFORMATION, DUP_HANDLE, VM_READ] {
+            assert!(!asks_in_generic_rights_only(nothing), "{nothing:#x}");
+        }
+    }
+
+    /// A loss is reported with or after the operations it took.
+    #[test]
+    fn a_reported_loss_covers_what_came_shortly_before_it() {
+        assert!(!loss_can_cover(0, 0));
+        assert!(!loss_can_cover(0, 50_000));
+        assert!(loss_can_cover(50_000, 49_000));
+        assert!(loss_can_cover(50_000, 50_900));
+        assert!(!loss_can_cover(50_000, 51_100));
+    }
+
     #[test]
     fn debugger_grade_rights_stay_attach() {
         use super::task_access_mode_for_desired_access as grade;
@@ -4569,6 +5118,17 @@ mod tests {
         assert!(!file_event_predates_process(None, Some(101)));
         assert!(!file_event_predates_process(Some(100), None));
         assert!(!file_event_predates_process(None, None));
+    }
+
+    /// A process the parent's pid was handed to after the child started is
+    /// not its parent; the grandparent is asked the same way.
+    #[test]
+    fn a_row_that_started_after_the_child_is_not_its_parent() {
+        assert!(row_can_be_parent(Some(100), Some(101)));
+        assert!(row_can_be_parent(Some(101), Some(101)));
+        assert!(!row_can_be_parent(Some(102), Some(101)));
+        assert!(row_can_be_parent(None, Some(101)));
+        assert!(row_can_be_parent(Some(102), None));
     }
 
     #[test]

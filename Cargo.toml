@@ -23,7 +23,13 @@ platform_certs = ["threatmodels_rs/platform_certs"]
 # Async channel-based packet delivery API; depends on packetcapture being enabled in the consuming crate
 asyncpacketcapture = []
 # Live packet capture via pcap/Npcap; pulls in DNS, process attribution, and packet parsing deps
-packetcapture = [ "pcap", "pnet_packet", "hickory-resolver", "dns-parser", "dep:sysinfo", "netstat2" ]
+packetcapture = [ "caller-lookup", "pcap", "pnet_packet", "hickory-resolver", "dns-parser", "dep:sysinfo", "netstat2" ]
+# Which processes hold the client end of a local connection, the kernel's record
+# of it, and their live parent chain (`local_peer`): how a server that answers
+# local callers knows them. It needs no capture; without it every answer is
+# unmeasured. Never with `appstore`: on macOS it lists the processes with the
+# private `proc_listallpids`. sysinfo and netstat2 serve Windows only.
+caller-lookup = [ "dep:sysinfo", "netstat2" ]
 ebpf = [ "aya", "bytemuck", "nix", "l7_ebpf_program" ]
 endpointsecurity = [ "endpoint-sec" ]
 etw = [ "dep:sysinfo" ]
@@ -127,7 +133,7 @@ pnet_packet = { version = "0.35.0", optional = true }
 # via the opt-in `appstore` feature (App Store builds), because it makes sysinfo
 # return an empty process map on macOS/iOS (no proc_listallpids), which breaks
 # process lineage enumeration needed by the helper/standalone capture paths.
-sysinfo = { version = "0.37.0", default-features = false, features = ["system", "user"], optional = true }
+sysinfo = { version = "0.40.5", default-features = false, features = ["system", "user"], optional = true }
 netstat2 = { version = "0.11.2", optional = true }
 
 # Clap dependencies (optional)
@@ -135,7 +141,7 @@ clap = { version = "4.5", features = ["derive"], optional = true }
 
 # Linux eBPF (optional) - only for 64-bit architectures (aya doesn't support 32-bit)
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
-aya = { version = "0.13.1", features = ["async_tokio"], optional = true }
+aya = { version = "0.16.0", optional = true }
 bytemuck = { version = "1.23", features = ["derive"], optional = true }
 nix = { version = "0.30.1", optional = true, features = [ "user", "resource", "fanotify", "inotify" ] }
 

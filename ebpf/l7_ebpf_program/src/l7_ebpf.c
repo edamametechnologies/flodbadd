@@ -80,8 +80,19 @@ struct process_info {
     __u32 uid;
     __u64 start_time;
     char process_name[16];
-    char process_path[256];
+    /* The comm (16 bytes) stands in for the path: no image path is resolved
+     * in the kernel. */
+    char process_path[128];
     char username[32];
+    /* The process the row names, by its start, and its parent at that
+     * moment (`read_process_start`; 0 where the read failed): a reader that
+     * looks the pids up in /proc later checks that they still are the same
+     * processes. Without the kernel's types, each by a moment it held its
+     * pid (`current_process_time`, `current_parent`). */
+    __u64 process_start_ns;
+    __u64 parent_start_ns;
+    __u32 parent_pid;
+    __u32 pad;
 };
 
 /* eBPF maps */
@@ -149,8 +160,8 @@ struct {
 #define PROC_EVENT_FORK 2
 #define PROC_EVENT_EXIT 3
 /* Cross-process memory / task access attempt (ptrace_may_access): pid =
- * requester tgid, ppid slot = target tgid, uid slot = ptrace mode bits,
- * filename = target comm. Self-access is filtered in-kernel. */
+ * requester tgid, ppid slot = target tgid (0: not known), uid slot = ptrace
+ * mode bits, filename = target comm. Self-access is filtered in-kernel. */
 #define PROC_EVENT_TASK_ACCESS 4
 
 struct proc_event {
@@ -172,8 +183,34 @@ struct proc_event {
     __u32 image_dev;
     __u32 image_gen;
     __u32 image_valid;
-    __u32 image_pad;
+    /* Task access: the requester's uid (the uid slot holds the mode). */
+    __u32 requester_uid;
+    /* When the process `pid` started, on the boot clock (what
+     * /proc/<pid>/stat shows in ticks): with the pid, it says which process
+     * the event is of, so that one read from /proc afterwards is not taken
+     * for it when it took the pid since. An exec, an exit and a task access
+     * carry the start itself; a fork its own time, microseconds after the
+     * child's start; a connect its own time, which the process started
+     * before. Without the kernel's types (`kernel_types`) an exec, an exit
+     * and a task access carry a moment at which it held the pid
+     * (`current_process_time`). 0: not read. */
+    __u64 start_ns;
+    /* The same of the process in the ppid slot: the parent of a fork, an
+     * exec or an exit, the target of a task access. Without the kernel's
+     * types: a moment it held that pid. */
+    __u64 ppid_start_ns;
+    /* Task access: the requester's parent. */
+    __u32 requester_ppid;
+    __u32 pad;
 };
+
+/* Whether the offsets of the kernel structures read below are the running
+ * kernel's: the loader sets it, before the load, when it relocates the object
+ * against the kernel's BTF. Without (0) those offsets are the flavours' own,
+ * of no kernel, and nothing is read through them: every reader below answers
+ * "not read", and what a record says of its processes comes from the helpers
+ * and from what the programs saw themselves. */
+const volatile __u32 kernel_types = 0;
 
 /* The trimmed vmlinux.h carries none of these types; declare only the
  * fields read, as CO-RE flavours (the `___local` suffix is stripped when the
@@ -239,22 +276,67 @@ static __always_inline void clear_image(struct proc_event *ev)
     ev->image_dev = 0;
     ev->image_gen = 0;
     ev->image_valid = 0;
-    ev->image_pad = 0;
 }
 
 /* The trimmed vmlinux.h carries no task_struct either; the same applies, so
- * the offsets of `tgid`, `comm` and `mm` are resolved per kernel rather than
- * assumed. */
+ * the offsets of its fields are resolved per kernel rather than assumed. */
 struct task_struct___local {
     int tgid;
     char comm[16];
     struct mm_struct___local *mm;
+    struct task_struct___local *real_parent;
+    struct task_struct___local *group_leader;
+    __u64 start_boottime;
 } __attribute__((preserve_access_index));
+
+/* When the process `task` belongs to started: its main thread's start on the
+ * boot clock, in nanoseconds. /proc/<pid>/stat shows the same value in clock
+ * ticks, so userspace can tell whether a pid it reads later is still this
+ * process. An exec keeps it. 0 when it cannot be read. */
+static __always_inline __u64 read_process_start(struct task_struct___local *task)
+{
+    if (!kernel_types || !task)
+        return 0;
+    struct task_struct___local *leader = 0;
+    if (bpf_core_read(&leader, sizeof(leader), &task->group_leader) || !leader)
+        return 0;
+    __u64 start = 0;
+    if (bpf_core_read(&start, sizeof(start), &leader->start_boottime))
+        return 0;
+    return start;
+}
+
+/* A process, by its pid and its start, or without the kernel's types by a
+ * moment it held that pid. */
+struct process_ref {
+    __u64 start_ns;
+    __u32 pid;
+    __u32 pad;
+};
+
+/* The parent of the process `task` belongs to, now. Its pid is 0 when it
+ * cannot be read, or for a process without one. */
+static __always_inline void read_parent(struct task_struct___local *task, struct process_ref *parent)
+{
+    parent->start_ns = 0;
+    parent->pid = 0;
+    parent->pad = 0;
+    if (!kernel_types || !task)
+        return;
+    struct task_struct___local *up = 0;
+    if (bpf_core_read(&up, sizeof(up), &task->real_parent) || !up)
+        return;
+    int tgid = 0;
+    if (bpf_core_read(&tgid, sizeof(tgid), &up->tgid))
+        return;
+    parent->pid = (__u32)tgid;
+    parent->start_ns = read_process_start(up);
+}
 
 /* The identity of the image `task` runs. */
 static __always_inline int read_task_image(struct task_struct___local *task, struct image_id *id)
 {
-    if (!task)
+    if (!kernel_types || !task)
         return 0;
     struct mm_struct___local *mm = 0;
     if (bpf_core_read(&mm, sizeof(mm), &task->mm))
@@ -271,7 +353,6 @@ static __always_inline void fill_current_image(struct proc_event *ev)
         ev->image_dev = id.dev;
         ev->image_gen = id.gen;
         ev->image_valid = 1;
-        ev->image_pad = 0;
     } else {
         clear_image(ev);
     }
@@ -283,12 +364,72 @@ struct {
     __uint(max_entries, 262144);
 } proc_events SEC(".maps");
 
+struct fork_record {
+    struct process_ref parent; /* the process that forked it */
+    __u64 forked_ns;           /* when, on the boot clock */
+};
+
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, MAX_ENTRIES);
     __type(key, __u32);   /* child pid */
-    __type(value, __u32); /* parent pid */
+    __type(value, struct fork_record);
 } proc_parent SEC(".maps");
+
+/* Without the kernel's types a task's pid cannot be read from the task, and
+ * the target of an access is given as a task. The processes that are known by
+ * the address of their main thread: each at its exec and at its forks, the
+ * ones already running when the sensor looks them up (`view_pid`), until they
+ * end. Left empty, and one entry large, when the types are known. */
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 32768);
+    __type(key, __u64);   /* the main thread's task */
+    __type(value, struct process_ref);
+} process_of_task SEC(".maps");
+
+/* When the current process started; without the kernel's types the first
+ * moment known at which it held its pid: its fork, or now for one forked
+ * before the programs attached. */
+static __always_inline __u64 current_process_time(void)
+{
+    if (kernel_types)
+        return read_process_start((struct task_struct___local *)bpf_get_current_task());
+    __u32 pid = (__u32)(bpf_get_current_pid_tgid() >> 32);
+    struct fork_record *fork = bpf_map_lookup_elem(&proc_parent, &pid);
+    return fork ? fork->forked_ns : bpf_ktime_get_boot_ns();
+}
+
+/* The parent of the current process; without the kernel's types the process
+ * that forked it, and none for one forked before the programs attached. */
+static __always_inline void current_parent(struct process_ref *parent)
+{
+    if (kernel_types) {
+        read_parent((struct task_struct___local *)bpf_get_current_task(), parent);
+        return;
+    }
+    __u32 pid = (__u32)(bpf_get_current_pid_tgid() >> 32);
+    struct fork_record *fork = bpf_map_lookup_elem(&proc_parent, &pid);
+    if (fork)
+        *parent = fork->parent;
+}
+
+/* `task` is the main thread of the process that held `pid` at `held_ns`. */
+static __always_inline void note_process_task(__u64 task, __u32 pid, __u64 held_ns)
+{
+    struct process_ref process = {};
+    process.pid = pid;
+    process.start_ns = held_ns;
+    bpf_map_update_elem(&process_of_task, &task, &process, BPF_ANY);
+}
+
+static __always_inline void note_current_task(void)
+{
+    __u64 id = bpf_get_current_pid_tgid();
+    if (kernel_types || (__u32)id != (__u32)(id >> 32))
+        return;
+    note_process_task(bpf_get_current_task(), (__u32)id, current_process_time());
+}
 
 /*
  * sched_process_exec context layout (from
@@ -488,6 +629,13 @@ static __always_inline void get_process_info(struct process_info *info) {
     
     /* Username from UID */
     get_username_from_uid(info->uid, info->username, sizeof(info->username));
+
+    struct process_ref parent = {};
+    current_parent(&parent);
+    info->process_start_ns = current_process_time();
+    info->parent_start_ns = parent.start_ns;
+    info->parent_pid = parent.pid;
+    info->pad = 0;
 }
 
 /*
@@ -688,15 +836,24 @@ int trace_sched_fork(void *ctx)
      * a pid no process holds, and the lineage walk -- keyed by process --
      * stopped there. The tracepoint fires in the forking task's context, so
      * the current tgid is the parent process. */
-    __u32 parent = (__u32)(bpf_get_current_pid_tgid() >> 32);
-    bpf_map_update_elem(&proc_parent, &child, &parent, BPF_ANY);
+    struct fork_record fork = {};
+    fork.parent.pid = (__u32)(bpf_get_current_pid_tgid() >> 32);
+    fork.parent.start_ns = current_process_time();
+    fork.forked_ns = bpf_ktime_get_boot_ns();
+    bpf_map_update_elem(&proc_parent, &child, &fork, BPF_ANY);
+    note_current_task();
 
     struct proc_event *ev = bpf_ringbuf_reserve(&proc_events, sizeof(*ev), 0);
     if (!ev)
         return 0;
     ev->kind = PROC_EVENT_FORK;
     ev->pid = child;
-    ev->ppid = parent;
+    ev->ppid = fork.parent.pid;
+    ev->start_ns = fork.forked_ns;
+    ev->ppid_start_ns = fork.parent.start_ns;
+    ev->requester_ppid = 0;
+    ev->requester_uid = 0;
+    ev->pad = 0;
     ev->uid = (__u32)(bpf_get_current_uid_gid() & 0xffffffff);
     __builtin_memset(ev->filename, 0, sizeof(ev->filename));
     tp_read_comm(ctx, cfg->fork_child_comm_off, cfg->fork_child_comm_data_loc,
@@ -709,14 +866,28 @@ int trace_sched_fork(void *ctx)
 SEC("tracepoint/sched/sched_process_exec")
 int trace_sched_exec(struct tp_sched_process_exec *ctx)
 {
+    /* An exec from another thread makes that one the main thread. */
+    note_current_task();
     struct proc_event *ev = bpf_ringbuf_reserve(&proc_events, sizeof(*ev), 0);
     if (!ev)
         return 0;
     __u32 pid = ctx->pid;
     ev->kind = PROC_EVENT_EXEC;
     ev->pid = pid;
-    __u32 *pp = bpf_map_lookup_elem(&proc_parent, &pid);
-    ev->ppid = pp ? *pp : 0;
+    /* The process that forked it; for one forked before the programs
+     * attached, its parent now. */
+    struct process_ref parent = {};
+    struct fork_record *fork = bpf_map_lookup_elem(&proc_parent, &pid);
+    if (fork)
+        parent = fork->parent;
+    else
+        current_parent(&parent);
+    ev->ppid = parent.pid;
+    ev->start_ns = current_process_time();
+    ev->ppid_start_ns = parent.start_ns;
+    ev->requester_ppid = 0;
+    ev->requester_uid = 0;
+    ev->pad = 0;
     ev->uid = (__u32)(bpf_get_current_uid_gid() & 0xffffffff);
     __builtin_memset(ev->filename, 0, sizeof(ev->filename));
     /* __data_loc encoding: low 16 bits = offset of the string from the
@@ -746,6 +917,11 @@ int trace_sched_exit(void *ctx)
         bpf_map_delete_elem(&proc_parent, &tid);
         return 0;
     }
+    if (!kernel_types) {
+        /* Its address may be another task's next. */
+        __u64 task = bpf_get_current_task();
+        bpf_map_delete_elem(&process_of_task, &task);
+    }
 
     __u32 zero = 0;
     struct proc_tp_cfg *cfg = bpf_map_lookup_elem(&proc_tp_cfg, &zero);
@@ -755,8 +931,11 @@ int trace_sched_exit(void *ctx)
     __u32 pid = tp_read_u32(ctx, cfg->exit_pid_off);
     /* The parent survives the child; report it so exit events join the
      * same lineage as their exec, then drop the row. */
-    __u32 *pp = bpf_map_lookup_elem(&proc_parent, &pid);
-    __u32 ppid = pp ? *pp : 0;
+    struct process_ref parent = {};
+    struct fork_record *fork = bpf_map_lookup_elem(&proc_parent, &pid);
+    if (fork)
+        parent = fork->parent;
+    __u64 start_ns = current_process_time();
     bpf_map_delete_elem(&proc_parent, &pid);
 
     struct proc_event *ev = bpf_ringbuf_reserve(&proc_events, sizeof(*ev), 0);
@@ -764,7 +943,12 @@ int trace_sched_exit(void *ctx)
         return 0;
     ev->kind = PROC_EVENT_EXIT;
     ev->pid = pid;
-    ev->ppid = ppid;
+    ev->ppid = parent.pid;
+    ev->start_ns = start_ns;
+    ev->ppid_start_ns = parent.start_ns;
+    ev->requester_ppid = 0;
+    ev->requester_uid = 0;
+    ev->pad = 0;
     ev->uid = (__u32)(bpf_get_current_uid_gid() & 0xffffffff);
     __builtin_memset(ev->filename, 0, sizeof(ev->filename));
     tp_read_comm(ctx, cfg->exit_comm_off, cfg->exit_comm_data_loc, ev->filename, 16);
@@ -781,9 +965,10 @@ int trace_sched_exit(void *ctx)
  * (PTRACE_MODE_READ / _ATTACH, with the _FSCREDS / _REALCREDS flavours).
  * A kprobe on that function sees the attempt even when the kernel then
  * denies it, which is the interesting half for an observer. Only the
- * requester and target tgids, the mode bits and the identity of the
- * requester's image at the access leave the kernel; the Rust side resolves
- * the image paths, and checks the requester's against that identity
+ * requester's and the target's tgids and starts, the requester's parent and
+ * uid, the mode bits and the identity of the requester's image at the access
+ * leave the kernel; the Rust side resolves the image paths of the processes
+ * those starts name, and checks the requester's against that identity
  * (`image_view`).
  */
 
@@ -800,9 +985,11 @@ struct task_access_cfg {
     __u32 mode_mask;
     /* The thread of the sensor that resolves the images of task-access
      * events (0 until it registers): its own lookups record, in
-     * `image_view`, which image their target runs at that moment. */
+     * `image_view`, which image their target runs at that moment. Without
+     * the kernel's types, the thread that looks the running processes up,
+     * and the process it looks up now (`process_of_task`). */
     __u32 view_tid;
-    __u32 _pad;
+    __u32 view_pid;
 };
 
 struct {
@@ -866,18 +1053,35 @@ static __always_inline int report_task_access(struct task_struct___local *target
         /* The sensor's own lookups are never reported; the resolving
          * thread's record what their target runs now (any mode: the
          * `/proc/<pid>/exe` read is a READ check). */
-        if (cfg->view_tid && cfg->view_tid == (__u32)id)
-            note_image_view(target);
+        if (cfg->view_tid && cfg->view_tid == (__u32)id) {
+            if (kernel_types)
+                note_image_view(target);
+            else if (cfg->view_pid)
+                note_process_task((__u64)target, cfg->view_pid, bpf_ktime_get_boot_ns());
+        }
         return 0;
     }
     __u32 mode_mask = cfg && cfg->mode_mask ? cfg->mode_mask : PTRACE_MODE_ATTACH_BIT;
     if ((mode & mode_mask) == 0)
         return 0;
-    __u32 target_tgid = 0;
-    if (bpf_core_read(&target_tgid, sizeof(target_tgid), &target->tgid))
-        return 0;
+    struct process_ref accessed = {};
+    if (kernel_types) {
+        __u32 target_tgid = 0;
+        if (bpf_core_read(&target_tgid, sizeof(target_tgid), &target->tgid) || target_tgid == 0)
+            return 0;
+        accessed.pid = target_tgid;
+        accessed.start_ns = read_process_start(target);
+    } else {
+        /* A target that is not known is reported without its pid. */
+        __u64 task = (__u64)target;
+        if (task == bpf_get_current_task())
+            return 0;
+        struct process_ref *known = bpf_map_lookup_elem(&process_of_task, &task);
+        if (known)
+            accessed = *known;
+    }
     /* Reading one's own /proc/self/* is not cross-process access. */
-    if (target_tgid == 0 || target_tgid == requester)
+    if (accessed.pid == requester)
         return 0;
 
     struct proc_event *ev = bpf_ringbuf_reserve(&proc_events, sizeof(*ev), 0);
@@ -885,10 +1089,20 @@ static __always_inline int report_task_access(struct task_struct___local *target
         return 0;
     ev->kind = PROC_EVENT_TASK_ACCESS;
     ev->pid = requester;
-    ev->ppid = target_tgid;
+    ev->ppid = accessed.pid;
     ev->uid = mode;
+    /* Who the requester is, here and not in userspace afterwards: it may
+     * have ended by then, and its pid may be another process's. */
+    struct process_ref parent = {};
+    current_parent(&parent);
+    ev->start_ns = current_process_time();
+    ev->ppid_start_ns = accessed.start_ns;
+    ev->requester_ppid = parent.pid;
+    ev->requester_uid = (__u32)(bpf_get_current_uid_gid() & 0xffffffff);
+    ev->pad = 0;
     __builtin_memset(ev->filename, 0, sizeof(ev->filename));
-    bpf_core_read_str(ev->filename, sizeof(ev->filename), &target->comm);
+    if (kernel_types)
+        bpf_core_read_str(ev->filename, sizeof(ev->filename), &target->comm);
     /* The requester's image at the access: the probe runs in its context. */
     fill_current_image(ev);
     bpf_ringbuf_submit(ev, 0);
@@ -1008,6 +1222,11 @@ static __always_inline int report_net_intent(struct bpf_sock_addr___local *ctx, 
     ev->kind = PROC_EVENT_NET_CONNECT;
     ev->pid = tgid;
     ev->ppid = 0;
+    ev->start_ns = bpf_ktime_get_boot_ns();
+    ev->ppid_start_ns = 0;
+    ev->requester_ppid = 0;
+    ev->requester_uid = 0;
+    ev->pad = 0;
     ev->uid = (__u32)(bpf_get_current_uid_gid() & 0xffffffff);
     __builtin_memset(ev->filename, 0, sizeof(ev->filename));
     /* Packed destination in the text slot: family, proto, port (network

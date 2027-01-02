@@ -30,6 +30,12 @@ pub enum CaptureStartCause {
     DeviceListFailed = 4,
     /// No capture task was left running, and no step of the start said why.
     Unexplained = 5,
+    /// The process may not capture (no root, no `CAP_NET_RAW`).
+    NoCaptureRights = 6,
+    /// No device of the capture opened, for another reason.
+    DeviceNotOpened = 7,
+    /// The capture ran, and stopped because reading its devices failed.
+    ReadFailed = 8,
 }
 
 impl CaptureStartCause {
@@ -39,8 +45,28 @@ impl CaptureStartCause {
         match self {
             CaptureStartCause::PcapNotInstalled
             | CaptureStartCause::NoDevice
-            | CaptureStartCause::NoMatchingInterface => true,
-            CaptureStartCause::DeviceListFailed | CaptureStartCause::Unexplained => false,
+            | CaptureStartCause::NoMatchingInterface
+            | CaptureStartCause::NoCaptureRights => true,
+            CaptureStartCause::DeviceListFailed
+            | CaptureStartCause::Unexplained
+            | CaptureStartCause::DeviceNotOpened
+            | CaptureStartCause::ReadFailed => false,
+        }
+    }
+
+    /// Why a device did not open, from what the pcap library said: it gives
+    /// a text and no code, and each system has its own for missing rights.
+    pub(crate) fn of_open_failure(library_message: &str) -> Self {
+        const NO_RIGHTS: [&str; 4] = [
+            "not permitted",
+            "ermission denied",
+            "privileges may be required",
+            "CAP_NET_RAW may be required",
+        ];
+        if NO_RIGHTS.iter().any(|text| library_message.contains(text)) {
+            CaptureStartCause::NoCaptureRights
+        } else {
+            CaptureStartCause::DeviceNotOpened
         }
     }
 
@@ -54,6 +80,9 @@ impl CaptureStartCause {
             }
             CaptureStartCause::DeviceListFailed => "the pcap library cannot list its devices",
             CaptureStartCause::Unexplained => "no capture task was left running",
+            CaptureStartCause::NoCaptureRights => "the process has no right to capture",
+            CaptureStartCause::DeviceNotOpened => "no capture device opened",
+            CaptureStartCause::ReadFailed => "reading the capture device keeps failing",
         }
     }
 }
@@ -84,8 +113,22 @@ impl CaptureStartError {
 pub(crate) struct StartFailureLog(AtomicU8);
 
 impl StartFailureLog {
-    /// The capture runs: the next failure is news, whatever its cause.
+    /// The capture runs: the next failure is news, whatever its cause. A
+    /// device that opens and then fails to be read is started again and
+    /// again: that cause stays the one logged until a packet is read
+    /// ([`Self::packet_read`]).
     pub(crate) fn started(&self) {
+        let last = self.0.load(Ordering::Acquire);
+        if last != CaptureStartCause::ReadFailed as u8 {
+            // A failure logged in between stays the last one.
+            let _ = self
+                .0
+                .compare_exchange(last, 0, Ordering::AcqRel, Ordering::Acquire);
+        }
+    }
+
+    /// The first packet of a capture task was read.
+    pub(crate) fn packet_read(&self) {
         self.0.store(0, Ordering::Release);
     }
 
@@ -114,12 +157,15 @@ mod tests {
     use super::*;
     use crate::test_logs;
 
-    const CAUSES: [CaptureStartCause; 5] = [
+    const CAUSES: [CaptureStartCause; 8] = [
         CaptureStartCause::PcapNotInstalled,
         CaptureStartCause::NoDevice,
         CaptureStartCause::NoMatchingInterface,
         CaptureStartCause::DeviceListFailed,
         CaptureStartCause::Unexplained,
+        CaptureStartCause::NoCaptureRights,
+        CaptureStartCause::DeviceNotOpened,
+        CaptureStartCause::ReadFailed,
     ];
 
     #[test]
@@ -134,8 +180,60 @@ mod tests {
                 CaptureStartCause::PcapNotInstalled,
                 CaptureStartCause::NoDevice,
                 CaptureStartCause::NoMatchingInterface,
+                CaptureStartCause::NoCaptureRights,
             ]
         );
+    }
+
+    /// The pcap library's own texts, on each system.
+    #[test]
+    fn missing_rights_are_read_from_the_librarys_text() {
+        for text in [
+            "socket: Operation not permitted",
+            "eth0: You don't have permission to perform this capture on that device\n(socket: Operation not permitted)",
+            "Attempt to create packet socket failed - CAP_NET_RAW may be required",
+            "(cannot open BPF device) /dev/bpf0: Permission denied",
+            "Attempt to open /dev/bpf0 failed - root privileges may be required",
+        ] {
+            assert_eq!(
+                CaptureStartCause::of_open_failure(text),
+                CaptureStartCause::NoCaptureRights,
+                "{text}"
+            );
+        }
+        for text in [
+            "eth7: No such device exists",
+            "BIOCSETIF failed: Device not configured",
+            "",
+        ] {
+            assert_eq!(
+                CaptureStartCause::of_open_failure(text),
+                CaptureStartCause::DeviceNotOpened,
+                "{text}"
+            );
+        }
+    }
+
+    /// A device that opens and then cannot be read is opened again for as
+    /// long as the capture is wanted: one line, until a packet is read.
+    #[test]
+    fn a_capture_that_opens_and_never_reads_is_news_once() {
+        let log = StartFailureLog::default();
+        for attempt in 0..3 {
+            log.started();
+            assert_eq!(
+                log.is_news(CaptureStartCause::ReadFailed),
+                attempt == 0,
+                "attempt {attempt}"
+            );
+        }
+        log.packet_read();
+        assert!(log.is_news(CaptureStartCause::ReadFailed));
+        // Another cause is news at once, and a start that works after it
+        // makes the next failure news again.
+        assert!(log.is_news(CaptureStartCause::NoDevice));
+        log.started();
+        assert!(log.is_news(CaptureStartCause::NoDevice));
     }
 
     #[test]

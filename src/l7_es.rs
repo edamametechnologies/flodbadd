@@ -110,6 +110,9 @@ mod es_epoch {
 /// kernel facts from the message and hands a table lookup in.
 #[cfg(any(test, all(target_os = "macos", feature = "endpointsecurity")))]
 mod es_lineage {
+    use crate::credential_opens::{ActedFor, ActedForReason, ImageSource};
+    use std::time::Instant;
+
     pub(crate) fn extract_process_name(path: &str) -> String {
         std::path::Path::new(path)
             .file_name()
@@ -238,6 +241,65 @@ mod es_lineage {
             lineage.parent_path = path;
         }
         lineage
+    }
+
+    /// The programs the process `pid` acted for when it opened a credential
+    /// file: the one the message holds responsible for it, and the one that
+    /// started it, by its own row, else by the parent the message names. Each
+    /// is named by the process table (`lookup`: since when a row has stood
+    /// for its process, and the row). Left out are one without a row, launchd,
+    /// which starts every application, and a responsible one whose row is
+    /// younger than the reader's: the system keeps naming a process that has
+    /// ended, and its pid may be another's by now.
+    pub(crate) fn opener_acted_for(
+        pid: u32,
+        responsible: Option<u32>,
+        parent_token: Option<u32>,
+        lookup: impl Fn(u32) -> Option<(Instant, KnownProcess)>,
+    ) -> Vec<ActedFor> {
+        let program = |other: u32, reason, path: Option<String>| {
+            (other > 1 && other != pid)
+                .then_some(path)
+                .flatten()
+                .filter(|path| !path.is_empty())
+                .map(|process_path| ActedFor {
+                    pid: other,
+                    process_path,
+                    reason,
+                    image_source: ImageSource::ProcessRecord,
+                })
+        };
+        let reader = lookup(pid);
+        let responsible = responsible.and_then(|other| {
+            let (known_since, _) = reader.as_ref()?;
+            let (_, row) = lookup(other).filter(|(since, _)| since <= known_since)?;
+            program(other, ActedForReason::Responsible, Some(row.path))
+        });
+        let parent = match reader.filter(|(_, row)| row.ppid != 0) {
+            Some((_, row)) => program(row.ppid, ActedForReason::Parent, Some(row.parent_path)),
+            None => parent_token.and_then(|other| {
+                let path = lookup(other).map(|(_, row)| row.path);
+                program(other, ActedForReason::Parent, path)
+            }),
+        };
+        let parent =
+            parent.filter(|parent| responsible.as_ref().map(|other| other.pid) != Some(parent.pid));
+        responsible.into_iter().chain(parent).collect()
+    }
+
+    /// The image the process holding the parent's pid runs now, when that
+    /// process is no younger than the child (`child_start`, milliseconds): a
+    /// creator that has exited may have left its pid to a later process,
+    /// which created nothing. `holder_start` is asked before and after
+    /// `image`, so both answers are of one process. `None` when a start
+    /// could not be read: the parent is not measured.
+    pub(crate) fn parent_holder_image(
+        child_start: Option<u64>,
+        holder_start: impl Fn() -> Option<u64>,
+        image: impl Fn() -> Option<String>,
+    ) -> Option<String> {
+        let started = holder_start().filter(|started| Some(*started) <= child_start)?;
+        image().filter(|_| holder_start() == Some(started))
     }
 
     /// Parent and grandparent of a forked child: the forker (the message's
@@ -1503,9 +1565,12 @@ mod macos {
     /// Repeats not pushed since start (status line).
     static TASK_ACCESS_COALESCED: AtomicU64 = AtomicU64::new(0);
 
-    fn optional_identity(value: std::borrow::Cow<'_, str>) -> Option<String> {
+    /// A signing identity a message names, trimmed; none when it is empty or
+    /// when the process's code signing `flags` say the kernel does not hold
+    /// the signature valid, as in the rundown of the running processes.
+    fn optional_identity(flags: u32, value: std::borrow::Cow<'_, str>) -> Option<String> {
         let value = value.trim();
-        (!value.is_empty()).then(|| value.to_string())
+        (!value.is_empty() && crate::l7_macos::signature_vouches(flags)).then(|| value.to_string())
     }
 
     /// Task-port access, observed: `responsible` asked for `target`'s
@@ -1558,8 +1623,14 @@ mod macos {
             parent_process_path: None,
             argv_sha256: None,
             argv_len: None,
-            signing_id: optional_identity(responsible.signing_id().to_string_lossy()),
-            team_id: optional_identity(responsible.team_id().to_string_lossy()),
+            signing_id: optional_identity(
+                responsible.codesigning_flags(),
+                responsible.signing_id().to_string_lossy(),
+            ),
+            team_id: optional_identity(
+                responsible.codesigning_flags(),
+                responsible.team_id().to_string_lossy(),
+            ),
             is_platform_binary: Some(responsible.is_platform_binary()),
             platform_path_marked: false,
             target_pid: Some(target_pid),
@@ -1735,15 +1806,6 @@ mod macos {
                 grandparent_cmd: self.grandparent_args.clone(),
                 ..Default::default()
             };
-            fn path_is_tmp(p: &str) -> bool {
-                let lp = p.to_lowercase();
-                lp.starts_with("/tmp/")
-                    || lp.starts_with("/var/tmp/")
-                    || lp.starts_with("/dev/shm/")
-            }
-            l7.spawned_from_tmp = path_is_tmp(&l7.process_path)
-                || path_is_tmp(&l7.parent_process_path)
-                || path_is_tmp(&l7.grandparent_process_path);
             l7.note_ancestor_scripts();
             l7
         }
@@ -1862,6 +1924,7 @@ mod macos {
             let file_counter_for_thread = Arc::clone(&file_insert_counter);
             let available_for_thread = Arc::clone(&available);
             let counters_for_thread = Arc::clone(&file_event_counters);
+            let table_for_opens = Arc::clone(&process_table);
             let last_error: Arc<arc_swap::ArcSwapOption<String>> =
                 Arc::new(arc_swap::ArcSwapOption::empty());
             let last_error_for_thread = Arc::clone(&last_error);
@@ -1888,7 +1951,7 @@ mod macos {
             }
             if let Err(e) = std::thread::Builder::new()
                 .name("es-credential-open".into())
-                .spawn(Self::run_credential_open_client)
+                .spawn(move || Self::run_credential_open_client(table_for_opens))
             {
                 error!("Failed to spawn ES credential-open client thread: {}", e);
                 set_state(&CREDENTIAL_OPEN_CLIENT, EsClientState::Unknown);
@@ -2260,10 +2323,16 @@ mod macos {
                             // Fork-created entries carry the (pre-exec) child
                             // image's identity; the exec arm overwrites the row
                             // with the real target identity moments later.
-                            let child_signing_id =
-                                child.signing_id().to_string_lossy().trim().to_string();
-                            let child_team_id =
-                                child.team_id().to_string_lossy().trim().to_string();
+                            let child_signing_id = optional_identity(
+                                child.codesigning_flags(),
+                                child.signing_id().to_string_lossy(),
+                            )
+                            .unwrap_or_default();
+                            let child_team_id = optional_identity(
+                                child.codesigning_flags(),
+                                child.team_id().to_string_lossy(),
+                            )
+                            .unwrap_or_default();
                             let epoch = ImageEpoch::fork(Instant::now());
 
                             let info = EsProcessInfo {
@@ -2310,8 +2379,14 @@ mod macos {
                                 // The child runs its parent's code until it
                                 // execs: the kernel's signing facts of the
                                 // child, as on an exec.
-                                signing_id: optional_identity(child.signing_id().to_string_lossy()),
-                                team_id: optional_identity(child.team_id().to_string_lossy()),
+                                signing_id: optional_identity(
+                                    child.codesigning_flags(),
+                                    child.signing_id().to_string_lossy(),
+                                ),
+                                team_id: optional_identity(
+                                    child.codesigning_flags(),
+                                    child.team_id().to_string_lossy(),
+                                ),
                                 is_platform_binary: Some(child.is_platform_binary()),
                                 platform_path_marked: false,
                                 target_pid: None,
@@ -2355,8 +2430,12 @@ mod macos {
 
                             let cs_flags = target.codesigning_flags();
                             let is_platform = target.is_platform_binary();
-                            let signing_id = target.signing_id().to_string_lossy().to_string();
-                            let team_id = target.team_id().to_string_lossy().to_string();
+                            let signing_id =
+                                optional_identity(cs_flags, target.signing_id().to_string_lossy())
+                                    .unwrap_or_default();
+                            let team_id =
+                                optional_identity(cs_flags, target.team_id().to_string_lossy())
+                                    .unwrap_or_default();
 
                             // The parent: `msg.process()` is the exec'ing
                             // process itself (pid == target pid), so it is never
@@ -2385,7 +2464,16 @@ mod macos {
                             let lineage = es_lineage::exec_lineage(
                                 &facts,
                                 |pid| table_for_handler.get(&pid).map(|row| row.known()),
-                                |pid| crate::l7_macos::process_identity(pid).map(|(_, path)| path),
+                                |pid| {
+                                    es_lineage::parent_holder_image(
+                                        target.start_time().and_then(proc_events::system_time_ms),
+                                        || crate::l7_macos::process_start_ms(pid),
+                                        || {
+                                            crate::l7_macos::process_identity(pid)
+                                                .map(|(_, path)| path)
+                                        },
+                                    )
+                                },
                             );
 
                             let username = resolve_username(target.audit_token().euid());
@@ -2416,8 +2504,8 @@ mod macos {
                                 start_time: 0,
                                 code_signing_flags: cs_flags,
                                 is_platform_binary: is_platform,
-                                signing_id: signing_id.trim().to_string(),
-                                team_id: team_id.trim().to_string(),
+                                signing_id,
+                                team_id,
                                 parent_process_name: lineage.parent_name,
                                 parent_process_path: lineage.parent_path,
                                 parent_args: lineage.parent_args,
@@ -2451,9 +2539,13 @@ mod macos {
                                 argv_sha256,
                                 argv_len: (event_argc > 0).then_some(event_argc),
                                 signing_id: optional_identity(
+                                    target.codesigning_flags(),
                                     target.signing_id().to_string_lossy(),
                                 ),
-                                team_id: optional_identity(target.team_id().to_string_lossy()),
+                                team_id: optional_identity(
+                                    target.codesigning_flags(),
+                                    target.team_id().to_string_lossy(),
+                                ),
                                 is_platform_binary: Some(is_platform),
                                 platform_path_marked: false,
                                 target_pid: None,
@@ -2497,12 +2589,14 @@ mod macos {
                                             .then_some(info.signing_id)
                                             .or_else(|| {
                                                 optional_identity(
+                                                    responsible.codesigning_flags(),
                                                     responsible.signing_id().to_string_lossy(),
                                                 )
                                             }),
                                         (!info.team_id.is_empty()).then_some(info.team_id).or_else(
                                             || {
                                                 optional_identity(
+                                                    responsible.codesigning_flags(),
                                                     responsible.team_id().to_string_lossy(),
                                                 )
                                             },
@@ -2524,9 +2618,13 @@ mod macos {
                                         path,
                                         None,
                                         optional_identity(
+                                            responsible.codesigning_flags(),
                                             responsible.signing_id().to_string_lossy(),
                                         ),
-                                        optional_identity(responsible.team_id().to_string_lossy()),
+                                        optional_identity(
+                                            responsible.codesigning_flags(),
+                                            responsible.team_id().to_string_lossy(),
+                                        ),
                                         Some(responsible.is_platform_binary()),
                                     )
                                 }
@@ -3080,7 +3178,7 @@ mod macos {
         /// CREATE/WRITE/CLOSE stream. With no path muted the inverted client
         /// would deliver nothing, never every open on the machine, so a
         /// failed mute fails closed.
-        fn run_credential_open_client() {
+        fn run_credential_open_client(process_table: Arc<DashMap<u32, EsProcessInfo>>) {
             let watch_prefixes = || {
                 crate::credential_opens::kernel_watch_prefixes(
                     &crate::credential_opens::user_homes(),
@@ -3095,16 +3193,32 @@ mod macos {
                 return;
             }
             let create = || {
-                let handler = |_client: &mut Client<'_>, msg: endpoint_sec::Message| {
+                let process_table = AssertUnwindSafe(Arc::clone(&process_table));
+                let handler = move |_client: &mut Client<'_>, msg: endpoint_sec::Message| {
                     if let Some(Event::NotifyOpen(open)) = msg.event() {
+                        use crate::credential_opens::{ImageSource, Opener};
                         let process = msg.process();
                         let file = open.file();
                         let path = file.path().to_string_lossy();
                         let exe = process.executable().path().to_string_lossy();
+                        let pid = process.audit_token().pid() as u32;
+                        let pid_of = |token: Option<endpoint_sec::AuditToken>| {
+                            token.and_then(|token| u32::try_from(token.pid()).ok())
+                        };
+                        let mut opener = Opener::new(exe, ImageSource::OpenEvent);
+                        opener.acted_for = es_lineage::opener_acted_for(
+                            pid,
+                            pid_of(process.responsible_audit_token()),
+                            pid_of(process.parent_audit_token()),
+                            |pid| {
+                                let row = process_table.get(&pid)?;
+                                Some((row.known_since, row.known()))
+                            },
+                        );
                         crate::credential_opens::record_open(
-                            process.audit_token().pid() as u32,
+                            pid,
                             Some(process.audit_token().euid()),
-                            &exe,
+                            opener,
                             &path,
                         );
                     }
@@ -3691,6 +3805,7 @@ mod es_lineage_tests {
     //! `apply_fork` / `apply_exec` write the rows the handler writes.
     use super::es_lineage::*;
     use std::collections::HashMap;
+    use std::time::{Duration, Instant};
 
     type Table = HashMap<u32, KnownProcess>;
 
@@ -3864,6 +3979,80 @@ mod es_lineage_tests {
         assert_eq!(lineage.grandparent_pid, Some(50));
         assert_eq!(lineage.grandparent_path, "/bin/zsh");
         assert_eq!(fork_lineage(7, 7, "/bin/sh", |_| None), Lineage::default());
+    }
+
+    /// A credential file's reader acts for the application the system holds
+    /// responsible for it and for the program that started it, each once and
+    /// only with a name.
+    #[test]
+    fn a_reader_is_named_with_the_programs_it_acts_for() {
+        use crate::credential_opens::{ActedFor, ActedForReason, ImageSource};
+        const TERMINAL: &str = "/Applications/Terminal.app/Contents/MacOS/Terminal";
+        let started = Instant::now();
+        let row = |after, ppid, path: &str, parent_path: &str| {
+            let row = KnownProcess {
+                ppid,
+                path: path.to_string(),
+                parent_path: parent_path.to_string(),
+                ..KnownProcess::default()
+            };
+            (started + Duration::from_secs(after), row)
+        };
+        let table = HashMap::from([
+            (400, row(0, 1, TERMINAL, "/sbin/launchd")),
+            (690, row(0, 400, "/bin/zsh", TERMINAL)),
+            (700, row(5, 690, "/bin/cat", "/bin/zsh")),
+            (800, row(6, 1, "/usr/bin/later", "/sbin/launchd")),
+        ]);
+        let asked = |pid, responsible, parent| {
+            opener_acted_for(pid, responsible, parent, |pid| table.get(&pid).cloned())
+        };
+        let program = |pid, path: &str, reason| ActedFor {
+            pid,
+            process_path: path.to_string(),
+            reason,
+            image_source: ImageSource::ProcessRecord,
+        };
+        let terminal = program(400, TERMINAL, ActedForReason::Responsible);
+        let shell = program(690, "/bin/zsh", ActedForReason::Parent);
+        let both = [terminal.clone(), shell.clone()];
+        assert_eq!(asked(700, Some(400), Some(690)), both);
+        let (terminal, shell) = ([terminal], [shell]);
+        // The system names the process itself when nothing else is.
+        assert_eq!(asked(700, Some(700), Some(690)), shell);
+        assert_eq!(asked(700, None, None), shell);
+        // Responsible and parent in one.
+        assert_eq!(asked(690, Some(400), Some(400)), terminal);
+        // launchd's own child, and a program without a row.
+        assert!(asked(400, Some(400), Some(1)).is_empty());
+        assert_eq!(asked(700, Some(999), None), shell);
+        // The responsible one has ended, and a later process has its pid.
+        assert_eq!(asked(700, Some(800), None), shell);
+        // A reader the table does not hold: its parent by the message, and no
+        // responsible one, whose age cannot be compared.
+        assert_eq!(asked(701, Some(400), Some(690)), shell);
+        assert!(asked(701, Some(701), Some(999)).is_empty());
+    }
+
+    /// A parent the table never saw is named by its pid's holder only when
+    /// that holder is no younger than the child.
+    #[test]
+    fn a_later_holder_of_the_parents_pid_is_not_the_parent() {
+        use std::cell::Cell;
+        let image = || Some("/bin/zsh".to_string());
+        let named = |child, holder| parent_holder_image(child, || holder, image);
+        assert_eq!(named(Some(2_000), Some(1_000)), image());
+        assert_eq!(named(Some(2_000), Some(2_000)), image());
+        assert_eq!(named(Some(2_000), Some(2_001)), None);
+        assert_eq!(named(Some(2_000), None), None);
+        assert_eq!(named(None, Some(1_000)), None);
+        // The parent exits while its image is read.
+        let asked = Cell::new(0);
+        let replaced = || {
+            asked.set(asked.get() + 1);
+            Some(if asked.get() == 1 { 1_000 } else { 9_000 })
+        };
+        assert_eq!(parent_holder_image(Some(2_000), replaced, image), None);
     }
 }
 

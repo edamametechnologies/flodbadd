@@ -28,7 +28,7 @@ status.
 | Platform | Packet capture | Kernel sensor | Without the sensor | Privileges |
 |---|---|---|---|---|
 | macOS | libpcap | Endpoint Security (`endpointsecurity`), macOS 13+ | libproc, FSEvents, `lsof` | Root; Endpoint Security also needs its entitlement and an embedded provisioning profile |
-| Linux | libpcap | eBPF via Aya (`ebpf`, x86_64 and aarch64, kernel 5.3+), fanotify | netstat2, inotify, `lsof` | `CAP_NET_RAW` for capture; root (`CAP_SYS_ADMIN`) for eBPF and fanotify |
+| Linux | libpcap | eBPF via Aya (`ebpf`, x86_64 and aarch64, kernel 5.8+), fanotify | netstat2, inotify, `lsof` | `CAP_NET_RAW` for capture; root (`CAP_SYS_ADMIN`) for eBPF and fanotify |
 | Windows | Npcap | ETW, two sessions (`etw`) | netstat2, open-handle queries | Administrator; ETW needs Administrator or LocalSystem |
 | iOS / Android | -- | -- | -- | The library builds (CI checks both); capture and the sensors are desktop only |
 
@@ -49,6 +49,7 @@ What each sensor adds:
 | Feature | Enables |
 |---|---|
 | `packetcapture` | Live packet capture, session tracking, DNS, process attribution |
+| `caller-lookup` | The processes behind a local connection (`local_peer`), without packet capture; `packetcapture` turns it on. Never with `appstore` |
 | `asyncpacketcapture` | Async channel-based packet delivery (with `packetcapture`) |
 | `fim` | File integrity monitoring (`notify`, BLAKE3 hashing) |
 | `endpointsecurity` | macOS Endpoint Security sensor |
@@ -100,6 +101,9 @@ async fn main() -> anyhow::Result<()> {
     capture.start(&interfaces).await?;
 
     tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+
+    // What is captured now, and what ended without being asked
+    println!("Capturing on {:?}", capture.capture_run().await.running);
 
     // false = every session; true = only those modified since the last call
     let sessions = capture.get_sessions(false).await;
@@ -270,7 +274,7 @@ Rust names these documents cite still exist; CI runs it.
 - All analysis runs on the device. The library's own outbound traffic is the
   download of its public data models, the DNS lookups below, and the probes of
   LAN discovery when it is used.
-- While a capture runs, the library asks public DNS services for the host
+- While a capture runs, the library by default asks public DNS services for the host
   names of the source and destination addresses of the sessions, local ones
   included: Google (8.8.8.8, 8.8.4.4), then Cloudflare (1.1.1.1, 1.0.0.1),
   then Quad9 (9.9.9.9, 149.112.112.112), or their IPv6 addresses, each asked
@@ -279,6 +283,8 @@ Rust names these documents cite still exist; CI runs it.
   public address of the device. An address the capture already named from an
   observed DNS answer is normally not looked up. A caller that turns on the
   measurement of destination names also has the names found looked up there.
+  `FlodbaddCapture::set_name_lookup` asks the device's own resolvers instead
+  (`NameLookup::System`), or nobody (`NameLookup::None`).
 - The process-event stream never stores a command line: only a SHA-256 digest
   of it and the argument count.
 - The kernel tables hold process identities and file paths, bounded and

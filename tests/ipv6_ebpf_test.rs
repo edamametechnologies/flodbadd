@@ -6,6 +6,9 @@
 //! - DNS queries over IPv6
 //! - Mixed IPv4/IPv6 scenarios
 
+#[cfg(all(target_os = "linux", feature = "ebpf"))]
+mod ebpf_sensor;
+
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::time::Duration;
 
@@ -17,6 +20,8 @@ fn test_l7_ebpf_ipv6_status() {
 
     println!("L7 eBPF available: {}", available);
     println!("L7 eBPF status: {}", status);
+    #[cfg(all(target_os = "linux", feature = "ebpf"))]
+    ebpf_sensor::runs();
 
     // On Linux with eBPF support, status should mention tcp_set_state
     // which handles both IPv4 and IPv6

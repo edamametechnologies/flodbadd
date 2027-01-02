@@ -1329,6 +1329,34 @@ impl Table {
         files
     }
 
+    /// Give the rows whose process is known by no image, or by its file name
+    /// only, the path `image_of` (pid, start) knows by now: a sensor can read
+    /// an operation before the record that names its process's image. A file
+    /// whose row was named is served again.
+    #[cfg(any(target_os = "windows", test))]
+    fn name_late_images(&mut self, image_of: impl Fn(u32, u64) -> Option<String>) {
+        let rooted = |path: &str| path.contains(['/', '\\']);
+        for record in self.files.values_mut() {
+            let mut named = false;
+            for row in record.rows.iter_mut() {
+                let Some(started_at_ms) = row.writer.started_at_ms else {
+                    continue;
+                };
+                if rooted(&row.process_path) {
+                    continue;
+                }
+                if let Some(path) = image_of(row.writer.pid, started_at_ms).filter(|p| rooted(p)) {
+                    row.process_path = path;
+                    named = true;
+                }
+            }
+            if named {
+                self.seq += 1;
+                record.changed_seq = self.seq;
+            }
+        }
+    }
+
     fn rows_since(&self, since_seq: u64) -> Vec<FileRows> {
         let mut files: Vec<FileRows> = self
             .files
@@ -2253,6 +2281,8 @@ pub fn rows_since(
     // Read before the rows: every event delivered up to then is in them.
     let delivered_through_ms = delivered_through_ms();
     with_table(READ_RETRY_BUDGET, |table| {
+        #[cfg(target_os = "windows")]
+        table.name_late_images(crate::l7_etw::image_of_process);
         let since_seq = if instance == table.instance {
             table.rows_acked = table.rows_acked.max(since_seq);
             table.prune_tombstones(&COUNTERS);
@@ -2606,6 +2636,43 @@ mod tests {
     /// table of their own, as `process_events` tests its ring.
     fn new_table() -> (Table, Counters) {
         (Table::new(1_000), Counters::default())
+    }
+
+    /// A row recorded before its process's image was read gets the path once
+    /// it is known, and is served again; a row with a path is left alone, and
+    /// a process whose image is still unknown stays without one.
+    #[test]
+    fn a_row_without_an_image_is_named_once_the_image_is_known() {
+        let (mut table, counters) = new_table();
+        let path = "/s/projects/p/a.jsonl";
+        for (pid, image) in [(1, ""), (2, "node.exe"), (3, r"C:\kept\node.exe"), (4, "")] {
+            let operation = Operation {
+                process_path: image,
+                ..op(path, ops::WRITE, pid, 10 * u64::from(pid), 100)
+            };
+            put(&mut table, &counters, &operation);
+        }
+        let served = table.rows_since(0);
+        let seq = served[0].changed_seq;
+        let image_of = |pid: u32, started: u64| {
+            (pid < 4 && started == 10 * u64::from(pid)).then(|| format!(r"C:\now\{pid}.exe"))
+        };
+        table.name_late_images(image_of);
+        let again = table.rows_since(seq);
+        assert_eq!(again.len(), 1, "served again");
+        let images: Vec<&str> = again[0]
+            .rows
+            .iter()
+            .map(|row| row.process_path.as_str())
+            .collect();
+        assert_eq!(
+            images,
+            [r"C:\now\1.exe", r"C:\now\2.exe", r"C:\kept\node.exe", ""]
+        );
+        // Nothing new to say: nothing served.
+        let seq = again[0].changed_seq;
+        table.name_late_images(image_of);
+        assert!(table.rows_since(seq).is_empty());
     }
 
     fn put(table: &mut Table, counters: &Counters, operation: &Operation<'_>) {

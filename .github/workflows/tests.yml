@@ -289,11 +289,13 @@ jobs:
                   continue
                 fi
                 
-                if $PREFIX apt-get "$@"; then
+                # `$?` after an `if` is the status of the `if`, 0: keep the command's own.
+                RC=0
+                $PREFIX apt-get "$@" || RC=$?
+                if [ "$RC" -eq 0 ]; then
                   return 0
                 fi
                 
-                RC=$?
                 echo "apt-get $* failed (rc=$RC)"
                 if [ $RC -eq 100 ]; then
                   sudo dpkg --configure -a || true
@@ -393,6 +395,13 @@ jobs:
           "CXX_x86_64_pc_windows_msvc=$clang" >> $env:GITHUB_ENV
           "AR_x86_64_pc_windows_msvc=$llvmLib" >> $env:GITHUB_ENV
 
+      # Before the eBPF diagnostic and the full run, which leave files of root in
+      # target.
+      - name: Test the caller lookup without packet capture
+        if: ${{ matrix.platform == 'linux' || matrix.platform == 'macos' || matrix.platform == 'windows' }}
+        shell: bash
+        run: make caller_lookup_test
+
       - name: Run eBPF Diagnostic Test
         id: ebpf_test
         if: ${{ matrix.platform == 'linux' }}
@@ -472,7 +481,7 @@ jobs:
           fi
           if [ -z "$CLI_EXE" ]; then
             echo "Installing edamame_cli on demand via install.sh..."
-            curl --proto '=https' --tlsv1.2 -sSf \
+            curl --proto '=https' --tlsv1.2 --retry 5 --retry-delay 5 -sSf \
               https://raw.githubusercontent.com/edamametechnologies/edamame_cli/main/install.sh \
               | sh -s -- 2>&1 | sed 's/^/  /' || true
             if command -v edamame_cli >/dev/null 2>&1; then
@@ -754,7 +763,7 @@ jobs:
           fi
           # rustup only: the next step installs the toolchain
           # rust-toolchain.toml pins, so no stable is downloaded first.
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+          curl --proto '=https' --tlsv1.2 --retry 5 --retry-delay 5 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
           # Add rust to path for subsequent steps
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
 
@@ -830,7 +839,7 @@ jobs:
             echo "Installing edamame_cli on demand via install.sh..."
             SUDO=""
             command -v sudo >/dev/null 2>&1 && SUDO="sudo -E"
-            curl --proto '=https' --tlsv1.2 -sSf \
+            curl --proto '=https' --tlsv1.2 --retry 5 --retry-delay 5 -sSf \
               https://raw.githubusercontent.com/edamametechnologies/edamame_cli/main/install.sh \
               | $SUDO sh -s -- 2>&1 | sed 's/^/  /' || true
             if command -v edamame_cli >/dev/null 2>&1; then

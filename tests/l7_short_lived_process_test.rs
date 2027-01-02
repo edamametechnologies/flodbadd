@@ -7,11 +7,12 @@
     feature = "packetcapture"
 ))]
 
+#[cfg(all(target_os = "linux", feature = "ebpf"))]
+mod ebpf_sensor;
+
 use flodbadd::l7::FlodbaddL7;
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
 use flodbadd::l7::L7ResolutionSource;
-#[cfg(all(target_os = "linux", feature = "ebpf"))]
-use flodbadd::l7_ebpf;
 use flodbadd::sessions::{Protocol, Session};
 use serial_test::serial;
 use std::time::Duration;
@@ -85,11 +86,7 @@ async fn spawn_short_lived_tcp_connection() -> Option<(u32, u16, std::net::IpAdd
 #[tokio::test]
 #[serial]
 async fn test_ebpf_eager_resolution_short_lived_python() {
-    if !l7_ebpf::is_fully_functional() {
-        println!(
-            "Skipping -- eBPF not fully functional: {}",
-            l7_ebpf::ebpf_support()
-        );
+    if !ebpf_sensor::runs() {
         return;
     }
 
@@ -100,7 +97,7 @@ async fn test_ebpf_eager_resolution_short_lived_python() {
         .map(|o| o.status.success())
         .unwrap_or(false);
     if !python_ok {
-        println!("Skipping -- python3 not available on this platform");
+        ebpf_sensor::skip("python3 not available");
         return;
     }
 
@@ -279,8 +276,7 @@ async fn test_l7_resolver_resolves_running_process() {
 #[tokio::test]
 #[serial]
 async fn test_add_connection_does_not_create_none_placeholder_when_ebpf_available() {
-    if !l7_ebpf::is_fully_functional() {
-        println!("Skipping -- eBPF not fully functional");
+    if !ebpf_sensor::runs() {
         return;
     }
 

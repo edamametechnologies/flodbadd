@@ -1,5 +1,9 @@
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
+mod ebpf_sensor;
+
+#[cfg(all(target_os = "linux", feature = "ebpf"))]
 mod ebpf_integration_tests {
+    use super::ebpf_sensor;
     use flodbadd::l7_ebpf;
     use flodbadd::sessions::{Protocol, Session};
     use serial_test::serial;
@@ -17,12 +21,7 @@ mod ebpf_integration_tests {
         let available = l7_ebpf::is_available();
 
         if !available {
-            println!("eBPF not available on this system - skipping eBPF tests");
-            println!("This could be due to:");
-            println!("  - Not running on Linux");
-            println!("  - Insufficient privileges (need root or CAP_BPF)");
-            println!("  - Missing kernel features");
-            println!("  - eBPF program compilation failed");
+            ebpf_sensor::runs();
             return;
         }
 
@@ -41,9 +40,7 @@ mod ebpf_integration_tests {
     #[tokio::test]
     #[serial]
     async fn test_ebpf_basic_session_lookup() {
-        if !l7_ebpf::is_fully_functional() {
-            println!("Skipping test - eBPF not fully functional");
-            println!("Status: {}", l7_ebpf::ebpf_support());
+        if !ebpf_sensor::runs() {
             return;
         }
 
@@ -80,9 +77,7 @@ mod ebpf_integration_tests {
     #[tokio::test]
     #[serial]
     async fn test_ebpf_with_real_connection() {
-        if !l7_ebpf::is_fully_functional() {
-            println!("Skipping test - eBPF not fully functional");
-            println!("Status: {}", l7_ebpf::ebpf_support());
+        if !ebpf_sensor::runs() {
             return;
         }
 
@@ -202,9 +197,7 @@ mod ebpf_integration_tests {
     #[tokio::test]
     #[serial]
     async fn test_ebpf_with_external_connection() {
-        if !l7_ebpf::is_fully_functional() {
-            println!("Skipping test - eBPF not fully functional");
-            println!("Status: {}", l7_ebpf::ebpf_support());
+        if !ebpf_sensor::runs() {
             return;
         }
 
@@ -285,9 +278,7 @@ mod ebpf_integration_tests {
     #[tokio::test]
     #[serial]
     async fn test_ebpf_session_data_structure() {
-        if !l7_ebpf::is_fully_functional() {
-            println!("Skipping test - eBPF not fully functional");
-            println!("Status: {}", l7_ebpf::ebpf_support());
+        if !ebpf_sensor::runs() {
             return;
         }
 
@@ -337,9 +328,7 @@ mod ebpf_integration_tests {
     #[tokio::test]
     #[serial]
     async fn test_ebpf_performance() {
-        if !l7_ebpf::is_fully_functional() {
-            println!("Skipping test - eBPF not fully functional");
-            println!("Status: {}", l7_ebpf::ebpf_support());
+        if !ebpf_sensor::runs() {
             return;
         }
 
@@ -396,9 +385,7 @@ mod ebpf_integration_tests {
     #[tokio::test]
     #[serial]
     async fn test_ebpf_error_handling() {
-        if !l7_ebpf::is_fully_functional() {
-            println!("Skipping test - eBPF not fully functional");
-            println!("Status: {}", l7_ebpf::ebpf_support());
+        if !ebpf_sensor::runs() {
             return;
         }
 
@@ -433,9 +420,7 @@ mod ebpf_integration_tests {
     #[tokio::test]
     #[serial]
     async fn test_ebpf_ipv6_connection() {
-        if !l7_ebpf::is_fully_functional() {
-            println!("Skipping IPv6 test - eBPF not fully functional");
-            println!("Status: {}", l7_ebpf::ebpf_support());
+        if !ebpf_sensor::runs() {
             return;
         }
 

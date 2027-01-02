@@ -93,6 +93,9 @@ pub struct SensitivePathsJSON {
     pub labels: HashMap<String, Vec<String>>,
     #[serde(deserialize_with = "tolerant::detection_fields")]
     pub watch_roots: WatchRootsJSON,
+    /// The watch roots a CI file monitor watches beside its workspace and
+    /// temp directories: the agents' own configuration (2.4.3).
+    pub watch_roots_ci: WatchRootsJSON,
     /// The watch roots whose FIM events are kept only when sensitive, temp or
     /// catalog-labelled (the generic per-user application-data trees, 2.0.8);
     /// every other watch root keeps all its events.
@@ -110,6 +113,9 @@ pub struct SensitivePathsDB {
     pub platform_patterns: HashMap<String, Vec<String>>,
     pub labels: HashMap<String, Vec<String>>,
     pub watch_roots: WatchRootsJSON,
+    /// The watch roots a CI file monitor watches beside its workspace and
+    /// temp directories: the agents' own configuration (2.4.3).
+    pub watch_roots_ci: WatchRootsJSON,
     /// The watch roots whose FIM events are kept only when sensitive, temp or
     /// catalog-labelled (the generic per-user application-data trees, 2.0.8);
     /// every other watch root keeps all its events.
@@ -169,6 +175,7 @@ impl SensitivePathsDB {
             platform_patterns: json.platform_patterns.clone(),
             labels: json.labels.clone(),
             watch_roots: json.watch_roots.clone(),
+            watch_roots_ci: json.watch_roots_ci.clone(),
             watch_roots_early_drop: json.watch_roots_early_drop.clone(),
             fim_excluded_path_patterns: json.fim_excluded_path_patterns.clone(),
             fim_forbidden_watch_roots: json.fim_forbidden_watch_roots.clone(),
@@ -263,7 +270,10 @@ lazy_static! {
             catalog_from_published_json,
         );
         match model {
+            #[cfg(not(test))]
             Ok(m) => m,
+            #[cfg(test)]
+            Ok(m) => crate::test_published::from_this_process(m),
             Err(e) => {
                 eprintln!(
                     "FATAL: Failed to initialize CloudModel for sensitive paths: {:?}",
@@ -295,6 +305,12 @@ fn build_fallback_labels() -> HashMap<String, Vec<String>> {
 fn build_fallback_watch_roots() -> WatchRootsJSON {
     embedded_catalog()
         .map(|db| db.watch_roots)
+        .unwrap_or_default()
+}
+
+fn build_fallback_watch_roots_ci() -> WatchRootsJSON {
+    embedded_catalog()
+        .map(|db| db.watch_roots_ci)
         .unwrap_or_default()
 }
 
@@ -338,6 +354,8 @@ lazy_static! {
         ArcSwap::from_pointee(build_fallback_labels());
     static ref WATCH_ROOTS_SNAPSHOT: ArcSwap<WatchRootsJSON> =
         ArcSwap::from_pointee(build_fallback_watch_roots());
+    static ref WATCH_ROOTS_CI_SNAPSHOT: ArcSwap<WatchRootsJSON> =
+        ArcSwap::from_pointee(build_fallback_watch_roots_ci());
     static ref WATCH_ROOTS_EARLY_DROP_SNAPSHOT: ArcSwap<WatchRootsJSON> =
         ArcSwap::from_pointee(build_fallback_watch_roots_early_drop());
     static ref FIM_EXCLUDED_PATTERNS_SNAPSHOT: ArcSwap<Vec<String>> =
@@ -357,6 +375,7 @@ pub async fn refresh_labels_snapshot() {
     let db = SENSITIVE_PATHS.data.read().await;
     LABELS_SNAPSHOT.store(Arc::new(db.labels.clone()));
     WATCH_ROOTS_SNAPSHOT.store(Arc::new(db.watch_roots.clone()));
+    WATCH_ROOTS_CI_SNAPSHOT.store(Arc::new(db.watch_roots_ci.clone()));
     WATCH_ROOTS_EARLY_DROP_SNAPSHOT.store(Arc::new(db.watch_roots_early_drop.clone()));
     let exclusions: Vec<String> = db
         .fim_excluded_path_patterns
@@ -499,9 +518,18 @@ pub async fn classify_sensitive_path_labels(paths: &[String]) -> Vec<String> {
 /// truth is `sensitive-paths-db.json::watch_roots` shipped via CloudModel
 /// with the embedded fallback as last-resort default.
 pub fn default_sensitive_watch_paths_for_home(home: &Path) -> Vec<PathBuf> {
-    let snap = WATCH_ROOTS_SNAPSHOT.load();
+    existing_roots(&WATCH_ROOTS_SNAPSHOT.load(), home)
+}
+
+/// The agents' own configuration directories a CI file monitor watches under
+/// `home` (`sensitive-paths-db.json::watch_roots_ci`), those that exist.
+pub fn ci_agent_watch_paths_for_home(home: &Path) -> Vec<PathBuf> {
+    existing_roots(&WATCH_ROOTS_CI_SNAPSHOT.load(), home)
+}
+
+fn existing_roots(roots: &WatchRootsJSON, home: &Path) -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    for entry in home_relative_entries(&snap) {
+    for entry in home_relative_entries(roots) {
         let p = home.join(entry);
         if p.exists() && !paths.contains(&p) {
             paths.push(p);
@@ -695,6 +723,7 @@ mod tests {
             "/platform_patterns/macos/0",
             "/labels/aws/0",
             "/fim_excluded_path_patterns/0",
+            "/watch_roots_ci/common_home_relative/0",
             "/watch_roots_early_drop/linux_home_relative/0",
             "/fim_forbidden_watch_roots/unix/0",
             "/credential_opens/hot_subpaths/0",
@@ -769,6 +798,26 @@ mod tests {
         assert!(early.macos_home_relative.is_empty());
     }
 
+    /// A CI monitor watches the agents' own configuration, which the
+    /// catalog names among the watch roots, and no credential directory: a
+    /// job's own steps write those.
+    #[test]
+    fn test_embedded_ci_roots_are_the_agents_configuration() {
+        let json = serde_json::from_str::<SensitivePathsJSON>(&sensitive_paths_json()).unwrap();
+        let ci = &json.watch_roots_ci;
+        assert_eq!(ci.common_home_relative, [".cursor", ".claude"]);
+        for entry in &ci.common_home_relative {
+            assert!(json.watch_roots.common_home_relative.contains(entry));
+        }
+        for platform in [
+            &ci.linux_home_relative,
+            &ci.macos_home_relative,
+            &ci.windows_home_relative,
+        ] {
+            assert!(platform.is_empty(), "{platform:?}");
+        }
+    }
+
     /// Every default root of this platform is in exactly one half of the
     /// split, in the early-drop half exactly when the catalog lists it.
     #[test]
@@ -827,16 +876,10 @@ mod tests {
     #[serial]
     async fn test_update_sensitive_paths() {
         let status = update("main", false).await.expect("Update failed");
-        // A FormatError means the published `sensitive-paths-db.json` does not
-        // parse with this code: every client keeps its embedded fallback and
-        // silently ignores the published catalog. That is a failure, not a
-        // transient state -- the release order publishes threatmodels first,
-        // so the published JSON carries every field the code on main reads.
-        assert!(
-            matches!(status, UpdateStatus::Updated | UpdateStatus::NotUpdated),
-            "Unexpected update status: {:?}",
-            status
-        );
+        // The catalog holds what is published: nothing to download.
+        assert_eq!(status, UpdateStatus::NotUpdated);
+        let status = update("main", true).await.expect("Update failed");
+        assert_eq!(status, UpdateStatus::Updated);
     }
 
     /// Regression guard: after an `update()` attempt the sync snapshot MUST serve

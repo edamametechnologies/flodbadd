@@ -17,6 +17,12 @@ mod burn_engine;
     feature = "packetcapture"
 ))]
 pub mod capture;
+/// How far the clock that stamps a capture's packets is behind the system's.
+/// Always compiled: the application reads it from its helper.
+pub mod capture_clock;
+/// How a capture task ended: asked, failed or killed. Always compiled: the
+/// application reads it from its helper.
+pub mod capture_end;
 /// Why a packet capture did not start, and when that is logged.
 #[cfg(all(
     any(target_os = "macos", target_os = "linux", target_os = "windows"),
@@ -95,11 +101,16 @@ pub mod l7_etw;
 #[cfg(target_os = "macos")]
 pub mod l7_macos;
 pub mod l7_trait;
+#[cfg(target_os = "linux")]
+pub mod linux_process;
+/// Whether this process downloads the published lists while it captures.
+pub mod list_updates;
 /// The processes holding the client end of a loopback connection, and the
 /// live parent chain of a process. Always compiled: the resolvers are gated
-/// inside, and a build without one answers unmeasured.
+/// inside (`caller-lookup`), and a build without one answers unmeasured.
 pub mod local_peer;
 pub mod mdns;
+pub mod name_lookup;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub mod neighbors;
 pub mod process_args;
@@ -139,6 +150,8 @@ pub mod profiles_db;
 pub mod resolver;
 pub mod sensitive_paths;
 pub mod sensitive_paths_db;
+/// What a reader of the session map has already been given.
+pub(crate) mod session_cursor;
 pub mod sessions;
 pub mod shared_infrastructure_db;
 #[cfg(all(
@@ -154,6 +167,8 @@ pub mod task;
 pub mod temp_paths;
 #[cfg(test)]
 mod test_logs;
+#[cfg(test)]
+mod test_published;
 pub mod vendor_vulns;
 pub mod vendor_vulns_db;
 pub mod vulnerability_info;

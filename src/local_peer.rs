@@ -111,10 +111,8 @@ fn normalized(address: SocketAddr) -> SocketAddr {
 #[cfg(any(
     test,
     target_os = "linux",
-    all(
-        feature = "packetcapture",
-        any(target_os = "macos", target_os = "windows")
-    )
+    target_os = "macos",
+    all(feature = "caller-lookup", target_os = "windows")
 ))]
 fn is_client_end(
     local: SocketAddr,
@@ -459,7 +457,7 @@ impl AcceptedPeer {
     }
 }
 
-#[cfg(all(feature = "packetcapture", target_os = "linux"))]
+#[cfg(all(feature = "caller-lookup", target_os = "linux"))]
 fn resolve_platform(server_local: SocketAddr, peer: SocketAddr) -> PeerLookup {
     let mut readable = false;
     let mut inode = None;
@@ -523,7 +521,7 @@ fn resolve_platform(server_local: SocketAddr, peer: SocketAddr) -> PeerLookup {
     PeerLookup::Found { holders }
 }
 
-#[cfg(all(feature = "packetcapture", target_os = "macos"))]
+#[cfg(all(feature = "caller-lookup", target_os = "macos"))]
 fn resolve_platform(server_local: SocketAddr, peer: SocketAddr) -> PeerLookup {
     let mut holders = Vec::new();
     for pid in crate::l7_macos::list_all_pids() {
@@ -549,7 +547,7 @@ fn resolve_platform(server_local: SocketAddr, peer: SocketAddr) -> PeerLookup {
     PeerLookup::Found { holders }
 }
 
-#[cfg(all(feature = "packetcapture", target_os = "windows"))]
+#[cfg(all(feature = "caller-lookup", target_os = "windows"))]
 fn resolve_platform(server_local: SocketAddr, peer: SocketAddr) -> PeerLookup {
     let sockets = match windows_tcp_sockets() {
         Ok(sockets) => sockets,
@@ -565,7 +563,7 @@ fn resolve_platform(server_local: SocketAddr, peer: SocketAddr) -> PeerLookup {
 
 /// The TCP table, IPv4 and IPv6: a dual-mode IPv6 client socket connected to
 /// an IPv4 server is in the IPv6 table, under the mapped address.
-#[cfg(all(feature = "packetcapture", target_os = "windows"))]
+#[cfg(all(feature = "caller-lookup", target_os = "windows"))]
 fn windows_tcp_sockets() -> Result<Vec<netstat2::SocketInfo>, netstat2::error::Error> {
     use netstat2::{get_sockets_info, AddressFamilyFlags, ProtocolFlags};
     get_sockets_info(
@@ -579,7 +577,7 @@ fn windows_tcp_sockets() -> Result<Vec<netstat2::SocketInfo>, netstat2::error::E
 /// socket. Pid 0 owns a connection in TIME_WAIT, and a connection the
 /// kernel itself holds is the System process's (pid 4): no process of the
 /// user's, so no owner.
-#[cfg(all(feature = "packetcapture", target_os = "windows"))]
+#[cfg(all(feature = "caller-lookup", target_os = "windows"))]
 fn windows_client_end_owners(
     sockets: &[netstat2::SocketInfo],
     server_local: SocketAddr,
@@ -610,13 +608,13 @@ fn windows_client_end_owners(
 
 /// The pid of the Windows System process (the kernel's own threads and
 /// handles): fixed by the OS.
-#[cfg(all(feature = "packetcapture", target_os = "windows"))]
+#[cfg(all(feature = "caller-lookup", target_os = "windows"))]
 const WINDOWS_SYSTEM_PID: u32 = 4;
 
 /// One batch of kernel record reads: the socket table read at the first
 /// pair that needs it, each process named read once.
 #[cfg(all(
-    feature = "packetcapture",
+    feature = "caller-lookup",
     any(target_os = "macos", target_os = "windows")
 ))]
 #[derive(Default)]
@@ -629,7 +627,7 @@ struct KernelBatch {
 }
 
 #[cfg(all(
-    feature = "packetcapture",
+    feature = "caller-lookup",
     any(target_os = "macos", target_os = "windows")
 ))]
 impl KernelBatch {
@@ -661,7 +659,7 @@ impl KernelBatch {
 
 /// The kernel's record of the client end on macOS: the `pcblist_n` row of
 /// the socket whose local end is `peer` and remote end `server_local`.
-#[cfg(all(feature = "packetcapture", target_os = "macos"))]
+#[cfg(all(feature = "caller-lookup", target_os = "macos"))]
 impl KernelBatch {
     fn record(&mut self, server_local: SocketAddr, peer: SocketAddr) -> KernelRecord {
         let table = self.table.get_or_insert_with(|| {
@@ -700,13 +698,13 @@ impl KernelBatch {
 
 /// One batch of kernel record reads on Linux: a map lookup per pair.
 #[cfg(not(all(
-    feature = "packetcapture",
+    feature = "caller-lookup",
     any(target_os = "macos", target_os = "windows")
 )))]
 struct KernelBatch;
 
 #[cfg(not(all(
-    feature = "packetcapture",
+    feature = "caller-lookup",
     any(target_os = "macos", target_os = "windows")
 )))]
 impl KernelBatch {
@@ -721,7 +719,7 @@ impl KernelBatch {
 
 /// The kernel's record of the client end on Linux: its connector, as the L7
 /// eBPF program filed it (`l7_ebpf::tcp_connector`).
-#[cfg(all(feature = "packetcapture", target_os = "linux"))]
+#[cfg(all(feature = "caller-lookup", target_os = "linux"))]
 fn kernel_record_platform(server_local: SocketAddr, peer: SocketAddr) -> KernelRecord {
     match crate::l7_ebpf::tcp_connector(peer, server_local) {
         crate::l7_ebpf::ConnectorLookup::Found {
@@ -747,7 +745,7 @@ fn kernel_record_platform(server_local: SocketAddr, peer: SocketAddr) -> KernelR
 
 /// The kernel's record of the client end on Windows: the socket's owner in
 /// the TCP table, the creator of the socket (the holders' own read).
-#[cfg(all(feature = "packetcapture", target_os = "windows"))]
+#[cfg(all(feature = "caller-lookup", target_os = "windows"))]
 impl KernelBatch {
     fn record(&mut self, server_local: SocketAddr, peer: SocketAddr) -> KernelRecord {
         let owners = match self
@@ -766,7 +764,7 @@ impl KernelBatch {
 }
 
 /// The kernel's record of a socket's owners on Windows.
-#[cfg(all(feature = "packetcapture", target_os = "windows"))]
+#[cfg(all(feature = "caller-lookup", target_os = "windows"))]
 fn kernel_record_of_owners(lookup: PeerLookup) -> KernelRecord {
     match lookup {
         PeerLookup::Found { holders } if !holders.is_empty() => KernelRecord::Named {
@@ -787,14 +785,14 @@ fn kernel_record_of_owners(lookup: PeerLookup) -> KernelRecord {
 
 /// No kernel record in this build or on this platform: unmeasured.
 #[cfg(not(all(
-    feature = "packetcapture",
+    feature = "caller-lookup",
     any(target_os = "linux", target_os = "macos", target_os = "windows")
 )))]
 fn kernel_record_platform(_server_local: SocketAddr, _peer: SocketAddr) -> KernelRecord {
     KernelRecord::unmeasured("kernel record not built")
 }
 
-#[cfg(all(feature = "packetcapture", target_os = "linux"))]
+#[cfg(all(feature = "caller-lookup", target_os = "linux"))]
 fn kernel_named(pid: u32, role: KernelRole) -> KernelNamed {
     let holder = holder(pid);
     KernelNamed {
@@ -812,7 +810,7 @@ fn kernel_named(pid: u32, role: KernelRole) -> KernelNamed {
 /// bytes. The layouts are the kernel's (`bsd/netinet/in_pcb.h`,
 /// `bsd/sys/socketvar.h`), packed on four bytes (both blocks are 104 bytes
 /// long); only their leading fields are read.
-#[cfg(all(feature = "packetcapture", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 mod pcblist {
     use std::ffi::{c_char, c_int, c_void};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -893,6 +891,9 @@ mod pcblist {
         pub remote: SocketAddr,
         pub last_pid: i32,
         pub effective_pid: i32,
+        /// The account whose credentials created the socket (`so_uid`); a
+        /// process that takes the socket over does not change it.
+        pub uid: u32,
     }
 
     /// A read of the table: the sockets served, and how many the header
@@ -959,15 +960,54 @@ mod pcblist {
         }
     }
 
+    /// The account field checked once per process, as [`layout_checked`]
+    /// checks the pids: the socket this process creates must carry the
+    /// account it acts as. Apart from it, so a system that fills that field
+    /// another way leaves the processes readable.
+    pub(super) fn account_checked() -> Result<(), &'static str> {
+        static CHECKED: std::sync::OnceLock<Result<(), &'static str>> = std::sync::OnceLock::new();
+        if let Some(checked) = CHECKED.get() {
+            return *checked;
+        }
+        match own_row_checks(|row| row.uid == own_account()) {
+            Some(checked) => *CHECKED.get_or_init(|| checked),
+            None => Err("socket table unreadable"),
+        }
+    }
+
+    /// The account this process acts as.
+    pub(super) fn own_account() -> u32 {
+        extern "C" {
+            fn geteuid() -> u32;
+        }
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        unsafe { geteuid() }
+    }
+
     /// `None`: the table (or a loopback pair) could not be had.
     fn self_check() -> Option<Result<(), &'static str>> {
+        own_row_checks(|_| true)
+    }
+
+    /// Whether the row of a connection this process makes to itself names
+    /// this process and `holds`; `None` when the table (or a loopback pair)
+    /// could not be had.
+    fn own_row_checks(holds: impl Fn(&PcbRow) -> bool) -> Option<Result<(), &'static str>> {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
         let server = listener.local_addr().ok()?;
         let client = std::net::TcpStream::connect(server).ok()?;
         let local = client.local_addr().ok()?;
         let (_accepted, _) = listener.accept().ok()?;
         let table = read()?;
-        Some(check_own_row(&table, local, server, std::process::id()))
+        let own_pid = std::process::id();
+        Some(
+            check_own_row(&table, local, server, own_pid).and_then(|()| {
+                match record_of(&table, server, local, own_pid) {
+                    Lookup::Row(row) if holds(&row) => Ok(()),
+                    _ => Err("layout unknown"),
+                }
+            }),
+        )
     }
 
     /// The self-check's verdict on a table.
@@ -1106,6 +1146,7 @@ mod pcblist {
                             remote,
                             last_pid: socket.so_last_pid,
                             effective_pid: socket.so_e_pid,
+                            uid: socket.so_uid,
                         });
                     } else {
                         table.invalid += 1;
@@ -1149,6 +1190,7 @@ mod pcblist {
                 remote: "127.0.0.1:54243".parse().unwrap(),
                 last_pid: 47331,
                 effective_pid: 0,
+                uid: 501,
             }]
         );
     }
@@ -1270,13 +1312,14 @@ mod pcblist {
     #[test]
     fn the_layout_checks_on_this_host() {
         assert_eq!(layout_checked(), Ok(()));
+        assert_eq!(account_checked(), Ok(()));
     }
 }
 
-/// No resolver in this build (no capture support) or on this platform:
+/// No resolver in this build (no `caller-lookup`) or on this platform:
 /// unmeasured, never "nobody holds it".
 #[cfg(not(all(
-    feature = "packetcapture",
+    feature = "caller-lookup",
     any(target_os = "linux", target_os = "macos", target_os = "windows")
 )))]
 fn resolve_platform(_server_local: SocketAddr, _peer: SocketAddr) -> PeerLookup {
@@ -1284,7 +1327,7 @@ fn resolve_platform(_server_local: SocketAddr, _peer: SocketAddr) -> PeerLookup 
 }
 
 #[cfg(all(
-    feature = "packetcapture",
+    feature = "caller-lookup",
     any(target_os = "linux", target_os = "macos", target_os = "windows")
 ))]
 fn holder(pid: u32) -> PeerHolder {
@@ -1309,7 +1352,7 @@ fn holder(pid: u32) -> PeerHolder {
 /// Whether the process holding `pid` is still running: `Some(false)` for
 /// one that exited (its object kept alive by a handle), `None` when it
 /// cannot be opened (gone, or not this process's to query).
-#[cfg(all(feature = "packetcapture", target_os = "windows"))]
+#[cfg(all(feature = "caller-lookup", target_os = "windows"))]
 fn windows_process_running(pid: u32) -> Option<bool> {
     use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows::Win32::System::Threading::{
@@ -1435,12 +1478,47 @@ fn owner_in_rows(
 }
 
 /// [`client_end_uids`] for one connection.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn client_end_uid(server_local: SocketAddr, peer: SocketAddr) -> Option<u32> {
     client_end_uids(&[(server_local, peer)])
         .into_iter()
         .next()
         .flatten()
+}
+
+/// The accounts that own the client ends of loopback TCP connections a
+/// server accepted, one per (`server_local`, `peer`) pair: the account
+/// whose credentials created the socket (`so_uid` in the kernel's socket
+/// table; a socket handed to another process keeps it). `None` for a pair
+/// whose end was not found, off the loopback, or when the table or that
+/// field of it could not be read. A reader that is not root is served its
+/// own account's sockets alone on some releases: another account's end then
+/// reads `None`, never as the reader's.
+///
+/// One read of the whole table, whatever the number of pairs. It lists no
+/// process, so it is built without `caller-lookup`, as on Linux.
+#[cfg(target_os = "macos")]
+pub fn client_end_uids(pairs: &[(SocketAddr, SocketAddr)]) -> Vec<Option<u32>> {
+    if pairs.is_empty() {
+        return Vec::new();
+    }
+    let table = pcblist::layout_checked()
+        .and_then(|()| pcblist::account_checked())
+        .ok()
+        .and_then(|()| pcblist::read());
+    pairs
+        .iter()
+        .map(|(server_local, peer)| {
+            let (server_local, peer) = (normalized(*server_local), normalized(*peer));
+            if !server_local.ip().is_loopback() || !peer.ip().is_loopback() {
+                return None;
+            }
+            match pcblist::record_of(table.as_ref()?, server_local, peer, std::process::id()) {
+                pcblist::Lookup::Row(row) => Some(row.uid),
+                pcblist::Lookup::NotFound | pcblist::Lookup::NotServed => None,
+            }
+        })
+        .collect()
 }
 
 /// Every row of `/proc/net/tcp` and `/proc/net/tcp6` (none of a table that
@@ -1840,7 +1918,7 @@ pub fn walk_live_chain_with(
 
 /// This host's running processes.
 #[cfg(all(
-    feature = "packetcapture",
+    feature = "caller-lookup",
     any(target_os = "linux", target_os = "macos", target_os = "windows")
 ))]
 struct HostReader {
@@ -1851,13 +1929,13 @@ struct HostReader {
 }
 
 #[cfg(all(
-    feature = "packetcapture",
+    feature = "caller-lookup",
     any(target_os = "linux", target_os = "macos", target_os = "windows")
 ))]
 fn host_reader() -> Option<HostReader> {
     #[cfg(target_os = "windows")]
     {
-        let mut system = sysinfo::System::new();
+        let mut system = sysinfo::System::new().ok()?;
         system.refresh_processes_specifics(
             sysinfo::ProcessesToUpdate::All,
             true,
@@ -1879,7 +1957,7 @@ fn host_reader() -> Option<HostReader> {
 
 /// No reader in this build or on this platform: the chain is unmeasured.
 #[cfg(not(all(
-    feature = "packetcapture",
+    feature = "caller-lookup",
     any(target_os = "linux", target_os = "macos", target_os = "windows")
 )))]
 fn host_reader() -> Option<NoReader> {
@@ -1887,13 +1965,13 @@ fn host_reader() -> Option<NoReader> {
 }
 
 #[cfg(not(all(
-    feature = "packetcapture",
+    feature = "caller-lookup",
     any(target_os = "linux", target_os = "macos", target_os = "windows")
 )))]
 struct NoReader;
 
 #[cfg(not(all(
-    feature = "packetcapture",
+    feature = "caller-lookup",
     any(target_os = "linux", target_os = "macos", target_os = "windows")
 )))]
 impl LiveProcessReader for NoReader {
@@ -1903,7 +1981,7 @@ impl LiveProcessReader for NoReader {
 }
 
 #[cfg(all(
-    feature = "packetcapture",
+    feature = "caller-lookup",
     any(target_os = "linux", target_os = "macos", target_os = "windows")
 ))]
 impl LiveProcessReader for HostReader {
@@ -1952,7 +2030,7 @@ impl LiveProcessReader for HostReader {
 }
 
 /// The image path of a running process; `None` when it cannot be read.
-#[cfg(all(feature = "packetcapture", target_os = "linux"))]
+#[cfg(all(feature = "caller-lookup", target_os = "linux"))]
 fn image_path(pid: u32) -> Option<String> {
     std::fs::read_link(format!("/proc/{pid}/exe"))
         .ok()
@@ -1960,14 +2038,14 @@ fn image_path(pid: u32) -> Option<String> {
         .filter(|path| !path.is_empty())
 }
 
-#[cfg(all(feature = "packetcapture", target_os = "macos"))]
+#[cfg(all(feature = "caller-lookup", target_os = "macos"))]
 fn image_path(pid: u32) -> Option<String> {
     crate::l7_macos::process_identity(pid)
         .map(|(_, path)| path)
         .filter(|path| !path.is_empty())
 }
 
-#[cfg(all(feature = "packetcapture", target_os = "windows"))]
+#[cfg(all(feature = "caller-lookup", target_os = "windows"))]
 fn image_path(pid: u32) -> Option<String> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{
@@ -2219,6 +2297,37 @@ mod tests {
         }
     }
 
+    /// The owner of a loopback connection's client end is this process's
+    /// account, as the kernel's socket table carries it; an end no socket
+    /// has, and a peer off the loopback, name no one.
+    #[cfg(all(feature = "caller-lookup", target_os = "macos"))]
+    #[test]
+    fn the_client_ends_owner_is_read_from_the_socket_table() {
+        let uid = pcblist::own_account();
+        for bind in ["127.0.0.1:0", "[::1]:0"] {
+            let Ok(listener) = std::net::TcpListener::bind(bind) else {
+                continue;
+            };
+            let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (accepted, peer) = listener.accept().unwrap();
+            let server_local = accepted.local_addr().unwrap();
+            let off_loopback: SocketAddr = "10.0.0.1:4000".parse().unwrap();
+            let nobody = SocketAddr::new(peer.ip(), 1);
+            assert_eq!(
+                client_end_uids(&[
+                    (server_local, peer),
+                    (server_local, nobody),
+                    (server_local, off_loopback)
+                ]),
+                vec![Some(uid), None, None],
+                "{bind}"
+            );
+            assert_eq!(client_end_uid(server_local, peer), Some(uid), "{bind}");
+            assert!(client_end_uids(&[]).is_empty());
+            drop(client);
+        }
+    }
+
     /// A row of `/proc/net/tcp` no process holds (inode 0, its uid column
     /// 0) names no owner.
     #[cfg(target_os = "linux")]
@@ -2329,7 +2438,7 @@ mod tests {
     /// Without a resolver in the build, every lookup and every walk is
     /// unmeasured, never "nobody" or "root".
     #[cfg(not(all(
-        feature = "packetcapture",
+        feature = "caller-lookup",
         any(target_os = "linux", target_os = "macos", target_os = "windows")
     )))]
     #[test]
@@ -2618,7 +2727,7 @@ mod tests {
     }
 
     #[cfg(all(
-        feature = "packetcapture",
+        feature = "caller-lookup",
         any(target_os = "linux", target_os = "macos", target_os = "windows")
     ))]
     mod live {

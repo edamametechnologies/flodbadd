@@ -20,7 +20,7 @@ mod linux {
     use aya::Pod as AyaPod;
     use aya::{
         maps::{HashMap as AyaHashMap, MapData},
-        Ebpf,
+        Ebpf, EbpfLoader,
     };
     use bytemuck::{Pod, Zeroable};
     use once_cell::sync::OnceCell;
@@ -68,8 +68,12 @@ mod linux {
         uid: u32,
         start_time: u64,
         process_name: [u8; 16],
-        process_path: [u8; 256],
+        process_path: [u8; 128],
         username: [u8; 32],
+        process_start_ns: u64,
+        parent_start_ns: u64,
+        parent_pid: u32,
+        pad: u32,
     }
 
     unsafe impl AyaPod for ProcessInfo {}
@@ -157,14 +161,16 @@ mod linux {
     /// `/proc/<pid>/exe` lookups would otherwise re-trigger the probe), the
     /// PTRACE_MODE bits that count (ATTACH only by default) and the thread
     /// that resolves task-access images (`view_tid`, registered by that
-    /// thread itself, [`ImageResolver::register`]).
+    /// thread itself, [`ImageResolver::register`]), or without the kernel's
+    /// types the thread that looks the running processes up and the one it
+    /// looks up now (`view_pid`, [`RunningProcessLookup`]).
     #[repr(C)]
     #[derive(Clone, Copy, Debug, Default)]
     struct TaskAccessCfg {
         self_tgid: u32,
         mode_mask: u32,
         view_tid: u32,
-        _pad: u32,
+        view_pid: u32,
     }
     unsafe impl AyaPod for TaskAccessCfg {}
 
@@ -197,9 +203,35 @@ mod linux {
         }
     }
 
-    /// Size of `struct proc_event` up to the image identity, and with it.
+    /// Size of `struct proc_event` up to the image identity, and with what
+    /// follows it ([`EventProcesses`]).
     const PROC_EVENT_TEXT_END: usize = 16 + 256;
-    const PROC_EVENT_LEN: usize = PROC_EVENT_TEXT_END + 24;
+    const PROC_EVENT_LEN: usize = PROC_EVENT_TEXT_END + 48;
+
+    /// What a process event carries of its processes besides their pids, in
+    /// `struct proc_event` after the image identity (`requester_uid`,
+    /// `start_ns`, `ppid_start_ns`, `requester_ppid`). 0: not read. What
+    /// the two times say depends on [`KernelTypes`].
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    struct EventProcesses {
+        requester_uid: u32,
+        start_ns: u64,
+        ppid_start_ns: u64,
+        requester_ppid: u32,
+    }
+
+    impl EventProcesses {
+        /// `None` for a record without them.
+        fn of(bytes: &[u8]) -> Option<Self> {
+            let tail = bytes.get(PROC_EVENT_TEXT_END + 20..PROC_EVENT_LEN)?;
+            Some(Self {
+                requester_uid: u32::from_ne_bytes(tail[0..4].try_into().ok()?),
+                start_ns: u64::from_ne_bytes(tail[4..12].try_into().ok()?),
+                ppid_start_ns: u64::from_ne_bytes(tail[12..20].try_into().ok()?),
+                requester_ppid: u32::from_ne_bytes(tail[20..24].try_into().ok()?),
+            })
+        }
+    }
 
     /// The image identity a process event carries (`image_ino`, `image_dev`,
     /// `image_gen`, `image_valid` after the text slot); `None` when the
@@ -246,8 +278,6 @@ mod linux {
         /// Register the calling thread as the one whose procfs lookups the
         /// program records. Until it succeeds, no task access is checked.
         fn register(&mut self) {
-            // SAFETY: gettid takes no argument and cannot fail.
-            let tid = unsafe { nix::libc::syscall(nix::libc::SYS_gettid) } as u32;
             let mut cfg = match self.cfg.get(&0, 0) {
                 Ok(cfg) => cfg,
                 Err(e) => {
@@ -258,8 +288,8 @@ mod linux {
                     return;
                 }
             };
-            cfg.view_tid = tid;
-            match self.cfg.set(0, cfg, 0) {
+            cfg.view_tid = current_tid();
+            match self.cfg.set(0, &cfg, 0) {
                 Ok(()) => self.registered = true,
                 Err(e) => warn!(
                     "task_access_cfg not updated: {} (task-access images unchecked)",
@@ -285,12 +315,12 @@ mod linux {
             &self,
             pid: u32,
             at_access: Option<crate::process_events::ImageIdentity>,
-        ) -> (String, bool) {
+        ) -> (Option<String>, bool) {
             let mut reads: [(Option<String>, Option<crate::process_events::ImageIdentity>); 2] =
                 [(None, None), (None, None)];
             for read in reads.iter_mut() {
                 let Some(since_ns) = monotonic_now_ns() else {
-                    return (proc_exe(pid).unwrap_or_default(), false);
+                    return (proc_exe(pid), false);
                 };
                 read.0 = proc_exe(pid);
                 read.1 = self.image_since(pid, since_ns);
@@ -303,8 +333,156 @@ mod linux {
                 ],
             );
             let [(first, _), (second, _)] = reads;
-            (first.or(second).unwrap_or_default(), verified)
+            (first.or(second), verified)
         }
+    }
+
+    /// Without the kernel's types the program knows the target of a task
+    /// access by the address of its main thread only, and records which
+    /// process that is when it sees it exec or fork. Of the processes that
+    /// run before, this tells it: the thread of the rundown says which
+    /// process it looks up, and the program sees the task the lookup is of.
+    struct RunningProcessLookup {
+        cfg: aya::maps::Array<MapData, TaskAccessCfg>,
+    }
+
+    impl RunningProcessLookup {
+        /// The calling thread looks `pid` up in `/proc` next; 0: no more.
+        fn next(&mut self, pid: u32) {
+            let Ok(mut cfg) = self.cfg.get(&0, 0) else {
+                return;
+            };
+            cfg.view_tid = if pid == 0 { 0 } else { current_tid() };
+            cfg.view_pid = pid;
+            if let Err(e) = self.cfg.set(0, &cfg, 0) {
+                debug!("task_access_cfg not updated: {} (non-critical)", e);
+            }
+        }
+    }
+
+    fn current_tid() -> u32 {
+        // SAFETY: gettid takes no argument and cannot fail.
+        unsafe { nix::libc::syscall(nix::libc::SYS_gettid) as u32 }
+    }
+
+    /// What the status line says of a sensor that runs without the kernel's
+    /// types.
+    const NO_KERNEL_TYPES: &str = "; process starts and images not read from the kernel (no BTF \
+         at /sys/kernel/btf/vmlinux), processes compared by time";
+
+    /// Whether the program reads the kernel's structures: the sensor's state
+    /// that says what the times of its records are.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum KernelTypes {
+        /// The object was relocated against the kernel's BTF: a record gives
+        /// the start of each process it names.
+        Known,
+        /// This kernel shows no BTF: the program reads none of its
+        /// structures, and a record gives a moment at which each process it
+        /// names held its pid (`kernel_types` in `l7_ebpf.c`).
+        Unknown,
+    }
+
+    impl KernelTypes {
+        /// The process a record names by its pid and the time beside it.
+        fn process(self, pid: u32, time_ns: u64) -> Option<ProcessRef> {
+            match self {
+                Self::Known => ProcessRef::at_event(pid, time_ns),
+                Self::Unknown => holder_at(pid, time_ns),
+            }
+        }
+    }
+
+    /// The process that held `pid` at a moment the program recorded
+    /// (nanoseconds on the boot clock), when it still does: it started by
+    /// then. In other namespaces than the kernel's first, `/proc` shows other
+    /// pids or other times.
+    fn holder_at(pid: u32, moment_ns: u64) -> Option<ProcessRef> {
+        crate::linux_process::in_initial_namespaces()
+            .then(|| ProcessRef::holding_at(pid, BootTicks::from_ns(moment_ns)?))
+            .flatten()
+    }
+
+    /// The object without its CO-RE relocations, for a kernel that shows no
+    /// BTF to apply them against: the loader refuses an object that has any.
+    /// Their table is emptied where the header of `.BTF.ext` gives its
+    /// length, and nothing else changes. The instructions keep the offsets
+    /// they were compiled with, which are no kernel's: the program reads
+    /// nothing through them then ([`KernelTypes::Unknown`]).
+    fn without_relocations(object: &[u8]) -> Result<Vec<u8>, &'static str> {
+        /// Where the header holds the length of the relocation table, and
+        /// the length of a header that has one.
+        const CORE_RELO_LEN: usize = 28;
+        const HEADER_WITH_CORE_RELO: u32 = 32;
+        const BTF_MAGIC: u16 = 0xeb9f;
+
+        let section = elf_section(object, b".BTF.ext")?;
+        let header = object
+            .get(section.clone())
+            .filter(|header| le_u16(header, 0) == Some(BTF_MAGIC))
+            .ok_or("its .BTF.ext is not one")?;
+        let mut copy = object.to_vec();
+        if le_u32(header, 4).ok_or("its .BTF.ext is cut short")? >= HEADER_WITH_CORE_RELO {
+            let length = section.start + CORE_RELO_LEN;
+            copy.get_mut(length..length + 4)
+                .filter(|_| length + 4 <= section.end)
+                .ok_or("its .BTF.ext is cut short")?
+                .fill(0);
+        }
+        Ok(copy)
+    }
+
+    /// Where the section `name` of a little-endian ELF64 file lies in it.
+    fn elf_section(file: &[u8], name: &[u8]) -> Result<std::ops::Range<usize>, &'static str> {
+        const CUT_SHORT: &str = "its ELF headers are cut short";
+        // e_ident: the magic, ELFCLASS64, ELFDATA2LSB.
+        if file.get(..6) != Some(b"\x7fELF\x02\x01".as_slice()) {
+            return Err("it is not a little-endian ELF64 file");
+        }
+        let headers = le_usize(file, 0x28).ok_or(CUT_SHORT)?;
+        let header_size = usize::from(le_u16(file, 0x3a).ok_or(CUT_SHORT)?);
+        let count = usize::from(le_u16(file, 0x3c).ok_or(CUT_SHORT)?);
+        let names_index = usize::from(le_u16(file, 0x3e).ok_or(CUT_SHORT)?);
+        let header = |index: usize| {
+            let start = headers.checked_add(index.checked_mul(header_size)?)?;
+            file.get(start..start.checked_add(header_size)?)
+        };
+        // sh_offset and sh_size.
+        let body = |header: &[u8]| {
+            let start = le_usize(header, 0x18)?;
+            let range = start..start.checked_add(le_usize(header, 0x20)?)?;
+            file.get(range.clone()).map(|_| range)
+        };
+        let names = header(names_index).and_then(body).ok_or(CUT_SHORT)?;
+        let names = &file[names];
+        (0..count)
+            .filter_map(header)
+            .find(|header| {
+                le_u32(header, 0)
+                    .and_then(|at| names.get(at as usize..))
+                    .and_then(|rest| rest.split(|byte| *byte == 0).next())
+                    == Some(name)
+            })
+            .and_then(body)
+            .ok_or("it has no such section")
+    }
+
+    fn le_u16(bytes: &[u8], at: usize) -> Option<u16> {
+        Some(u16::from_le_bytes(
+            bytes.get(at..at.checked_add(2)?)?.try_into().ok()?,
+        ))
+    }
+
+    fn le_u32(bytes: &[u8], at: usize) -> Option<u32> {
+        Some(u32::from_le_bytes(
+            bytes.get(at..at.checked_add(4)?)?.try_into().ok()?,
+        ))
+    }
+
+    fn le_usize(bytes: &[u8], at: usize) -> Option<usize> {
+        u64::from_le_bytes(bytes.get(at..at.checked_add(8)?)?.try_into().ok()?)
+            .try_into()
+            .ok()
     }
 
     /// `PTRACE_MODE_ATTACH` (kernel `include/linux/ptrace.h`).
@@ -362,29 +540,22 @@ mod linux {
         })
     }
 
-    /// Parent pid from `/proc/<pid>/stat` (field after the `)`-terminated
-    /// comm, then state, then ppid) for processes whose fork predates the
-    /// tracepoint attach; short-lived processes may already be gone.
-    fn proc_ppid(pid: u32) -> Option<u32> {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        let rest = stat.rsplit_once(')')?.1;
-        rest.split_whitespace().nth(1)?.parse().ok()
-    }
-
-    fn proc_exe(pid: u32) -> Option<String> {
-        std::fs::read_link(format!("/proc/{pid}/exe"))
-            .ok()
-            .map(|p| p.to_string_lossy().to_string())
-    }
+    use crate::linux_process::{exe_path as proc_exe, BootTicks, ProcessRef};
 
     /// Consumer thread for the `proc_events` ringbuf (the process-event
     /// stream). Monitoring role only (fail-open: absence of the map or a
     /// spawn failure degrades to "no stream"). Exec argv is read from /proc
-    /// at delivery time and immediately digested (argv carries secrets) --
-    /// raw argv is never stored.
+    /// at delivery time, of the process the event names only
+    /// ([`ProcessRef::read`]), and immediately digested (argv carries
+    /// secrets) -- raw argv is never stored. Without the tracepoint of the program
+    /// starts (`starts_attached` false) the ring holds task accesses and
+    /// connects only: the process stream is not marked delivered, so that no
+    /// reader takes a start it does not find for one that did not happen.
     fn spawn_proc_event_thread(
         mut ring: aya::maps::RingBuf<aya::maps::MapData>,
         mut resolver: Option<ImageResolver>,
+        starts_attached: bool,
+        kernel_types: KernelTypes,
     ) {
         if let Err(e) = std::thread::Builder::new()
             .name("proc-events-ebpf".into())
@@ -404,11 +575,13 @@ mod linux {
                     let mut drained = false;
                     while let Some(item) = ring.next() {
                         drained = true;
-                        handle_proc_event_bytes(&item, resolver.as_ref());
+                        handle_proc_event_bytes(&item, resolver.as_ref(), kernel_types);
                     }
-                    crate::process_events::note_delivered_through(
-                        pass_started_ms.saturating_sub(EBPF_DELIVERY_SLACK_MS),
-                    );
+                    if starts_attached {
+                        crate::process_events::note_delivered_through(
+                            pass_started_ms.saturating_sub(EBPF_DELIVERY_SLACK_MS),
+                        );
+                    }
                     if !drained {
                         std::thread::sleep(std::time::Duration::from_millis(25));
                     }
@@ -440,7 +613,7 @@ mod linux {
     /// handed out again names a younger process). Rows go parent first, so
     /// a consumer binds a running agent's existing children through it.
     /// A process whose image cannot be read (a kernel thread) is left out.
-    fn rundown_running_processes() -> usize {
+    fn rundown_running_processes(mut lookup: Option<RunningProcessLookup>) -> usize {
         use crate::process_events as pe;
         let Ok(entries) = std::fs::read_dir("/proc") else {
             return 0;
@@ -464,6 +637,9 @@ mod linux {
             let Some((ppid, start)) = pe::linux_parent_and_start(pid) else {
                 continue;
             };
+            if let Some(lookup) = lookup.as_mut() {
+                lookup.next(pid);
+            }
             let Some(image) = proc_exe(pid).filter(|path| !path.is_empty()) else {
                 continue;
             };
@@ -472,6 +648,9 @@ mod linux {
             }
             rows.push((pid, ppid, start));
             images.push(image);
+        }
+        if let Some(lookup) = lookup.as_mut() {
+            lookup.next(0);
         }
         let starts: std::collections::HashMap<u32, Option<u64>> =
             rows.iter().map(|(pid, _, start)| (*pid, *start)).collect();
@@ -541,11 +720,11 @@ mod linux {
     /// The process delivery mark is withheld from before the consumer's
     /// first pass until the rundown has pushed its rows (the caller calls
     /// `process_events::rundown_started`).
-    fn spawn_proc_rundown() {
+    fn spawn_proc_rundown(lookup: Option<RunningProcessLookup>) {
         if let Err(e) = std::thread::Builder::new()
             .name("proc-rundown-ebpf".into())
-            .spawn(|| {
-                let recorded = rundown_running_processes();
+            .spawn(move || {
+                let recorded = rundown_running_processes(lookup);
                 crate::process_events::rundown_finished();
                 info!(
                     "eBPF process rundown: {} running process(es) recorded",
@@ -558,7 +737,11 @@ mod linux {
         }
     }
 
-    fn handle_proc_event_bytes(bytes: &[u8], resolver: Option<&ImageResolver>) {
+    fn handle_proc_event_bytes(
+        bytes: &[u8],
+        resolver: Option<&ImageResolver>,
+        kernel_types: KernelTypes,
+    ) {
         use crate::process_events as pe;
         if bytes.len() < 16 {
             return;
@@ -570,6 +753,26 @@ mod linux {
         let uid = word(12);
         let text_bytes = &bytes[16..bytes.len().min(PROC_EVENT_TEXT_END)];
         let image_identity = event_image_identity(bytes);
+        let processes = EventProcesses::of(bytes).unwrap_or_default();
+        // The processes of the two pids, by the times beside them: what is
+        // read from `/proc` below is theirs, or is not taken. A fork's own
+        // time is its child's start, and a connect's only a moment at which
+        // the process ran, whatever the program reads of the kernel.
+        let process = match raw_kind {
+            2 => ProcessRef::at_event(pid, processes.start_ns),
+            5 => holder_at(pid, processes.start_ns),
+            _ => kernel_types.process(pid, processes.start_ns),
+        };
+        let ppid_process = kernel_types.process(ppid, processes.ppid_start_ns);
+        // Without the kernel's types the program knows the parent of a
+        // process it saw forked only: of another one, it is the parent now.
+        let parent_now = || match kernel_types {
+            KernelTypes::Known => None,
+            KernelTypes::Unknown => process.and_then(|process| process.parent()),
+        };
+        let image_of = |process: Option<ProcessRef>| {
+            process.and_then(|process| process.image_path().or_else(|| process.recorded_image()))
+        };
         let end = text_bytes
             .iter()
             .position(|&b| b == 0)
@@ -585,21 +788,18 @@ mod linux {
 
         let event = match raw_kind {
             1 => {
-                // Exec: `text` is the binary path from the tracepoint;
-                // argv comes from /proc at delivery time (short-lived
-                // processes may already be gone -> unmeasured None).
-                let argv: Option<Vec<String>> = std::fs::read(format!("/proc/{pid}/cmdline"))
-                    .ok()
-                    .map(|raw| {
-                        raw.split(|b| *b == 0)
-                            .filter(|part| !part.is_empty())
-                            .map(|part| String::from_utf8_lossy(part).to_string())
-                            .collect()
-                    })
-                    .filter(|argv: &Vec<String>| !argv.is_empty());
-                // Kernel-vouched ppid when the fork was seen after attach;
-                // otherwise /proc (near-kernel-time, may already be gone).
-                let ppid = (ppid > 0).then_some(ppid).or_else(|| proc_ppid(pid));
+                // Exec: `text` is the binary path from the tracepoint; the
+                // parent is the process that forked it, or for one forked
+                // before the programs attached its parent at the exec. The
+                // arguments come from /proc at delivery time, and the
+                // parent's image from there or from the stream's record of
+                // its start: a process that is gone by then, or whose pid
+                // another one holds, leaves them unmeasured.
+                let argv = process.and_then(|process| process.arguments());
+                let (ppid, ppid_process) = match (ppid > 0).then_some(ppid) {
+                    Some(ppid) => (Some(ppid), ppid_process),
+                    None => parent_now().map_or((None, None), |(pid, parent)| (Some(pid), parent)),
+                };
                 pe::ProcessEvent {
                     timestamp_ms: pe::now_ms(),
                     kind: pe::ProcessEventKind::Exec,
@@ -608,7 +808,7 @@ mod linux {
                     uid: Some(uid),
                     process_name: basename(&text),
                     process_path: text,
-                    parent_process_path: ppid.and_then(proc_exe),
+                    parent_process_path: image_of(ppid_process),
                     argv_sha256: argv.as_deref().and_then(pe::argv_digest),
                     argv_len: argv.as_ref().map(|a| a.len() as u32),
                     signing_id: None,
@@ -620,7 +820,7 @@ mod linux {
                     task_access_mode: None,
                     task_access_mask: None,
                     net_dst: None,
-                    process_start_ms: pe::process_start_ms(pid),
+                    process_start_ms: process.and_then(|process| process.start_ms()),
                     creator_verified: None,
                     creator_pid: None,
                     creator_start_ms: None,
@@ -654,7 +854,7 @@ mod linux {
                 task_access_mode: None,
                 task_access_mask: None,
                 net_dst: None,
-                process_start_ms: (raw_kind == 2).then(|| pe::process_start_ms(pid)).flatten(),
+                process_start_ms: process.and_then(|process| process.start_ms()),
                 creator_verified: None,
                 creator_pid: None,
                 creator_start_ms: None,
@@ -665,33 +865,55 @@ mod linux {
             4 => {
                 // ptrace_may_access(target, mode): ppid slot = target tgid,
                 // uid slot = PTRACE_MODE bits, text = target comm, then the
-                // requester's image identity at the access. Resolve both
-                // images from /proc at delivery (best effort; a short-lived
-                // target may already be gone, in which case the kernel comm
-                // stands in for its path). The requester's path is read
+                // requester's image identity at the access, its uid and
+                // parent, and both starts. Resolve both images from /proc at
+                // delivery, each of the process its start names; one that is
+                // gone is named by the stream's record of its start, and a
+                // target without one by its kernel comm. The requester's
+                // path is read
                 // after the access: it names the image that made the access
                 // only if the requester ran that image when it was read (an
                 // exec in place in between would name another), which the
-                // program's record of this thread's lookups tells.
+                // program's record of this thread's lookups tells. Without
+                // the kernel's types it cannot be told, and the target is
+                // named when the program knows its task.
                 let target_pid = (ppid > 0).then_some(ppid);
                 let (requester_path, image_verified) = match resolver {
                     Some(resolver) => {
-                        let (path, verified) = resolver.requester_image(pid, image_identity);
-                        (path, Some(verified))
+                        let read = process.and_then(|process| {
+                            process.read(|pid| {
+                                let (path, verified) =
+                                    resolver.requester_image(pid, image_identity);
+                                Some((path?, verified))
+                            })
+                        });
+                        match read {
+                            Some((path, verified)) => (Some(path), Some(verified)),
+                            None => (
+                                process.and_then(|process| process.recorded_image()),
+                                Some(false),
+                            ),
+                        }
                     }
-                    None => (proc_exe(pid).unwrap_or_default(), None),
+                    None => (
+                        image_of(process),
+                        (kernel_types == KernelTypes::Unknown).then_some(false),
+                    ),
                 };
-                let target_path = target_pid
-                    .and_then(proc_exe)
-                    .or_else(|| (!text.is_empty()).then(|| text.clone()));
+                let requester_path = requester_path.unwrap_or_default();
+                let target_path =
+                    image_of(ppid_process).or_else(|| (!text.is_empty()).then(|| text.clone()));
                 pe::ProcessEvent {
                     timestamp_ms: pe::now_ms(),
                     kind: pe::ProcessEventKind::TaskAccess,
                     pid,
-                    ppid: proc_ppid(pid),
+                    ppid: (processes.requester_ppid > 0)
+                        .then_some(processes.requester_ppid)
+                        .or_else(|| parent_now().map(|(pid, _)| pid)),
                     // The PTRACE_MODE word rides in the `uid` slot on the
-                    // wire only; the event's uid is the requester's real uid.
-                    uid: proc_uid(pid),
+                    // wire only; the event's uid is the requester's real
+                    // uid, which the record carries apart.
+                    uid: (processes.start_ns != 0).then_some(processes.requester_uid),
                     process_name: basename(&requester_path),
                     process_path: requester_path,
                     parent_process_path: None,
@@ -709,7 +931,7 @@ mod linux {
                     task_access_mode: Some(uid & 0x3),
                     task_access_mask: Some(uid),
                     net_dst: None,
-                    process_start_ms: None,
+                    process_start_ms: process.and_then(|process| process.start_ms()),
                     creator_verified: None,
                     creator_pid: None,
                     creator_start_ms: None,
@@ -738,7 +960,9 @@ mod linux {
                 };
                 let comm_end = raw[20..36].iter().position(|&b| b == 0).unwrap_or(16);
                 let comm = String::from_utf8_lossy(&raw[20..20 + comm_end]).to_string();
-                let path = proc_exe(pid).unwrap_or_default();
+                let path = process
+                    .and_then(|process| process.image_path())
+                    .unwrap_or_default();
                 pe::ProcessEvent {
                     timestamp_ms: pe::now_ms(),
                     kind: pe::ProcessEventKind::NetConnect,
@@ -767,7 +991,7 @@ mod linux {
                         port,
                         proto,
                     }),
-                    process_start_ms: None,
+                    process_start_ms: process.and_then(|process| process.start_ms()),
                     creator_verified: None,
                     creator_pid: None,
                     creator_start_ms: None,
@@ -805,6 +1029,7 @@ mod linux {
         /// connection of that family is filed under the process the kernel
         /// ran when it was established, which is not always its connector.
         connect_probes: [bool; 2],
+        kernel_types: KernelTypes,
     }
 
     impl Inner {
@@ -921,7 +1146,34 @@ mod linux {
                 "eBPF: Loading embedded object ({} bytes)",
                 EBPF_OBJECT.len()
             );
-            let aligned_object: Vec<u8> = EBPF_OBJECT.to_vec();
+            // Its CO-RE relocations are applied against the kernel's BTF.
+            // A kernel that shows none gets the object without them, and the
+            // program is told so (`kernel_types`): it then reads nothing of
+            // the kernel's structures.
+            let kernel_btf = aya::Btf::from_sys_fs();
+            let (kernel_types, object) = match &kernel_btf {
+                Ok(_) => (KernelTypes::Known, Ok(EBPF_OBJECT.to_vec())),
+                Err(_) => (KernelTypes::Unknown, without_relocations(EBPF_OBJECT)),
+            };
+            match &kernel_btf {
+                Ok(_) => info!("eBPF: the kernel's types are known (/sys/kernel/btf/vmlinux)"),
+                Err(e) => info!(
+                    "eBPF: the kernel shows no types ({}): loading without relocations, \
+                     processes are told apart by the time of their events",
+                    e
+                ),
+            }
+            let object = match object {
+                Ok(object) => object,
+                Err(e) => {
+                    let msg = format!(
+                        "Disabled: the eBPF object cannot be loaded without BTF: {} (kernel {})",
+                        e, kernel_version
+                    );
+                    warn!("eBPF object not loadable without the kernel's BTF: {}", e);
+                    return (None, msg);
+                }
+            };
 
             // On kernels < 5.11 (and in many containers) BPF map memory is
             // charged against RLIMIT_MEMLOCK, and the default limit makes
@@ -941,7 +1193,15 @@ mod linux {
                 }
             }
 
-            let mut bpf = match Ebpf::load(&aligned_object) {
+            let types_known = u32::from(kernel_types == KernelTypes::Known);
+            let mut loader = EbpfLoader::new();
+            loader.override_global("kernel_types", &types_known, true);
+            if let Ok(btf) = &kernel_btf {
+                loader.btf(btf);
+                // Used without the kernel's types only.
+                loader.map_max_entries("process_of_task", 1);
+            }
+            let mut bpf = match loader.load(&object) {
                 Ok(bpf) => bpf,
                 Err(e) => {
                     let msg = format!(
@@ -1087,7 +1347,7 @@ mod linux {
             match proc_tp_cfg_from_tracefs() {
                 Some(cfg) => match bpf.map_mut("proc_tp_cfg") {
                     Some(map) => match aya::maps::Array::<_, ProcTpCfg>::try_from(map) {
-                        Ok(mut array) => match array.set(0, cfg, 0) {
+                        Ok(mut array) => match array.set(0, &cfg, 0) {
                             Ok(()) => debug!("proc_tp_cfg installed: {:?}", cfg),
                             Err(e) => debug!("proc_tp_cfg set failed: {} (non-critical)", e),
                         },
@@ -1101,7 +1361,11 @@ mod linux {
             }
 
             // Process-event tracepoints (monitoring role; fail-open -- a
-            // failed attach only means no stream).
+            // failed attach only means no stream). Attaching one reads its
+            // id from tracefs, which a container does not have mounted,
+            // `--privileged` or not (the kprobes need no tracefs).
+            let mut starts_attached = false;
+            let mut exits_attached = false;
             for (prog_name, category, tp_name) in [
                 ("trace_sched_fork", "sched", "sched_process_fork"),
                 ("trace_sched_exec", "sched", "sched_process_exec"),
@@ -1114,6 +1378,8 @@ mod linux {
                             if let Err(e) = tp.attach(category, tp_name) {
                                 debug!("Could not attach {}: {} (non-critical)", prog_name, e);
                             } else {
+                                starts_attached |= prog_name == "trace_sched_exec";
+                                exits_attached |= prog_name == "trace_sched_exit";
                                 debug!("Attached {} to {}/{}", prog_name, category, tp_name);
                             }
                         }
@@ -1135,9 +1401,9 @@ mod linux {
                             self_tgid: std::process::id(),
                             mode_mask: PTRACE_MODE_ATTACH_BIT,
                             view_tid: 0,
-                            _pad: 0,
+                            view_pid: 0,
                         };
-                        match array.set(0, cfg, 0) {
+                        match array.set(0, &cfg, 0) {
                             Ok(()) => debug!("task_access_cfg installed: {:?}", cfg),
                             Err(e) => debug!("task_access_cfg set failed: {} (non-critical)", e),
                         }
@@ -1177,9 +1443,8 @@ mod linux {
                 }
             }
             if task_access_source.is_empty() {
-                let btf = aya::Btf::from_sys_fs().ok();
-                if let (Some(btf), Some(prog_any)) =
-                    (btf.as_ref(), bpf.program_mut("lsm_ptrace_access_check"))
+                if let (Ok(btf), Some(prog_any)) =
+                    (&kernel_btf, bpf.program_mut("lsm_ptrace_access_check"))
                 {
                     use aya::programs::Lsm;
                     if let Ok(lsm) = TryInto::<&mut Lsm>::try_into(prog_any) {
@@ -1241,30 +1506,45 @@ mod linux {
             // The image check of task accesses: the configuration map (the
             // consumer thread registers itself in it) and the program's
             // record of that thread's lookups. Fail-open to no check (the
-            // events then say they were not checked).
-            let resolver = match (
-                bpf.take_map("task_access_cfg")
-                    .and_then(|map| aya::maps::Array::<_, TaskAccessCfg>::try_from(map).ok()),
-                bpf.take_map("image_view")
-                    .and_then(|map| AyaHashMap::<_, u32, ImageView>::try_from(map).ok()),
-            ) {
-                (Some(cfg), Some(view)) => Some(ImageResolver {
-                    cfg,
-                    view,
-                    registered: false,
-                }),
+            // events then say they were not checked). Without the kernel's
+            // types no image can be checked: the configuration map serves the
+            // rundown, which tells the program the processes already running.
+            let task_access_cfg = bpf
+                .take_map("task_access_cfg")
+                .and_then(|map| aya::maps::Array::<_, TaskAccessCfg>::try_from(map).ok());
+            let image_view = bpf
+                .take_map("image_view")
+                .and_then(|map| AyaHashMap::<_, u32, ImageView>::try_from(map).ok());
+            let (resolver, lookup) = match (kernel_types, task_access_cfg, image_view) {
+                (KernelTypes::Known, Some(cfg), Some(view)) => (
+                    Some(ImageResolver {
+                        cfg,
+                        view,
+                        registered: false,
+                    }),
+                    None,
+                ),
+                // The program forgets a process at its exit.
+                (KernelTypes::Unknown, Some(cfg), _) if exits_attached => {
+                    (None, Some(RunningProcessLookup { cfg }))
+                }
                 _ => {
                     debug!("image_view unavailable: task-access images unchecked (non-critical)");
-                    None
+                    (None, None)
                 }
             };
             if let Some(map) = bpf.take_map("proc_events") {
                 match aya::maps::RingBuf::try_from(map) {
-                    Ok(ring) => {
+                    // The processes already running are recorded with the
+                    // starts that follow, never alone: a list of them that
+                    // nothing updates read as a running sensor (a container,
+                    // 2027-01-01: 4 events for the life of the daemon).
+                    Ok(ring) if starts_attached => {
                         crate::process_events::rundown_started();
-                        spawn_proc_event_thread(ring, resolver);
-                        spawn_proc_rundown();
+                        spawn_proc_event_thread(ring, resolver, true, kernel_types);
+                        spawn_proc_rundown(lookup);
                     }
+                    Ok(ring) => spawn_proc_event_thread(ring, resolver, false, kernel_types),
                     Err(e) => {
                         debug!("proc_events ringbuf unavailable: {} (non-critical)", e)
                     }
@@ -1305,7 +1585,7 @@ mod linux {
             let env_info = if in_container { " (container)" } else { "" };
 
             let msg = format!(
-                "Enabled: kernel {} with tcp_set_state kprobe attached{}{}{}",
+                "Enabled: kernel {} with tcp_set_state kprobe attached{}{}{}{}{}",
                 kernel_version,
                 env_info,
                 match task_access_source {
@@ -1317,6 +1597,15 @@ mod linux {
                     "; cgroup net-intent observe"
                 } else {
                     ""
+                },
+                if starts_attached {
+                    ""
+                } else {
+                    "; program starts not seen (no tracefs on /sys/kernel/tracing)"
+                },
+                match kernel_types {
+                    KernelTypes::Known => "",
+                    KernelTypes::Unknown => NO_KERNEL_TYPES,
                 }
             );
 
@@ -1347,13 +1636,14 @@ mod linux {
                     map,
                     closed_map,
                     connect_probes,
+                    kernel_types,
                 }),
                 msg,
             )
         }
 
         /// Live connection first, then one retired at TCP_CLOSE.
-        fn lookup_session(&self, session: &Session) -> Option<SessionL7> {
+        fn lookup_session(&self, session: &Session) -> Option<super::ConnectingProcess> {
             let key = session_to_key(session);
             let info = match self.map.get(&key, 0) {
                 Ok(info) => info,
@@ -1365,7 +1655,7 @@ mod linux {
                     }
                 },
             };
-            Some(session_l7_from_info(&info))
+            Some(connecting_process_from_info(&info, self.kernel_types))
         }
 
         /// The connecting process of the established TCP connection whose
@@ -1458,7 +1748,10 @@ mod linux {
         unix_ms.checked_sub(ago_ms)
     }
 
-    fn session_l7_from_info(info: &ProcessInfo) -> SessionL7 {
+    fn connecting_process_from_info(
+        info: &ProcessInfo,
+        kernel_types: KernelTypes,
+    ) -> super::ConnectingProcess {
         // Convert C strings to Rust strings safely
         let process_name = String::from_utf8_lossy(
             &info.process_name[..info.process_name.iter().position(|&c| c == 0).unwrap_or(16)],
@@ -1470,7 +1763,7 @@ mod linux {
                 .process_path
                 .iter()
                 .position(|&c| c == 0)
-                .unwrap_or(256)],
+                .unwrap_or(info.process_path.len())],
         )
         .to_string();
 
@@ -1479,8 +1772,26 @@ mod linux {
         )
         .to_string();
 
-        SessionL7 {
+        let process = kernel_types.process(info.pid, info.process_start_ns);
+        let parent: (Option<u32>, Option<ProcessRef>) = if info.parent_pid > 0 {
+            (
+                Some(info.parent_pid),
+                kernel_types.process(info.parent_pid, info.parent_start_ns),
+            )
+        } else if kernel_types == KernelTypes::Unknown {
+            // Forked before the programs attached: its parent now.
+            process
+                .and_then(|process| process.parent())
+                .map_or((None, None), |(pid, parent)| (Some(pid), parent))
+        } else {
+            (None, None)
+        };
+        let l7 = SessionL7 {
             pid: info.pid,
+            start_time: process
+                .and_then(|process| process.start_ms())
+                .map_or(0, |start_ms| start_ms / 1_000),
+            parent_pid: parent.0,
             process_name: if process_name.is_empty() {
                 format!("pid-{}", info.pid)
             } else {
@@ -1497,6 +1808,13 @@ mod linux {
                 username
             },
             ..SessionL7::default()
+        };
+        super::ConnectingProcess {
+            l7,
+            #[cfg(feature = "packetcapture")]
+            process,
+            #[cfg(feature = "packetcapture")]
+            parent: parent.1,
         }
     }
 
@@ -1515,7 +1833,7 @@ mod linux {
             }
         }
 
-        pub fn get_l7(&self, session: &Session) -> Option<SessionL7> {
+        pub fn connecting_process(&self, session: &Session) -> Option<super::ConnectingProcess> {
             self.inner.as_ref()?.lookup_session(session)
         }
 
@@ -1563,6 +1881,115 @@ mod linux {
         use crate::sessions::Protocol;
         use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
         use std::time::{Duration, Instant};
+
+        /// What loading `object` asks of the kernel's BTF, and how the load
+        /// ends. aya asks for it exactly when the object has relocations.
+        #[cfg(L7_EBPF_EMBEDDED)]
+        fn load_without_btf(object: &[u8]) -> (bool, Result<Ebpf, aya::EbpfError>) {
+            let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let seen = Arc::clone(&asked);
+            let types_known = 0u32;
+            let loaded = EbpfLoader::new()
+                .btf_source(move |_| {
+                    seen.store(true, std::sync::atomic::Ordering::Relaxed);
+                    Err(aya::EbpfError::NoBTF)
+                })
+                .override_global("kernel_types", &types_known, true)
+                .load(object);
+            (asked.load(std::sync::atomic::Ordering::Relaxed), loaded)
+        }
+
+        /// The object for a kernel without BTF is the object with the length
+        /// of its relocation table at 0, so its programs and its maps are the
+        /// same, and aya then loads it without asking for the kernel's BTF.
+        #[cfg(L7_EBPF_EMBEDDED)]
+        #[test]
+        fn the_object_without_relocations_is_the_same_object() {
+            let copy = without_relocations(EBPF_OBJECT).expect("the object is read");
+            assert_eq!(copy.len(), EBPF_OBJECT.len());
+            let section = elf_section(EBPF_OBJECT, b".BTF.ext").expect("it has relocations");
+            let length = section.start + 28..section.start + 32;
+            let differs: Vec<usize> = (0..copy.len())
+                .filter(|at| copy[*at] != EBPF_OBJECT[*at])
+                .collect();
+            assert!(!differs.is_empty(), "the object had relocations");
+            assert!(differs.iter().all(|at| length.contains(at)), "{differs:?}");
+            assert_eq!(copy[length], [0; 4]);
+
+            let (asked, loaded) = load_without_btf(EBPF_OBJECT);
+            assert!(asked, "the object itself needs the kernel's types");
+            assert!(matches!(loaded, Err(aya::EbpfError::NoBTF)));
+            let (asked, loaded) = load_without_btf(&copy);
+            assert!(!asked, "the copy does not");
+            match loaded {
+                Ok(bpf) => {
+                    assert!(bpf.program("minimal_probe").is_some());
+                    assert!(bpf.map("l7_connections").is_some());
+                }
+                // Not root: the object is read, and the kernel refuses it.
+                Err(aya::EbpfError::MapError(_))
+                | Err(aya::EbpfError::BtfError(aya::BtfError::LoadError { .. })) => {}
+                Err(e) => panic!("the copy is not read: {e}"),
+            }
+        }
+
+        /// Anything else than the object is refused, never cut or changed.
+        #[test]
+        fn what_is_not_an_object_has_no_relocations_to_take_out() {
+            assert!(without_relocations(&[]).is_err());
+            assert!(without_relocations(b"\x7fELF\x02\x01").is_err());
+            assert!(without_relocations(&[0u8; 4096]).is_err());
+            let mut headers_outside = vec![0u8; 256];
+            headers_outside[..6].copy_from_slice(b"\x7fELF\x02\x01");
+            headers_outside[0x28..0x30].copy_from_slice(&u64::MAX.to_le_bytes());
+            headers_outside[0x3a..0x3c].copy_from_slice(&64u16.to_le_bytes());
+            headers_outside[0x3c..0x3e].copy_from_slice(&1u16.to_le_bytes());
+            assert!(without_relocations(&headers_outside).is_err());
+        }
+
+        /// One record, read with the kernel's types and without: the time
+        /// beside a pid is the process's start, or a moment at which it ran.
+        #[test]
+        fn a_time_is_a_start_or_a_moment_by_the_sensors_state() {
+            let pid = std::process::id();
+            let start_ms = crate::process_events::process_start_ms(pid);
+            let mut now = nix::libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: a valid out pointer for the call's duration.
+            unsafe { nix::libc::clock_gettime(nix::libc::CLOCK_BOOTTIME, &mut now) };
+            let later_ns = (now.tv_sec as u64 + 100) * 1_000_000_000 + now.tv_nsec as u64;
+            let mut info: ProcessInfo = Zeroable::zeroed();
+            info.pid = pid;
+            info.process_start_ns = later_ns;
+
+            let known = connecting_process_from_info(&info, KernelTypes::Known);
+            assert_ne!(
+                known.l7.start_time,
+                start_ms.unwrap() / 1_000,
+                "another process's start"
+            );
+            assert_eq!(known.l7.parent_pid, None, "the program read none");
+
+            let unknown = connecting_process_from_info(&info, KernelTypes::Unknown);
+            if crate::linux_process::in_initial_namespaces() {
+                assert_eq!(Some(unknown.l7.start_time), start_ms.map(|ms| ms / 1_000));
+                assert_eq!(
+                    unknown.l7.parent_pid,
+                    Some(std::os::unix::process::parent_id()),
+                    "its parent now"
+                );
+            } else {
+                assert_eq!(unknown.l7.start_time, 0, "/proc is not compared");
+            }
+
+            // A moment before the process started is another process's.
+            info.process_start_ns = 1;
+            let before = connecting_process_from_info(&info, KernelTypes::Unknown);
+            assert_eq!(before.l7.start_time, 0);
+            assert_eq!(before.l7.parent_pid, None);
+        }
 
         /// A view counts only when the lookup that wrote it was taken at or
         /// after the read began and its image was read: a view an earlier
@@ -1617,6 +2044,31 @@ mod linux {
             assert_eq!(event_image_identity(&bytes[..PROC_EVENT_LEN - 1]), None);
         }
 
+        /// The starts, the requester's uid and its parent ride after the
+        /// identity; a record without them says nothing of its processes.
+        #[test]
+        fn a_process_event_carries_the_starts_of_its_processes() {
+            let mut bytes = vec![0u8; PROC_EVENT_LEN];
+            let mut put = |at: usize, value: &[u8]| {
+                bytes[PROC_EVENT_TEXT_END + at..PROC_EVENT_TEXT_END + at + value.len()]
+                    .copy_from_slice(value)
+            };
+            put(20, &1_000u32.to_ne_bytes());
+            put(24, &7_770_000_123u64.to_ne_bytes());
+            put(32, &3_330_000_456u64.to_ne_bytes());
+            put(40, &4_242u32.to_ne_bytes());
+            assert_eq!(
+                EventProcesses::of(&bytes),
+                Some(EventProcesses {
+                    requester_uid: 1_000,
+                    start_ns: 7_770_000_123,
+                    ppid_start_ns: 3_330_000_456,
+                    requester_ppid: 4_242,
+                })
+            );
+            assert_eq!(EventProcesses::of(&bytes[..PROC_EVENT_LEN - 1]), None);
+        }
+
         /// Connections are retired at TCP_CLOSE: out of the live map (which
         /// used to keep every connection ever made and stop accepting new
         /// ones at 65,536), yet still resolvable from the closed-connection
@@ -1668,14 +2120,31 @@ mod linux {
             // has another pid there: the exact pid is checked only in the
             // initial namespace, and everywhere every connection must name
             // one and the same process.
-            let own_pid = in_initial_pid_namespace().then(std::process::id);
+            let own_pid = in_initial_namespaces().then(std::process::id);
             let mut attributed = std::collections::BTreeSet::new();
             for session in &sessions {
-                let l7 = inner
+                let connecting = inner
                     .lookup_session(session)
                     .expect("live connection resolves");
+                let l7 = &connecting.l7;
                 match own_pid {
-                    Some(own) => assert_eq!(l7.pid, own, "attributed to the connecting process"),
+                    Some(own) => {
+                        assert_eq!(l7.pid, own, "attributed to the connecting process");
+                        // By its start as `/proc` shows it, and by its
+                        // parent's.
+                        #[cfg(feature = "packetcapture")]
+                        {
+                            let process = connecting.process.expect("the start is read");
+                            assert!(process.is_live(), "this process's start: {process:?}");
+                            let parent = connecting.parent.expect("the parent's start is read");
+                            assert_eq!(parent.pid(), std::os::unix::process::parent_id());
+                            assert!(parent.is_live(), "the parent's start: {parent:?}");
+                        }
+                        assert_eq!(
+                            Some(l7.start_time),
+                            crate::process_events::process_start_ms(own).map(|ms| ms / 1_000)
+                        );
+                    }
                     None => assert_ne!(l7.pid, 0, "attributed to a process"),
                 }
                 attributed.insert(l7.pid);
@@ -1705,19 +2174,13 @@ mod linux {
                     .lookup_session(session)
                     .expect("closed connection still resolves");
                 assert!(
-                    attributed.contains(&l7.pid),
+                    attributed.contains(&l7.l7.pid),
                     "closed connection keeps its process"
                 );
             }
         }
 
-        /// Whether this process runs in the kernel's initial PID namespace,
-        /// whose inode is fixed (PROC_PID_INIT_INO).
-        fn in_initial_pid_namespace() -> bool {
-            std::fs::read_link("/proc/self/ns/pid")
-                .map(|link| link.to_string_lossy() == "pid:[4026531836]")
-                .unwrap_or(false)
-        }
+        use crate::linux_process::in_initial_namespaces;
     }
 }
 
@@ -1728,7 +2191,7 @@ mod linux {
 
     pub struct FlodbaddL7Ebpf;
     impl FlodbaddL7Ebpf {
-        pub fn get_l7(&self, _session: &Session) -> Option<SessionL7> {
+        pub fn connecting_process(&self, _session: &Session) -> Option<super::ConnectingProcess> {
             None
         }
 
@@ -1801,11 +2264,33 @@ pub fn is_loaded() -> bool {
     }
 }
 
+/// The process that connected a session, as the eBPF program recorded it.
+#[derive(Debug, Clone)]
+pub(crate) struct ConnectingProcess {
+    /// What the record holds: the pids, the uid and the name of the thread
+    /// that connected (in place of the image, which the kernel side cannot
+    /// name).
+    pub(crate) l7: SessionL7,
+    /// The process and its parent at the connect, by their starts: what is
+    /// read from `/proc` for the session is theirs, or is not taken. `None`:
+    /// the start was not read, and nothing can be.
+    #[cfg(all(target_os = "linux", feature = "packetcapture"))]
+    pub(crate) process: Option<crate::linux_process::ProcessRef>,
+    #[cfg(all(target_os = "linux", feature = "packetcapture"))]
+    pub(crate) parent: Option<crate::linux_process::ProcessRef>,
+}
+
+/// The process that connected `session`; `None` without the eBPF program or
+/// without a record of the session.
+pub(crate) fn connecting_process(session: &Session) -> Option<ConnectingProcess> {
+    linux::global().connecting_process(session)
+}
+
 /// Public helper that the rest of the codebase can call to attempt an eBPF-based
 /// resolution. It is **always** present on all platforms and simply returns
 /// `None` if the functionality is not available.
 pub fn get_l7_for_session(session: &Session) -> Option<SessionL7> {
-    linux::global().get_l7(session)
+    connecting_process(session).map(|connecting| connecting.l7)
 }
 
 /// Returns `true` if the eBPF helper was successfully initialised and is ready

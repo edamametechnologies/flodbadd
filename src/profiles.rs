@@ -91,7 +91,10 @@ lazy_static! {
                 Ok(DeviceTypeList::new_from_json(profiles_list))
             });
         match model {
+            #[cfg(not(test))]
             Ok(m) => m,
+            #[cfg(test)]
+            Ok(m) => crate::test_published::from_this_process(m),
             Err(e) => {
                 eprintln!(
                     "FATAL: Failed to initialize CloudModel for profiles: {:?}",
@@ -884,11 +887,7 @@ mod tests {
         // Perform the update
         let status = update(branch, false).await.expect("Update failed");
 
-        // Check that the update was performed
-        assert!(
-            matches!(status, UpdateStatus::Updated | UpdateStatus::SkippedCustom),
-            "Expected the update to be performed or skipped due to custom data"
-        );
+        assert_eq!(status, UpdateStatus::Updated);
 
         // Check that the signature is no longer zeros
         let current_signature = PROFILES.get_signature().await;

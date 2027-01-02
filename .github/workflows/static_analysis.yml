@@ -148,8 +148,14 @@ jobs:
       - name: Test the vendor table generator
         run: python3 -m unittest discover -s tools -p 'test_build_oui_db.py'
 
+      - name: Test the network table compaction
+        run: python3 -m unittest discover -s tools -p 'test_compact_asn.py'
+
       - name: Test the lint ratchet
         run: python3 -m unittest discover -s ci -p 'test_lint_ratchet.py'
+
+      - name: Every workflow download is tried again
+        run: python3 -m unittest discover -s ci -p 'test_workflow_downloads.py'
 
       - name: Shell and workflow lint ratchet
         run: python3 ci/lint_ratchet.py check

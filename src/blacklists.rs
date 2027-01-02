@@ -1,7 +1,8 @@
 use crate::blacklists_db::blacklists_json;
+use crate::session_cursor::SessionCursor;
 use crate::sessions::{Session, SessionInfo};
 use anyhow::{anyhow, Context, Result};
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use ipnet::IpNet;
 use lazy_static::lazy_static;
 use rayon::prelude::*;
@@ -200,8 +201,9 @@ impl Blacklists {
         }
     }
 
-    /// Retrieves all IP ranges for a given blacklist.
-    fn get_all_ip_ranges(&self, blacklist_name: &str) -> Result<Vec<IpNet>> {
+    /// All IP ranges of a given blacklist. Borrowed: a published list holds
+    /// thousands, and this runs for every address looked up.
+    fn get_all_ip_ranges(&self, blacklist_name: &str) -> Result<&[IpNet]> {
         // Get the blacklist info and handle the case where it's not found
         let _info = self
             .blacklists
@@ -212,7 +214,7 @@ impl Blacklists {
         let ip_ranges = self
             .parsed_ranges
             .get(blacklist_name)
-            .cloned()
+            .map(Vec::as_slice)
             .unwrap_or_default();
 
         Ok(ip_ranges)
@@ -304,9 +306,11 @@ lazy_static! {
     // Keep private, manage through functions in this module
     static ref IP_CACHE: CustomDashMap<String, Vec<String>> = CustomDashMap::new("ip_cache");
 
-    // Track the last time we ran the recomputation as well as the blacklist
-    static ref LAST_BLACKLIST_RUN: Arc<CustomRwLock<DateTime<Utc>>> =
-        Arc::new(CustomRwLock::new(DateTime::<Utc>::from(std::time::UNIX_EPOCH)));
+    // The sessions the recomputation has matched, by the time each began: the
+    // lists match a session's addresses, which it keeps for as long as it
+    // lives, so one is matched when it is new and when the lists change.
+    static ref MATCHED_SESSIONS: CustomMutex<SessionCursor> =
+        CustomMutex::new(SessionCursor::default());
 }
 
 // Monotonically increasing revision number for the blacklist data.
@@ -489,6 +493,10 @@ pub async fn recompute_blacklist_for_sessions(
 ) {
     debug!("Starting incremental blacklist recomputation");
 
+    // Given back at the end: a run cut short leaves none, and the next one
+    // matches every session.
+    let mut matched = std::mem::take(&mut *MATCHED_SESSIONS.lock().await);
+
     // The recomputation may run multiple times back-to-back until it has
     // processed the most recent revision.  In normal operation that means one
     // (and only one) extra pass if the model changed while the worker was
@@ -496,12 +504,6 @@ pub async fn recompute_blacklist_for_sessions(
 
     loop {
         let revision_at_start = BLACKLIST_REVISION.load(Ordering::Acquire);
-
-        // Snapshot last run timestamp (then release lock to avoid holding across await)
-        let last_run_ts = {
-            let guard = LAST_BLACKLIST_RUN.read().await;
-            *guard
-        };
 
         let full_recompute =
             revision_at_start != LAST_PROCESSED_BLACKLIST_REVISION.load(Ordering::Acquire);
@@ -525,18 +527,14 @@ pub async fn recompute_blacklist_for_sessions(
 
         // 1c. Collect sessions we need to evaluate with their snapshots
         let (sessions_to_evaluate, session_snapshots) = {
-            // Determine which sessions to evaluate based on full_recompute flag
-            let to_evaluate: Vec<Session> = if full_recompute {
-                // If full recompute, gather all sessions
-                sessions.iter().map(|entry| entry.key().clone()).collect()
-            } else {
-                // Otherwise just sessions modified since last run
-                sessions
-                    .iter()
-                    .filter(|entry| entry.value().last_modified > last_run_ts)
-                    .map(|entry| entry.key().clone())
-                    .collect()
-            };
+            // Every session on a full recompute, otherwise the ones no run
+            // has matched yet
+            let mut read = matched.read(full_recompute);
+            let to_evaluate: Vec<Session> = sessions
+                .iter()
+                .filter(|entry| read.takes(entry.key(), entry.value().stats.start_time))
+                .map(|entry| entry.key().clone())
+                .collect();
 
             // Take snapshots of all sessions we need to evaluate
             let mut snapshots = HashMap::with_capacity(to_evaluate.len());
@@ -726,7 +724,7 @@ pub async fn recompute_blacklist_for_sessions(
                 // Update criticality if different
                 if info_mut.criticality != update.new_criticality {
                     info_mut.criticality = update.new_criticality;
-                    info_mut.last_modified = now;
+                    info_mut.touch(now);
                 }
             }
             // entry is dropped here, releasing the shard lock
@@ -765,12 +763,6 @@ pub async fn recompute_blacklist_for_sessions(
             );
         }
 
-        // Update last run timestamp.
-        {
-            let mut guard = LAST_BLACKLIST_RUN.write().await;
-            *guard = Utc::now();
-        }
-
         info!(
             "Optimized blacklist recomputation completed ({} sessions evaluated, {} updates applied, revision {})",
             sessions_to_evaluate.len(),
@@ -788,6 +780,7 @@ pub async fn recompute_blacklist_for_sessions(
 
         debug!("Blacklist model changed during recompute – running one more pass");
     }
+    *MATCHED_SESSIONS.lock().await = matched;
 }
 
 // ----- Public wrapper helpers (LISTS remains private) -----

@@ -288,16 +288,33 @@ pub fn proc_stat_start_ms(
     clock_ticks_per_sec: u64,
     boot_time_secs: u64,
 ) -> Option<u64> {
-    if clock_ticks_per_sec == 0 {
-        return None;
-    }
+    ticks_to_unix_ms(
+        proc_stat_start_ticks(stat)?,
+        clock_ticks_per_sec,
+        boot_time_secs,
+    )
+}
+
+/// The start in a Linux `/proc/<pid>/stat` line (field 22), in clock ticks
+/// since boot.
+pub(crate) fn proc_stat_start_ticks(stat: &str) -> Option<u64> {
     // The command name may hold spaces and parentheses: the fields start
     // after the last `)`. Field 3 (the state) is the first one there.
     let rest = stat.rsplit_once(')')?.1;
-    let ticks: u64 = rest.split_whitespace().nth(19)?.parse().ok()?;
+    rest.split_whitespace().nth(19)?.parse().ok()
+}
+
+fn ticks_to_unix_ms(ticks: u64, clock_ticks_per_sec: u64, boot_time_secs: u64) -> Option<u64> {
     boot_time_secs
         .checked_mul(1_000)?
-        .checked_add(ticks.checked_mul(1_000)? / clock_ticks_per_sec)
+        .checked_add(ticks.checked_mul(1_000)?.checked_div(clock_ticks_per_sec)?)
+}
+
+/// A moment in clock ticks since boot, in milliseconds since the Unix epoch:
+/// the derivation of [`process_start_ms`].
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_ticks_to_unix_ms(ticks: u64) -> Option<u64> {
+    ticks_to_unix_ms(ticks, 100, linux_boot_time_secs()?)
 }
 
 /// A Windows FILETIME (100 ns intervals since 1601-01-01) in milliseconds
@@ -427,8 +444,10 @@ pub fn delivered_through_ms() -> Option<u64> {
 
 /// Whether a process sensor feeds this process's stream: one has delivered
 /// (its first delivery mark), whether or not its rundown is in yet
-/// ([`delivered_through_ms`] says that). A sensor is not stopped while its
-/// process lives, so once true it stays true until the process ends.
+/// ([`delivered_through_ms`] says that). Once true it stays true until the
+/// process ends, also when the Windows kernel session that delivered is gone
+/// (`crate::l7_etw::session_states` says that): the mark then stays where it
+/// was.
 pub fn sensor_active() -> bool {
     PROCESS_DELIVERY_THROUGH_MS.load(Ordering::Acquire) > 0
 }
@@ -1063,11 +1082,11 @@ pub fn forget_live_processes(gone: &[(u32, Option<u64>)]) -> Option<usize> {
 /// Image (name, path) of the most recent `Exec` the ring holds for `pid`.
 ///
 /// Searched in place, newest first, so the lock is held for a scan and one
-/// record's two strings are copied, not the ring. The fanotify writer
-/// resolution asks this for every event whose writer already exited, so it
-/// runs often; the ring lock is shared with the sensor threads that push
-/// into the ring, and a short hold keeps it free for them.
-/// Non-blocking like [`recent`]: `None` when the lock is contended.
+/// record's two strings are copied, not the ring.
+/// Non-blocking like [`recent`]: `None` when the lock is contended. By the
+/// pid alone: after the pid went to another process, this is that one's
+/// image; a reader that knows when its process existed asks
+/// [`image_started_by`].
 pub fn latest_exec_image(pid: u32) -> Option<(String, String)> {
     RING.try_with(|stream| ring_latest_exec_image(&stream.ring, pid))
         .flatten()
@@ -1100,6 +1119,78 @@ fn ring_exec_record(
                     .is_some_and(|start| start.abs_diff(start_ms) <= LIVE_START_TOLERANCE_MS)
         })
         .cloned()
+}
+
+/// The process that held `pid` at `by_ms` (Unix milliseconds), from the
+/// newest `Exec` or `Running` the ring holds of one that had started by then:
+/// its image name, image path and start. A process that took the pid since
+/// started later and is not taken, and neither is a record whose start was
+/// not read. Searched in place: the fanotify writer resolution asks this for
+/// every event whose writer already exited, so it runs often; the ring lock
+/// is shared with the sensor threads that push into the ring, and a short
+/// hold keeps it free for them. Non-blocking: `None` when the lock is
+/// contended.
+pub fn image_started_by(pid: u32, by_ms: u64) -> Option<(String, String, u64)> {
+    RING.try_with(|stream| ring_image_started_by(&stream.ring, pid, by_ms))
+        .flatten()
+}
+
+/// The whole record [`image_started_by`] reads the image of, for a reader
+/// that runs rarely: it is copied under the ring's lock.
+pub fn record_started_by(pid: u32, by_ms: u64) -> Option<ProcessEvent> {
+    RING.try_with(|stream| ring_started_by(&stream.ring, pid, by_ms).cloned())
+        .flatten()
+}
+
+fn ring_image_started_by(
+    ring: &VecDeque<ProcessEvent>,
+    pid: u32,
+    by_ms: u64,
+) -> Option<(String, String, u64)> {
+    let event = ring_started_by(ring, pid, by_ms)?;
+    Some((
+        event.process_name.clone(),
+        event.process_path.clone(),
+        event.process_start_ms?,
+    ))
+}
+
+fn ring_started_by(ring: &VecDeque<ProcessEvent>, pid: u32, by_ms: u64) -> Option<&ProcessEvent> {
+    ring.iter().rev().find(|event| {
+        event.pid == pid
+            && matches!(
+                event.kind,
+                ProcessEventKind::Exec | ProcessEventKind::Running
+            )
+            && event.process_start_ms.is_some_and(|start| start <= by_ms)
+    })
+}
+
+/// The image path of the process `pid` that started at `start_ms`, from the
+/// newest `Exec` or `Running` the ring holds of it: the image it ran when the
+/// sensor last saw it take one. The start is the record's own, exactly: this
+/// process wrote the ring, so both are one derivation, and a pid handed out
+/// again within the second is told apart (`LIVE_START_TOLERANCE_MS` is for
+/// two processes' readings). A record whose start was not read is not taken.
+/// Non-blocking: `None` when the lock is contended or nothing is recorded.
+pub fn recorded_image(pid: u32, start_ms: u64) -> Option<String> {
+    RING.try_with(|stream| ring_recorded_image(&stream.ring, pid, start_ms))
+        .flatten()
+}
+
+fn ring_recorded_image(ring: &VecDeque<ProcessEvent>, pid: u32, start_ms: u64) -> Option<String> {
+    ring.iter()
+        .rev()
+        .find(|event| {
+            event.pid == pid
+                && matches!(
+                    event.kind,
+                    ProcessEventKind::Exec | ProcessEventKind::Running
+                )
+                && event.process_start_ms == Some(start_ms)
+        })
+        .map(|event| event.process_path.clone())
+        .filter(|path| !path.is_empty())
 }
 
 /// Bounded append: evicts the oldest entry when the ring is full. Returns
@@ -1803,6 +1894,38 @@ mod tests {
             Some(("python3".to_string(), "/usr/bin/python3".to_string()))
         );
         assert_eq!(ring_latest_exec_image(&ring, 300), None, "a fork only");
+    }
+
+    /// The holder of a pid at a time is the newest one that had started by
+    /// then: a later one, and a record without a start, are not taken.
+    #[test]
+    fn the_image_of_a_pids_holder_at_a_time_is_not_a_later_holders() {
+        let mut ring: VecDeque<ProcessEvent> = VecDeque::new();
+        for (kind, image, start) in [
+            (ProcessEventKind::Running, "/usr/bin/first", Some(1_000)),
+            (ProcessEventKind::Exec, "/usr/bin/second", Some(5_000)),
+            (ProcessEventKind::Exec, "/usr/bin/second-again", Some(5_000)),
+            (ProcessEventKind::Exit, "", Some(5_000)),
+            (ProcessEventKind::Exec, "/usr/bin/third", Some(9_000)),
+            (ProcessEventKind::Exec, "/usr/bin/unknown", None),
+        ] {
+            let mut event = ev(kind, 100);
+            event.process_name = image.rsplit('/').next().unwrap().to_string();
+            event.process_path = image.to_string();
+            event.process_start_ms = start;
+            ring_push(&mut ring, event);
+        }
+        let at = |by_ms| ring_image_started_by(&ring, 100, by_ms).map(|(_, path, _)| path);
+        assert_eq!(at(999), None);
+        assert_eq!(at(4_999).as_deref(), Some("/usr/bin/first"));
+        assert_eq!(at(8_999).as_deref(), Some("/usr/bin/second-again"));
+        assert_eq!(at(9_000).as_deref(), Some("/usr/bin/third"));
+        assert_eq!(ring_image_started_by(&ring, 101, 9_000), None);
+        // By its own start, a process is found whoever held the pid since.
+        let of = |start_ms| ring_recorded_image(&ring, 100, start_ms);
+        assert_eq!(of(5_000).as_deref(), Some("/usr/bin/second-again"));
+        assert_eq!(of(1_000).as_deref(), Some("/usr/bin/first"));
+        assert_eq!(of(5_010), None, "another process, a hundredth later");
     }
 
     #[test]

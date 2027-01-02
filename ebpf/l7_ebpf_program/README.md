@@ -77,8 +77,8 @@ When any of these fails, session resolution falls back to the non-eBPF path and 
 ## System Requirements
 
 ### Kernel Version
-- Linux 5.3+ (enforced by the loader before it loads anything)
-- 5.8+ for the process-event ring buffer
+- Linux 5.8+, for the ring buffer maps: an older kernel refuses the whole object
+  (below 5.3 the loader does not try)
 - 5.7+ for the cgroup egress-intent programs
 - Kernel BTF (`/sys/kernel/btf/vmlinux`) and `bpf` in the `lsm=` boot line for the BPF-LSM task-access fallback only
 
@@ -188,7 +188,7 @@ sudo ./target/release/examples/check_dns_ebpf
 - Ensure proper capabilities are set
 
 ### Program Load Failed
-- Check kernel version (need 5.3+)
+- Check kernel version (need 5.8+)
 - Check that clang was available at build time (the status reads `eBPF object not embedded` otherwise)
 - Check for conflicting security policies
 

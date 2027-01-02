@@ -210,6 +210,15 @@ impl PidLives {
         self.image_path(life)
     }
 
+    /// [`Self::path_of`] for a process known by the Unix milliseconds of its
+    /// start, as the records that keep no FILETIME give it.
+    pub fn path_of_started_ms(&self, started_ms: u64) -> Option<&str> {
+        let life = self.lives.iter().position(|life| {
+            crate::process_events::filetime_unix_ms(life.started) == Some(started_ms)
+        })?;
+        self.image_path(life)
+    }
+
     fn process(&self, life: usize) -> PidHolder {
         let path = self.image_path(life).map(str::to_string);
         let named = path.as_deref().unwrap_or(&self.lives[life].file_name);
@@ -447,6 +456,25 @@ mod tests {
         assert_eq!(path_at(&lives, 2), "cat.exe");
         let lives = all(&[Start(0, "cat.exe"), Image(1_500, GIT_CAT)]);
         assert_eq!(path_at(&lives, 1_600), "cat.exe");
+    }
+
+    /// The records that keep a start in milliseconds find the image of the
+    /// process that started then, not of the pid's other one.
+    #[test]
+    fn an_image_is_found_by_a_start_in_milliseconds() {
+        let lives = all(&[
+            Start(0, "cat.exe"),
+            Image(1, GIT_CAT),
+            End(200),
+            Start(300, "cat.exe"),
+            Image(301, OTHER_CAT),
+        ]);
+        let ms = |at: u64| crate::process_events::filetime_unix_ms(T + at * MS).unwrap();
+        assert_eq!(lives.path_of_started_ms(ms(0)), Some(GIT_CAT));
+        assert_eq!(lives.path_of_started_ms(ms(300)), Some(OTHER_CAT));
+        assert_eq!(lives.path_of_started_ms(ms(150)), None);
+        let unnamed = all(&[Start(0, "cat.exe")]);
+        assert_eq!(unnamed.path_of_started_ms(ms(0)), None);
     }
 
     /// The path read from the process holding the pid now is the starting

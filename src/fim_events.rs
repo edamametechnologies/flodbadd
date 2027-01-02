@@ -57,8 +57,9 @@ pub struct LayoutHashMeasurement {
     /// has a count (`burn_engine`), nor has a copy with more changed bytes
     /// than the scope's `max_patched_bytes`. `Some(0)` too when the write's
     /// content equals the whole image (`hash` equals `writer_image_hash`).
-    /// `None`: another content, or not compared (a file gone or unreadable
-    /// before the comparison, the writer unknown).
+    /// `None`: another content, or not compared (the write never hashed, the
+    /// image gone or unreadable before the comparison, the writer unknown).
+    /// The write itself may be gone by then: its hash was taken from it.
     pub writer_image_prefix_patched_bytes: Option<u64>,
     /// While set, the monitor may still be taking the two values, until
     /// this time at the latest: a reader that grades the write by them waits

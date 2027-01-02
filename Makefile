@@ -1,4 +1,4 @@
-.PHONY: upgrade unused_dependencies format clean test ios android ebpf_setup windows_benchmark windows_benchmark_no_etw macos_benchmark macos_benchmark_no_es linux_benchmark linux_benchmark_no_ebpf macos_fim_benchmark macos_fim_benchmark_no_es macos_es_test
+.PHONY: upgrade unused_dependencies format clean test ios android ebpf_setup windows_benchmark windows_benchmark_no_etw macos_benchmark macos_benchmark_no_es linux_benchmark linux_benchmark_no_ebpf macos_fim_benchmark macos_fim_benchmark_no_es macos_es_test caller_lookup_test
 
 upgrade:
 	rustup update
@@ -32,6 +32,10 @@ android:
 
 windows_test:
 	cargo test --features packetcapture,asyncpacketcapture,etw,fim -- --nocapture --test-threads=1
+
+# Who calls a local server, in a build without packet capture (every platform).
+caller_lookup_test:
+	cargo test --no-default-features --features caller-lookup --lib local_peer -- --test-threads=1
 
 windows_test_no_etw:
 	cargo test --features packetcapture,asyncpacketcapture,fim -- --nocapture --test-threads=1

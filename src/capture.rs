@@ -1,4 +1,6 @@
 use crate::blacklists;
+use crate::capture_clock::{CaptureClocks, ClockOfTask};
+use crate::capture_end::{CaptureEndCause, CaptureRun, EndOfTask, TaskEnd, UnaskedEnds};
 use crate::capture_start::{CaptureStartCause, CaptureStartError, StartFailureLog};
 use crate::dns::{DnsPacketProcessor, NameMeasurement, ObservedAnswers, OwnQueries};
 use crate::interface::*;
@@ -8,8 +10,10 @@ use crate::l7_ebpf;
 use crate::l7_es;
 use crate::l7_etw;
 use crate::mdns::*;
+use crate::name_lookup::NameLookup;
 use crate::packets::*;
 use crate::resolver::FlodbaddResolver;
+use crate::session_cursor::SessionCursor;
 use crate::sessions::session_macros::*;
 use crate::sessions::*;
 use crate::task::TaskHandle;
@@ -35,7 +39,7 @@ use pcap::Capture;
 use pcap::{Capture, Packet, PacketCodec};
 use std::collections::HashSet;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 #[cfg(all(
@@ -43,7 +47,7 @@ use std::time::Instant;
     feature = "asyncpacketcapture"
 ))]
 use tokio::select;
-use tokio::sync::{watch, Notify};
+use tokio::sync::{oneshot, watch, Notify};
 use tokio::time::{interval, Duration};
 use tracing::{debug, error, info, trace, warn};
 use undeadlock::*; // Add this import // Add Duration import
@@ -509,13 +513,18 @@ mod libpcap_timestamps {
     /// timestamp types per capture reliably. The version is read and parsed
     /// once per process: the module stays loaded, so its version cannot
     /// change, and the library builds its version text on its first call.
+    /// A read that gave no version is not kept: the next capture asks again.
     /// The only caller asks after `pcap_create` made a handle through the
     /// module, so the module is loaded when the version is read.
     pub(super) fn sets_types_reliably() -> bool {
         static RELIABLE: OnceLock<bool> = OnceLock::new();
-        *RELIABLE.get_or_init(|| {
-            lib_version().is_some_and(|version| npcap_sets_timestamp_types(&version))
-        })
+        if let Some(reliable) = RELIABLE.get() {
+            return *reliable;
+        }
+        let Some(version) = lib_version() else {
+            return false;
+        };
+        *RELIABLE.get_or_init(|| npcap_sets_timestamp_types(&version))
     }
 
     pub(super) fn set_tstamp_type(handle: *mut c_void, tstamp: c_int) -> Option<c_int> {
@@ -556,9 +565,89 @@ mod libpcap_timestamps {
     }
 }
 
+/// Whether the interface a capture was opened on still exists (macOS, Linux).
+/// On Linux a removed interface wakes no reader of its packet socket, and one
+/// made again under the same name is another interface: the kernel numbers
+/// them, and the capture keeps the number.
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux"),
+    feature = "asyncpacketcapture"
+))]
+mod opened_interface {
+    use std::ffi::{c_char, c_uint, CString};
+
+    /// `IF_NAMESIZE`, the terminating byte included.
+    const NAME_BYTES: usize = 16;
+
+    extern "C" {
+        fn if_nametoindex(name: *const c_char) -> c_uint;
+        fn if_indextoname(index: c_uint, name: *mut c_char) -> *mut c_char;
+    }
+
+    /// The number of the interface called `name`; `None` for a device that is
+    /// no interface (Linux's `any`).
+    pub(super) fn number_of(name: &str) -> Option<u32> {
+        let name = CString::new(name).ok()?;
+        // SAFETY: `name` is a C string that outlives the call.
+        Some(unsafe { if_nametoindex(name.as_ptr()) }).filter(|index| *index != 0)
+    }
+
+    pub(super) fn exists(number: u32) -> bool {
+        let mut name: [c_char; NAME_BYTES] = [0; NAME_BYTES];
+        // SAFETY: `name` has the `IF_NAMESIZE` bytes the call may write.
+        !unsafe { if_indextoname(number, name.as_mut_ptr()) }.is_null()
+    }
+}
+
+/// Whether Windows no longer lists the adapter a capture was opened on: it was
+/// taken out or turned off, and that is why it cannot be read. A list that
+/// cannot be read says nothing.
+#[cfg(all(target_os = "windows", feature = "asyncpacketcapture"))]
+fn device_is_no_longer_listed(device: &str) -> bool {
+    pcap::Device::list().is_ok_and(|devices| devices.iter().all(|listed| listed.name != device))
+}
+
+/// Why a task ends that finds `cause` by itself: `Asked` when its stop was
+/// asked for meanwhile, which a task busy with a failing read sees late.
+#[cfg(feature = "asyncpacketcapture")]
+fn unless_asked(stop: &watch::Receiver<bool>, cause: CaptureEndCause) -> CaptureEndCause {
+    if *stop.borrow() {
+        CaptureEndCause::Asked
+    } else {
+        cause
+    }
+}
+
+/// How long a start waits for its devices to open or to fail. A device that
+/// has done neither by then counts as running until its task ends.
+const CAPTURE_OPEN_WAIT: Duration = Duration::from_secs(10);
+
+/// The task that captures on one interface.
+struct CaptureTask {
+    task: TaskHandle,
+    /// How it ended, once it has.
+    end: TaskEnd,
+}
+
+impl CaptureTask {
+    /// Whether the task still captures. A task ends by itself when its
+    /// device does not open or goes away, and its handle stays: the handle
+    /// alone does not say that anything is captured.
+    fn is_running(&self) -> bool {
+        self.end.load().is_none() && !self.task.handle.is_finished()
+    }
+}
+
+/// What became of a capture task's device.
+type OpenedDevice = std::result::Result<(), CaptureStartError>;
+
 pub struct FlodbaddCapture {
     interfaces: Arc<CustomRwLock<FlodbaddInterfaces>>,
-    capture_task_handles: Arc<CustomDashMap<String, TaskHandle>>,
+    capture_task_handles: Arc<CustomDashMap<String, CaptureTask>>,
+    /// The ends of the capture's tasks that nobody asked for.
+    unasked_ends: Arc<UnaskedEnds>,
+    /// How far the packets' stamps are behind the system clock.
+    clocks: Arc<CaptureClocks>,
     /// Which cause the failed starts of this capture were last logged for.
     start_failure_log: Arc<StartFailureLog>,
     /// This host's addresses on each captured interface, which its capture
@@ -569,6 +658,9 @@ pub struct FlodbaddCapture {
     own_ips: Arc<CustomDashMap<String, Arc<ArcSwap<HashSet<IpAddr>>>>>,
     // Public for tests
     pub sessions: Arc<CustomDashMap<Session, SessionInfo>>,
+    /// The most sessions `sessions` held since its room was last given back
+    /// ([`FlodbaddCapture::release_burst_room`]).
+    most_sessions: AtomicUsize,
     current_sessions: Arc<CustomRwLock<Vec<Session>>>,
     resolver: Arc<CustomRwLock<Option<Arc<FlodbaddResolver>>>>,
     l7: Arc<CustomRwLock<Option<Arc<FlodbaddL7>>>>,
@@ -587,6 +679,9 @@ pub struct FlodbaddCapture {
     /// switch, so a resolver and a processor from different starts still
     /// agree; the registry stays empty while names are not measured.
     own_dns_queries: OwnQueries,
+    /// Who the capture's resolver asks for the names of addresses
+    /// ([`Self::set_name_lookup`]). The resolver follows it while it runs.
+    name_lookup: Arc<watch::Sender<NameLookup>>,
     edamame_model_update_task_handle: Arc<CustomRwLock<Option<TaskHandle>>>,
     update_in_progress: Arc<AtomicBool>,
     update_pending: Arc<AtomicBool>,
@@ -596,10 +691,13 @@ pub struct FlodbaddCapture {
     /// cannot survive a cancelled/panicked owner future.
     update_notify: Arc<Notify>,
     last_update_completed: Arc<CustomRwLock<Instant>>,
-    last_get_sessions_fetch_timestamp: Arc<CustomRwLock<DateTime<Utc>>>,
-    last_get_current_sessions_fetch_timestamp: Arc<CustomRwLock<DateTime<Utc>>>,
-    last_get_blacklisted_sessions_fetch_timestamp: Arc<CustomRwLock<DateTime<Utc>>>,
-    last_get_whitelist_exceptions_fetch_timestamp: Arc<CustomRwLock<DateTime<Utc>>>,
+    /// What each list's incremental reads have given out. A read holds its
+    /// cursor from its first session to its last: two readers at once never
+    /// share a session's change, and none is given to neither.
+    sessions_read: Arc<CustomMutex<SessionCursor>>,
+    current_sessions_read: Arc<CustomMutex<SessionCursor>>,
+    blacklisted_sessions_read: Arc<CustomMutex<SessionCursor>>,
+    whitelist_exceptions_read: Arc<CustomMutex<SessionCursor>>,
 }
 
 /// RAII guard that ensures `update_in_progress` is cleared and waiters are
@@ -781,9 +879,12 @@ impl FlodbaddCapture {
         Self {
             interfaces: Arc::new(CustomRwLock::new(FlodbaddInterfaces::new())),
             capture_task_handles: Arc::new(CustomDashMap::new("capture_task_handles")),
+            unasked_ends: Arc::new(UnaskedEnds::default()),
+            clocks: Arc::new(CaptureClocks::default()),
             start_failure_log: Arc::new(StartFailureLog::default()),
             own_ips: Arc::new(CustomDashMap::new("capture_own_ips")),
             sessions: Arc::new(CustomDashMap::new("sessions")),
+            most_sessions: AtomicUsize::new(0),
             current_sessions: Arc::new(CustomRwLock::new(Vec::new())),
             resolver: Arc::new(CustomRwLock::new(None)),
             l7: Arc::new(CustomRwLock::new(None)),
@@ -798,6 +899,7 @@ impl FlodbaddCapture {
             dns_packet_processor: Arc::new(CustomRwLock::new(None)),
             destination_name_measurement: Arc::new(AtomicBool::new(false)),
             own_dns_queries: OwnQueries::new(),
+            name_lookup: Arc::new(watch::Sender::new(NameLookup::default())),
             edamame_model_update_task_handle: Arc::new(CustomRwLock::new(None)),
             update_in_progress: Arc::new(AtomicBool::new(false)),
             update_pending: Arc::new(AtomicBool::new(false)),
@@ -812,22 +914,10 @@ impl FlodbaddCapture {
                     .checked_sub(Duration::from_secs(60))
                     .unwrap_or_else(Instant::now),
             )),
-            last_get_sessions_fetch_timestamp: Arc::new(CustomRwLock::new(DateTime::<Utc>::from(
-                std::time::UNIX_EPOCH,
-            ))),
-            last_get_current_sessions_fetch_timestamp: Arc::new(CustomRwLock::new(
-                DateTime::<Utc>::from(std::time::UNIX_EPOCH),
-            )),
-            last_get_blacklisted_sessions_fetch_timestamp: Arc::new(CustomRwLock::new(DateTime::<
-                Utc,
-            >::from(
-                std::time::UNIX_EPOCH,
-            ))),
-            last_get_whitelist_exceptions_fetch_timestamp: Arc::new(CustomRwLock::new(DateTime::<
-                Utc,
-            >::from(
-                std::time::UNIX_EPOCH,
-            ))),
+            sessions_read: Arc::new(CustomMutex::new(SessionCursor::default())),
+            current_sessions_read: Arc::new(CustomMutex::new(SessionCursor::default())),
+            blacklisted_sessions_read: Arc::new(CustomMutex::new(SessionCursor::default())),
+            whitelist_exceptions_read: Arc::new(CustomMutex::new(SessionCursor::default())),
         }
     }
 
@@ -848,14 +938,34 @@ impl FlodbaddCapture {
         self.destination_name_measurement.load(Ordering::Relaxed)
     }
 
+    /// Who is asked for the names of the addresses seen in sessions: three
+    /// public DNS services (the default), the computer's own resolvers, or
+    /// nobody ([`NameLookup`]). In force at once, also while the capture
+    /// runs: the lookups on their way to somebody else are given up. A name
+    /// already found stays.
+    pub fn set_name_lookup(&self, lookup: NameLookup) {
+        let before = self.name_lookup.send_replace(lookup);
+        if before != lookup {
+            info!("Names of network addresses: {} (was {})", lookup, before);
+        }
+    }
+
+    /// Who is asked for the names of the addresses seen in sessions
+    /// ([`crate::resolver::name_lookup_status`] says more).
+    pub fn name_lookup(&self) -> NameLookup {
+        *self.name_lookup.borrow()
+    }
+
     /// The resolver a start creates: it checks reverse names forward while
-    /// destination names are measured.
+    /// destination names are measured, and follows the capture's setting of
+    /// who is asked.
     fn new_resolver(&self) -> FlodbaddResolver {
-        if self.destination_name_measurement() {
+        let resolver = if self.destination_name_measurement() {
             FlodbaddResolver::with_forward_checks(self.own_dns_queries.clone())
         } else {
             FlodbaddResolver::new()
-        }
+        };
+        resolver.following(self.name_lookup.clone())
     }
 
     /// The DNS packet processor a start creates: it keeps the answers it
@@ -985,18 +1095,8 @@ impl FlodbaddCapture {
         l7_etw::init_and_log_status();
         crate::credential_opens::start();
 
-        // Reset fetch timestamps to ensure incremental fetching works correctly after restart
-        let epoch = DateTime::<Utc>::from(std::time::UNIX_EPOCH);
-        *self.last_get_sessions_fetch_timestamp.write().await = epoch;
-        *self.last_get_current_sessions_fetch_timestamp.write().await = epoch;
-        *self
-            .last_get_blacklisted_sessions_fetch_timestamp
-            .write()
-            .await = epoch;
-        *self
-            .last_get_whitelist_exceptions_fetch_timestamp
-            .write()
-            .await = epoch;
+        // The first incremental read after a start gives every session.
+        self.forget_reads().await;
 
         // Start mDNS task (if it's not already running)
         mdns_start().await;
@@ -1045,6 +1145,11 @@ impl FlodbaddCapture {
         if self.is_capturing().await {
             warn!("Capture task already running");
             return Ok(());
+        }
+
+        // What ended by itself since the last start leaves its place.
+        if !self.capture_task_handles.is_empty() {
+            self.stop_capture_tasks().await;
         }
 
         let start_time = Instant::now();
@@ -1098,7 +1203,10 @@ impl FlodbaddCapture {
     }
 
     pub async fn stop(&self) {
-        if !self.is_capturing().await {
+        // The tasks, running or ended by themselves: what a capture that
+        // stopped on its own left behind (sessions, resolver, L7) is still
+        // to be stopped and cleared.
+        if self.capture_task_handles.is_empty() {
             warn!("Capture task not running, skipping stop");
             return;
         }
@@ -1176,7 +1284,7 @@ impl FlodbaddCapture {
         self.clear_all_sessions().await;
 
         // Reset fetch timestamps to prevent stale data issues on restart
-        self.reset_fetch_timestamps().await;
+        self.forget_reads().await;
 
         info!("FlodbaddCapture stopped - clean slate for restart");
     }
@@ -1189,7 +1297,7 @@ impl FlodbaddCapture {
     /// state (L7) and the capture's configuration are kept.
     pub async fn clear_sessions(&self) {
         self.clear_all_sessions().await;
-        self.reset_fetch_timestamps().await;
+        self.forget_reads().await;
         self.invalidate_update_cooldown().await;
     }
 
@@ -1212,22 +1320,17 @@ impl FlodbaddCapture {
         debug!("All session data cleared");
     }
 
-    /// Reset fetch timestamps to epoch to ensure fresh fetching after restart
-    async fn reset_fetch_timestamps(&self) {
-        let epoch = DateTime::<Utc>::from(std::time::UNIX_EPOCH);
-
-        *self.last_get_sessions_fetch_timestamp.write().await = epoch;
-        *self.last_get_current_sessions_fetch_timestamp.write().await = epoch;
-        *self
-            .last_get_blacklisted_sessions_fetch_timestamp
-            .write()
-            .await = epoch;
-        *self
-            .last_get_whitelist_exceptions_fetch_timestamp
-            .write()
-            .await = epoch;
-
-        debug!("All fetch timestamps reset to epoch");
+    /// The next incremental read of each list gives all of it.
+    async fn forget_reads(&self) {
+        for cursor in [
+            &self.sessions_read,
+            &self.current_sessions_read,
+            &self.blacklisted_sessions_read,
+            &self.whitelist_exceptions_read,
+        ] {
+            *cursor.lock().await = SessionCursor::default();
+        }
+        debug!("Every incremental read starts over");
     }
 
     /// Restart the capture on `interfaces` when the set of interfaces
@@ -1236,12 +1339,13 @@ impl FlodbaddCapture {
     ///
     /// This won't clear the sessions map, so it's not a full restart.
     pub async fn restart(&self, interfaces: &FlodbaddInterfaces) -> Result<CaptureRestart> {
-        // Proceed only if we are currently capturing or interfaces have changed,
-        // otherwise there is nothing to do.
-        let is_capturing = self.is_capturing().await;
+        // Proceed only if a capture was started and not stopped: one whose
+        // tasks ended by themselves (its interface went away) is started
+        // again by the interfaces that come back.
+        let started = !self.capture_task_handles.is_empty();
 
         // Ignore restart if not capturing
-        if !is_capturing {
+        if !started {
             debug!("Restart skipped – not capturing");
             return Ok(CaptureRestart::NotCapturing);
         }
@@ -1252,7 +1356,8 @@ impl FlodbaddCapture {
             return Ok(CaptureRestart::NoInterfaces);
         }
 
-        // Ignore restart if both current and new interface name lists are non-empty and identical
+        // Ignore restart if both current and new interface name lists are non-empty and identical,
+        // and a task still captures
         let existing_interfaces = self.interfaces.read().await.clone();
         let existing = &existing_interfaces.interfaces;
         let new = &interfaces.interfaces;
@@ -1265,7 +1370,7 @@ impl FlodbaddCapture {
                 .zip(new.iter())
                 .all(|(a, b)| a.name == b.name);
 
-        if names_equal_and_non_empty {
+        if names_equal_and_non_empty && self.is_capturing().await {
             // Same interfaces: the capture keeps running. Their addresses can
             // still have changed, and the tasks orient sessions by them.
             let addresses_refreshed = self.refresh_own_ips(interfaces);
@@ -1284,10 +1389,8 @@ impl FlodbaddCapture {
 
         info!("Restarting capture with new interfaces: {:?}", interfaces);
 
-        // Stop existing capture tasks if any are running.
-        if is_capturing {
-            self.stop_capture_tasks().await;
-        }
+        // Stop existing capture tasks.
+        self.stop_capture_tasks().await;
 
         // Update the interfaces before starting new tasks so that the fresh
         // settings are used by `start_capture_tasks`.
@@ -1307,8 +1410,34 @@ impl FlodbaddCapture {
         }
     }
 
+    /// Whether a task of the capture runs. False once every task has ended,
+    /// whoever ended it ([`FlodbaddCapture::capture_run`] says how).
     pub async fn is_capturing(&self) -> bool {
-        !self.capture_task_handles.is_empty()
+        self.capture_task_handles
+            .iter()
+            .any(|entry| entry.value().is_running())
+    }
+
+    /// The interfaces the capture runs on, the tasks of it that ended by
+    /// themselves, how many ever did, and how far the packets' clock is
+    /// behind the system's.
+    pub async fn capture_run(&self) -> CaptureRun {
+        let (unasked_ends, recent_unasked_ends) = self.unasked_ends.told();
+        let mut run = CaptureRun {
+            unasked_ends,
+            recent_unasked_ends,
+            clock: self.clocks.told(),
+            ..CaptureRun::default()
+        };
+        for entry in self.capture_task_handles.iter() {
+            match entry.value().end.load_full() {
+                Some(end) => run.ended.push((*end).clone()),
+                None => run.running.push(entry.key().clone()),
+            }
+        }
+        run.running.sort();
+        run.ended.sort_by(|a, b| a.interface.cmp(&b.interface));
+        run
     }
 
     /// The own-address snapshot the capture task of `interface` reads,
@@ -1495,7 +1624,8 @@ impl FlodbaddCapture {
     /// conform to it, and fold its learned names, those of the loaded list
     /// included, into host families under `ownership` (see
     /// [`Whitelists::fold_host_families`]; `None` folds by digits only).
-    /// Entries a person wrote are kept as they are.
+    /// Entries a person wrote are kept as they are, their process included; a
+    /// learned entry that carries a process name loses it.
     ///
     /// The loaded list is read under the policy in force before the sessions
     /// are matched, as [`Whitelists::augment_with_sessions`] reads its base: a
@@ -1584,9 +1714,13 @@ impl FlodbaddCapture {
             };
         }
 
-        // Process/user labels captured from sessions are not reliable for whitelists.
+        // A process name taken from a session is not reliable enough to bind an
+        // entry to. One a person wrote is what the entry means: without it the
+        // entry would allow every program.
         for endpoint in combined_endpoints.iter_mut() {
-            endpoint.process = None;
+            if whitelists::is_learned_description(endpoint.description.as_deref()) {
+                endpoint.process = None;
+            }
         }
 
         // 4. De-duplicate endpoints by every field that changes what they
@@ -1928,6 +2062,7 @@ impl FlodbaddCapture {
     async fn start_capture_tasks(&self) -> std::result::Result<(), CaptureStartError> {
         // Retrieve the configured interfaces from our stored FlodbaddInterfaces
         let interfaces = self.interfaces.read().await;
+        let mut opening = Vec::new();
         let passed_interface_success = if !interfaces.interfaces.is_empty() {
             let mut at_least_one_success = false;
             for interface in &interfaces.interfaces {
@@ -1946,7 +2081,7 @@ impl FlodbaddCapture {
                     }
                 };
                 // Use the interface name (or any other unique identifier) as the key
-                self.start_capture_task_for_device(&device, interface).await;
+                opening.push(self.start_capture_task_for_device(&device, interface).await);
                 at_least_one_success = true;
             }
             at_least_one_success
@@ -2008,10 +2143,50 @@ impl FlodbaddCapture {
             };
             init_local_cache(&interfaces);
 
-            self.start_capture_task_for_device(&default_device, &default_interface)
-                .await;
+            opening.push(
+                self.start_capture_task_for_device(&default_device, &default_interface)
+                    .await,
+            );
         }
-        Ok(())
+        self.wait_for_devices(opening).await
+    }
+
+    /// Wait until every device of a start opened or failed, within
+    /// [`CAPTURE_OPEN_WAIT`]. `Err` when none opened, with the last failure:
+    /// the tasks are gone then, and the capture reads as never started.
+    async fn wait_for_devices(
+        &self,
+        opening: Vec<oneshot::Receiver<OpenedDevice>>,
+    ) -> std::result::Result<(), CaptureStartError> {
+        let deadline = tokio::time::Instant::now() + CAPTURE_OPEN_WAIT;
+        let mut opened = false;
+        let mut failure = None;
+        for device in opening {
+            match tokio::time::timeout_at(deadline, device).await {
+                Ok(Ok(Ok(()))) => opened = true,
+                Ok(Ok(Err(e))) => failure = Some(e),
+                // The task ended without a word: `is_capturing` says so.
+                Ok(Err(_)) => {}
+                Err(_) => {
+                    warn!(
+                        "A capture device has not opened after {:?}",
+                        CAPTURE_OPEN_WAIT
+                    );
+                    opened = true;
+                }
+            }
+        }
+        match failure {
+            Some(failure) if !opened => {
+                self.stop_capture_tasks().await;
+                Err(failure)
+            }
+            Some(failure) => {
+                warn!("Packet capture runs without one device: {}", failure);
+                Ok(())
+            }
+            None => Ok(()),
+        }
     }
 
     /// Opens a live capture on `device` (named `interface`) with `settings`:
@@ -2029,11 +2204,13 @@ impl FlodbaddCapture {
         open_with_clock_fallback(interface, settings, || Capture::from_device(device.clone()))
     }
 
+    /// Start the capture task of `device`. The receiver says whether the
+    /// device opened; the task runs either way until it ends.
     async fn start_capture_task_for_device(
         &self,
         device: &pcap::Device,
         interface: &FlodbaddInterface, // Accept FlodbaddInterface reference
-    ) {
+    ) -> oneshot::Receiver<OpenedDevice> {
         // Clone shared resources for each capture task
         let sessions = self.sessions.clone();
         let current_sessions = self.current_sessions.clone();
@@ -2058,6 +2235,13 @@ impl FlodbaddCapture {
         // Clone the L7 for the async move block
         let l7 = self.l7.clone();
 
+        let failure_log = self.start_failure_log.clone();
+        let end = TaskEnd::default();
+        let mut end_of_task =
+            EndOfTask::new(&interface.name, end.clone(), self.unasked_ends.clone());
+        let clocks = self.clocks.clone();
+        let (opened_tx, opened_rx) = oneshot::channel();
+
         // Spawn the capture task
         let handle = tokio::spawn(async move {
             let (settings, opened) = Self::open_live_capture(
@@ -2066,8 +2250,14 @@ impl FlodbaddCapture {
                 CaptureOpenSettings::for_platform(CapturePlatform::current()),
             );
             let mut cap = match opened {
-                Ok((cap, _)) => cap,
+                Ok((cap, _)) => {
+                    end_of_task.capturing();
+                    end_of_task.carries_default_route(carries_default_route(&interface_ips.load()));
+                    cap
+                }
                 Err(failure) => {
+                    end_of_task.because(CaptureEndCause::NotOpened);
+                    end_of_task.carries_default_route(carries_default_route(&interface_ips.load()));
                     // Gather diagnostics about the selected device and environment
                     let device_name = device_clone.name.clone();
                     let addr_list: Vec<String> = device_clone
@@ -2083,21 +2273,20 @@ impl FlodbaddCapture {
                         }
                     };
 
-                    // The error alone in the error line, which reports
-                    // upstream: the interface addresses and the device list
-                    // identify the host and change with the network, so
-                    // they go in the warning after it.
                     let (stage, e) = match &failure {
-                        CaptureOpenFailure::Create(e) => {
-                            error!("Failed to create capture on device: {}", e);
-                            ("creation", e)
-                        }
-                        CaptureOpenFailure::Activate(e, _) => {
-                            error!("Failed to open pcap capture: {}", e);
-                            ("open", e)
-                        }
+                        CaptureOpenFailure::Create(e) => ("creation", e),
+                        CaptureOpenFailure::Activate(e, _) => ("open", e),
                     };
-                    warn!(
+                    // A start that finds no other device fails with this
+                    // reason, and logs it when it is news
+                    // (`StartFailureLog`). The details of the host are for
+                    // whoever looks into it: a start is tried again for as
+                    // long as the capture is wanted.
+                    let reason = CaptureStartError::new(
+                        CaptureStartCause::of_open_failure(&e.to_string()),
+                        format!("capture on {} did not open: {}", interface_name_clone, e),
+                    );
+                    debug!(
                         "Pcap capture {} failed (debug={:?}); device='{}', interface='{}', addresses={:?}, settings={:?}, available_devices={:?}",
                         stage,
                         e,
@@ -2107,7 +2296,8 @@ impl FlodbaddCapture {
                         settings,
                         available_devices
                     );
-
+                    drop(end_of_task);
+                    let _ = opened_tx.send(Err(reason));
                     return;
                 }
             };
@@ -2117,6 +2307,7 @@ impl FlodbaddCapture {
                 feature = "asyncpacketcapture"
             )))]
             {
+                let _ = opened_tx.send(Ok(()));
                 info!(
                     "Using sync capture with async processing channel for {}",
                     interface_name_clone
@@ -2214,16 +2405,25 @@ impl FlodbaddCapture {
                 // The sync reader thread exits via mpsc channel closure when the
                 // processor task (which holds rx) stops after receiving the watch signal.
                 let interface_pcap = interface_name_clone.clone();
+                let mut clock = ClockOfTask::new(clocks);
                 // Need to move `cap` into a blocking thread for the sync read
                 let capture_handle = std::thread::spawn(move || {
                     info!("Starting sync pcap reader thread for {}", interface_pcap);
                     let mut dropped_packets = 0;
                     let mut total_packets = 0;
                     let mut last_log_time = Instant::now();
+                    let mut read_one = false;
+                    // The processor goes first when the capture is stopped;
+                    // it is the task that knows it was asked to.
+                    let mut cause = CaptureEndCause::Killed;
                     loop {
                         match cap.next_packet() {
                             Ok(packet) => {
                                 total_packets += 1;
+                                if !read_one {
+                                    read_one = true;
+                                    failure_log.packet_read();
+                                }
                                 let secs = packet.header.ts.tv_sec as i64;
                                 let usecs = packet.header.ts.tv_usec as u32;
                                 let ts_utc = chrono::DateTime::<chrono::Utc>::from_timestamp(
@@ -2233,6 +2433,7 @@ impl FlodbaddCapture {
                                 .unwrap_or_else(|| {
                                     chrono::DateTime::<chrono::Utc>::from_timestamp(0, 0).unwrap()
                                 });
+                                clock.packet_read(ts_utc);
 
                                 match tx.try_send(SyncPacket {
                                     data: packet.data.to_vec(),
@@ -2262,10 +2463,15 @@ impl FlodbaddCapture {
                                 continue;
                             }
                             Err(e) => {
-                                error!(
+                                warn!(
                                     "Pcap read error on {}: {}. Stopping reader thread.",
                                     interface_pcap, e
                                 );
+                                failure_log.failed(&CaptureStartError::new(
+                                    CaptureStartCause::ReadFailed,
+                                    format!("{}: {}", interface_pcap, e),
+                                ));
+                                cause = CaptureEndCause::ReadFailed;
                                 break;
                             }
                         }
@@ -2285,13 +2491,19 @@ impl FlodbaddCapture {
                     }
                     info!("Sync pcap reader thread for {} finished.", interface_pcap);
                     // Sender tx is dropped here when the thread exits
+                    cause
                 });
                 // --- End Pcap Reading Loop ---
 
                 // Wait for the processor task to finish (it will exit when channel closes or stop flag is set)
                 let _ = processor_handle.await; // Wait for the processor to finish
                                                 // Ensure the capture thread is joined as well (optional, but good practice)
-                let _ = capture_handle.join();
+                let reader = capture_handle.join();
+                end_of_task.because(if *stop_rx.borrow() {
+                    CaptureEndCause::Asked
+                } else {
+                    reader.unwrap_or(CaptureEndCause::Killed)
+                });
             }
 
             #[cfg(all(
@@ -2306,12 +2518,15 @@ impl FlodbaddCapture {
                     Ok(cap) => cap,
                     Err(e) => {
                         error!("Failed to set non blocking: {}", e);
+                        end_of_task.because(CaptureEndCause::ReadFailed);
                         return;
                     }
                 };
 
                 // Define codec and packet structures
-                pub struct OwnedCodec;
+                struct OwnedCodec {
+                    clock: ClockOfTask,
+                }
                 pub struct PacketOwned {
                     pub data: Box<[u8]>,
                     pub ts: chrono::DateTime<chrono::Utc>,
@@ -2329,6 +2544,7 @@ impl FlodbaddCapture {
                                 .unwrap_or_else(|| {
                                     chrono::DateTime::<chrono::Utc>::from_timestamp(0, 0).unwrap()
                                 });
+                        self.clock.packet_read(ts_utc);
                         PacketOwned {
                             data: pkt.data.into(),
                             ts: ts_utc,
@@ -2336,13 +2552,16 @@ impl FlodbaddCapture {
                     }
                 }
                 // Create a new packet stream
-                let cap_stream = match cap.stream(OwnedCodec) {
+                let cap_stream = match cap.stream(OwnedCodec {
+                    clock: ClockOfTask::new(clocks),
+                }) {
                     Ok(stream) => stream,
                     Err(e) => {
                         error!(
                             "Failed to create packet stream on {}: {}",
                             interface_name_clone, e
                         );
+                        end_of_task.because(CaptureEndCause::ReadFailed);
                         return;
                     }
                 };
@@ -2351,6 +2570,8 @@ impl FlodbaddCapture {
                 // failures and give up once recovery is clearly not happening.
                 const CAPTURE_ERROR_BACKOFF: Duration = Duration::from_millis(50);
                 const MAX_CONSECUTIVE_CAPTURE_ERRORS: u32 = 100;
+
+                let _ = opened_tx.send(Ok(()));
 
                 let mut packet_stream = cap_stream;
                 let mut stop_rx_capture = stop_rx;
@@ -2361,11 +2582,18 @@ impl FlodbaddCapture {
                 let mut total_packets = 0;
                 let mut total_processed = 0;
                 let mut consecutive_errors: u32 = 0;
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                let opened_on = opened_interface::number_of(&device_clone.name);
 
                 debug!("Starting async capture task for {}", interface_name_clone);
                 loop {
                     select! {
                         _ = stop_rx_capture.changed() => {
+                            // `changed` also returns when the capture was
+                            // dropped, which asks nothing.
+                            if *stop_rx_capture.borrow() {
+                                end_of_task.because(CaptureEndCause::Asked);
+                            }
                             info!("Stop signal received in async capture task for {}, breaking loop.", interface_name_clone);
                             break;
                         }
@@ -2377,11 +2605,21 @@ impl FlodbaddCapture {
                             }
                             total_processed += total_packets;
                             total_packets = 0;
+                            #[cfg(any(target_os = "macos", target_os = "linux"))]
+                            if opened_on.is_some_and(|number| !opened_interface::exists(number)) {
+                                warn!("The interface {} is gone, stopping capture task.", interface_name_clone);
+                                end_of_task.because(unless_asked(&stop_rx_capture, CaptureEndCause::InterfaceGone));
+                                break;
+                            }
+                            end_of_task.carries_default_route(carries_default_route(&own_ips.load()));
                         }
                         packet_owned = packet_stream.next() => {
                             trace!("Received packet on {}", interface_name_clone);
                             match packet_owned {
                                 Some(Ok(packet_owned)) => {
+                                    if total_packets == 0 && total_processed == 0 {
+                                        failure_log.packet_read();
+                                    }
                                     total_packets += 1;
                                     consecutive_errors = 0;
                                     match parse_packet_pcap(&packet_owned.data, packet_owned.ts) {
@@ -2439,14 +2677,27 @@ impl FlodbaddCapture {
                                 Some(Err(e)) => {
                                     consecutive_errors += 1;
                                     if consecutive_errors >= MAX_CONSECUTIVE_CAPTURE_ERRORS {
-                                        // The count alone in the error line, which reports
-                                        // upstream: the interface and the library's message
-                                        // go in the warning after it.
-                                        error!(
-                                            "Capture failed {} consecutive times. Stopping capture task.",
-                                            consecutive_errors
-                                        );
-                                        warn!("Capture on {} stopped, last error: {}", interface_name_clone, e);
+                                        #[cfg(any(target_os = "macos", target_os = "linux"))]
+                                        let gone = opened_on.is_some_and(|number| !opened_interface::exists(number));
+                                        #[cfg(target_os = "windows")]
+                                        let gone = device_is_no_longer_listed(&device_clone.name);
+                                        let cause = if gone {
+                                            warn!("The interface {} is gone, stopping capture task.", interface_name_clone);
+                                            CaptureEndCause::InterfaceGone
+                                        } else {
+                                            // One error line, without the interface and the
+                                            // library's message, until a packet is read again:
+                                            // the capture is started again while it is wanted.
+                                            failure_log.failed(&CaptureStartError::new(
+                                                CaptureStartCause::ReadFailed,
+                                                format!(
+                                                    "{}: {} reads failed in a row, last: {}",
+                                                    interface_name_clone, consecutive_errors, e
+                                                ),
+                                            ));
+                                            CaptureEndCause::ReadFailed
+                                        };
+                                        end_of_task.because(unless_asked(&stop_rx_capture, cause));
                                         break;
                                     }
                                     // Only the first failure of a burst is worth a line.
@@ -2456,7 +2707,8 @@ impl FlodbaddCapture {
                                     tokio::time::sleep(CAPTURE_ERROR_BACKOFF).await;
                                 }
                                 None => {
-                                    info!("Packet stream ended for {}, stopping capture task.", interface_name_clone);
+                                    warn!("Packet stream ended for {}, stopping capture task.", interface_name_clone);
+                                    end_of_task.because(unless_asked(&stop_rx_capture, CaptureEndCause::StreamEnded));
                                     break;
                                 }
                             }
@@ -2467,8 +2719,14 @@ impl FlodbaddCapture {
             info!("Capture task for {} terminated", interface_name_clone);
         });
         // Store the task handle and its stop flag
-        self.capture_task_handles
-            .insert(interface.name.to_string(), TaskHandle { handle, stop_tx });
+        self.capture_task_handles.insert(
+            interface.name.to_string(),
+            CaptureTask {
+                task: TaskHandle { handle, stop_tx },
+                end,
+            },
+        );
+        opened_rx
     }
 
     async fn stop_capture_tasks(&self) {
@@ -2483,7 +2741,13 @@ impl FlodbaddCapture {
 
         for key in keys {
             self.own_ips.remove(&key);
-            if let Some((_, task_handle)) = self.capture_task_handles.remove(&key) {
+            if let Some((
+                _,
+                CaptureTask {
+                    task: task_handle, ..
+                },
+            )) = self.capture_task_handles.remove(&key)
+            {
                 debug!("Signalling stop for task {}", key);
                 let _ = task_handle.stop_tx.send(true);
                 handles_to_await.push(task_handle.handle);
@@ -2780,7 +3044,7 @@ impl FlodbaddCapture {
                             if entry.value().l7.as_ref() != Some(&l7_data) {
                                 let info_mut = entry.value_mut();
                                 info_mut.l7 = Some(l7_data);
-                                info_mut.last_modified = Utc::now();
+                                info_mut.touch(Utc::now());
                                 update_count += 1;
                             }
                         }
@@ -2905,6 +3169,33 @@ impl FlodbaddCapture {
         inactive_evicted + active_evicted
     }
 
+    /// Give back the room a burst of sessions left in `sessions`: a session
+    /// that leaves frees its slot (about 1 KB) for the next one, and the table
+    /// never shrinks by itself, so 100,000 sessions that come and go would
+    /// keep 90 MB for the life of the process. `most` is the most sessions it
+    /// held since its room was last given back, kept here: the table's own
+    /// capacity does not count the slots that sessions left. Only when fewer
+    /// than a third of them are left, so a steady load never pays for it: the
+    /// entries are then moved once, each shard under its own lock.
+    pub fn release_burst_room(
+        sessions: &CustomDashMap<Session, SessionInfo>,
+        most: &AtomicUsize,
+    ) -> bool {
+        const NO_BURST: usize = 8_192;
+        let held = sessions.len();
+        let most_held = most.fetch_max(held, Ordering::Relaxed).max(held);
+        if most_held <= NO_BURST || held >= most_held / 3 {
+            return false;
+        }
+        sessions.inner().shrink_to_fit();
+        most.store(held, Ordering::Relaxed);
+        debug!(
+            "Session table: room given back, {} sessions of {}",
+            held, most_held
+        );
+        true
+    }
+
     async fn update_sessions_status(
         sessions: &CustomDashMap<Session, SessionInfo>,
         current_sessions: &Arc<CustomRwLock<Vec<Session>>>,
@@ -2994,6 +3285,11 @@ impl FlodbaddCapture {
         // eliminates a race condition on Windows where the capture state could change
         // between the caller's check and this method's check.
 
+        // The most sessions of a burst are here before the update drops the
+        // ones that ended.
+        self.most_sessions
+            .fetch_max(self.sessions.len(), Ordering::Relaxed);
+
         // Pass the flag to the internal method, which will now handle all logic
         Self::update_sessions_internal(
             self.sessions.clone(),
@@ -3012,6 +3308,7 @@ impl FlodbaddCapture {
             self.last_update_completed.clone(),
         )
         .await;
+        Self::release_burst_room(&self.sessions, &self.most_sessions);
     }
 
     /// Like `update_sessions`, but skips the work if the previous update completed
@@ -3038,23 +3335,21 @@ impl FlodbaddCapture {
 
         self.update_sessions_if_stale().await; // Ensure data is up-to-date
 
-        let last_fetch_ts = *self.last_get_sessions_fetch_timestamp.read().await;
-        let now = Utc::now();
-
         let mut sessions_vec = Vec::new();
         let filter = self.filter.read().await.clone();
+        let mut cursor = self.sessions_read.lock().await;
+        let mut read = cursor.read(!incremental);
 
         for entry in self.sessions.iter() {
             let session_info = entry.value();
 
-            // Apply incremental filter first
-            if incremental && session_info.last_modified <= last_fetch_ts {
-                continue; // Skip if not modified since last fetch
-            }
-
             // Filter on the borrowed session before cloning
             if !Self::session_matches_filter(&filter, session_info) {
                 continue;
+            }
+
+            if !read.takes(entry.key(), session_info.last_modified) {
+                continue; // Skip if not modified since last fetch
             }
 
             let mut session_info_clone = session_info.clone();
@@ -3063,10 +3358,6 @@ impl FlodbaddCapture {
             }
             sessions_vec.push(session_info_clone);
         }
-
-        // Always update timestamp after fetch to enable true incremental fetching
-        // This ensures sessions are only returned once unless they are modified again
-        *self.last_get_sessions_fetch_timestamp.write().await = now;
 
         sessions_vec
     }
@@ -3077,25 +3368,23 @@ impl FlodbaddCapture {
 
         self.update_sessions_if_stale().await; // Ensure data is up-to-date
 
-        let last_fetch_ts = *self.last_get_current_sessions_fetch_timestamp.read().await;
-        let now = Utc::now();
-
         let filter = self.filter.read().await.clone();
         let mut current_sessions_vec = Vec::new();
         let current_session_keys = self.current_sessions.read().await.clone();
+        let mut cursor = self.current_sessions_read.lock().await;
+        let mut read = cursor.read(!incremental);
 
         for key in current_session_keys.iter() {
             if let Some(entry) = self.sessions.get(key) {
                 let session_info = entry.value();
 
-                // Apply incremental filter first
-                if incremental && session_info.last_modified <= last_fetch_ts {
-                    continue; // Skip if not modified since last fetch
-                }
-
                 // Filter on the borrowed session before cloning
                 if !Self::session_matches_filter(&filter, session_info) {
                     continue;
+                }
+
+                if !read.takes(key, session_info.last_modified) {
+                    continue; // Skip if not modified since last fetch
                 }
 
                 let mut session_info_clone = session_info.clone();
@@ -3105,9 +3394,6 @@ impl FlodbaddCapture {
                 current_sessions_vec.push(session_info_clone);
             }
         }
-
-        // Always update timestamp after fetch to enable true incremental fetching
-        *self.last_get_current_sessions_fetch_timestamp.write().await = now;
 
         current_sessions_vec
     }
@@ -3141,33 +3427,22 @@ impl FlodbaddCapture {
 
         self.update_sessions_if_stale().await; // Ensure data is up-to-date
 
-        let last_fetch_ts = *self
-            .last_get_blacklisted_sessions_fetch_timestamp
-            .read()
-            .await;
-        let now = Utc::now();
-
         let blacklisted_session_keys = self.blacklisted_sessions.read().await.clone();
         let mut blacklisted_sessions_vec = Vec::with_capacity(blacklisted_session_keys.len());
+        let mut cursor = self.blacklisted_sessions_read.lock().await;
+        let mut read = cursor.read(!incremental);
 
         for session_key in blacklisted_session_keys {
             if let Some(entry) = self.sessions.get(&session_key) {
                 let session_info = entry.value();
 
-                // Apply incremental filter
-                if incremental && session_info.last_modified <= last_fetch_ts {
+                if !read.takes(&session_key, session_info.last_modified) {
                     continue; // Skip if not modified since last fetch
                 }
 
                 blacklisted_sessions_vec.push(session_info.clone());
             }
         }
-
-        // Always update timestamp after fetch to enable true incremental fetching
-        *self
-            .last_get_blacklisted_sessions_fetch_timestamp
-            .write()
-            .await = now;
 
         blacklisted_sessions_vec
     }
@@ -3180,14 +3455,10 @@ impl FlodbaddCapture {
 
         self.update_sessions_if_stale().await; // Ensure data is up-to-date
 
-        let last_fetch_ts = *self
-            .last_get_whitelist_exceptions_fetch_timestamp
-            .read()
-            .await;
-        let now = Utc::now();
-
         let whitelist_exceptions_keys = self.whitelist_exceptions.read().await.clone();
         let mut whitelist_exceptions_vec = Vec::with_capacity(whitelist_exceptions_keys.len());
+        let mut cursor = self.whitelist_exceptions_read.lock().await;
+        let mut read = cursor.read(!incremental);
 
         for session_key in whitelist_exceptions_keys {
             if let Some(entry) = self.sessions.get(&session_key) {
@@ -3200,20 +3471,13 @@ impl FlodbaddCapture {
                     continue;
                 }
 
-                // Apply incremental filter
-                if incremental && session_info.last_modified <= last_fetch_ts {
+                if !read.takes(&session_key, session_info.last_modified) {
                     continue; // Skip if not modified since last fetch
                 }
 
                 whitelist_exceptions_vec.push(session_info.clone());
             }
         }
-
-        // Always update timestamp after fetch to enable true incremental fetching
-        *self
-            .last_get_whitelist_exceptions_fetch_timestamp
-            .write()
-            .await = now;
 
         whitelist_exceptions_vec
     }
@@ -3415,6 +3679,10 @@ impl FlodbaddCapture {
 
     // Start a task that periodically updates the whitelist and blacklist cloud models
     async fn start_edamame_model_update_task(&self) {
+        if crate::list_updates::are_off() {
+            info!("Published lists: not refreshed, this process was started without a connection.");
+            return;
+        }
         if self.edamame_model_update_task_handle.read().await.is_some() {
             warn!("Cloud model update task already running.");
             return;
@@ -4557,6 +4825,31 @@ mod tests {
         assert_eq!(entry.dst_name_confirmation, NameConfirmation::Unmeasured);
     }
 
+    /// The public services by default; what is set reaches the resolver a
+    /// start creates and the one that runs, forward checks or not.
+    #[tokio::test]
+    async fn the_captures_name_lookup_reaches_its_resolver() {
+        let ip = |last| IpAddr::V4(Ipv4Addr::new(203, 0, 113, last));
+        for measured in [false, true] {
+            let capture = FlodbaddCapture::new();
+            capture.set_destination_name_measurement(measured);
+            assert_eq!(capture.name_lookup(), NameLookup::Public);
+            let resolver = capture.new_resolver();
+            resolver.add_ip_to_resolver(&ip(1)).await;
+            assert_eq!(resolver.get_resolved_ip(&ip(1)).await, None);
+
+            capture.set_name_lookup(NameLookup::None);
+            assert_eq!(capture.name_lookup(), NameLookup::None);
+            for (last, resolver) in [(2, &resolver), (3, &capture.new_resolver())] {
+                resolver.add_ip_to_resolver(&ip(last)).await;
+                assert_eq!(
+                    resolver.get_resolved_ip(&ip(last)).await.as_deref(),
+                    Some("Unknown")
+                );
+            }
+        }
+    }
+
     /// The switch is off by default and decides what a start creates: off,
     /// a resolver that makes no forward lookup and a DNS packet processor
     /// that observes nothing; on, both measure.
@@ -5262,6 +5555,212 @@ mod tests {
         );
     }
 
+    /// One packet of a client on `port` to a server, captured at `at`.
+    async fn packet_at(capture: &FlodbaddCapture, port: u16, at: DateTime<Utc>) {
+        let packet = SessionPacketData {
+            session: Session {
+                protocol: Protocol::TCP,
+                src_ip: IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3)),
+                src_port: port,
+                dst_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 23)),
+                dst_port: 443,
+            },
+            packet_length: 40,
+            ip_packet_length: 80,
+            flags: Some(TcpFlags::ACK | TcpFlags::PSH),
+            timestamp: at,
+            tls_client_hello: None,
+        };
+        process_parsed_packet(
+            packet,
+            &capture.sessions,
+            &capture.current_sessions,
+            &HashSet::from([IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3))]),
+            &capture.filter,
+            None,
+        )
+        .await;
+    }
+
+    /// The update that drops the sessions of a burst gives their room back;
+    /// one that drops fewer than two thirds of them keeps it.
+    #[tokio::test]
+    #[serial]
+    async fn an_update_gives_back_the_room_of_a_burst() {
+        let capture = FlodbaddCapture::new();
+        let now = Utc::now();
+        // Past the time a session with a verdict is kept too: the server's range
+        // is one a blacklist can hold.
+        let ended = now - CONNECTION_VIOLATION_RETENTION_TIMEOUT - ChronoDuration::seconds(600);
+        for port in 30_001..=40_000 {
+            packet_at(&capture, port, if port <= 35_000 { now } else { ended }).await;
+        }
+        capture.update_sessions().await;
+        assert_eq!(capture.sessions.len(), 5_000);
+        assert_eq!(capture.most_sessions.load(Ordering::Relaxed), 10_000);
+
+        for mut entry in capture.sessions.iter_mut() {
+            if entry.key().src_port > 30_100 {
+                entry.value_mut().stats.last_activity = ended;
+            }
+        }
+        capture.update_sessions().await;
+        assert_eq!(capture.sessions.len(), 100);
+        let room = capture.sessions.inner().capacity();
+        assert!(room < 2_000, "room for {room} sessions");
+        assert_eq!(capture.most_sessions.load(Ordering::Relaxed), 100);
+    }
+
+    /// The packets a fetch reports of the client on each port, with no update
+    /// pass in between: only the packets change the sessions.
+    async fn packets_fetched(capture: &FlodbaddCapture) -> Vec<(u16, u64)> {
+        *capture.last_update_completed.write().await = Instant::now();
+        let mut fetched: Vec<(u16, u64)> = capture
+            .get_sessions(true)
+            .await
+            .iter()
+            .map(|info| {
+                (
+                    info.session.src_port,
+                    info.stats.orig_pkts + info.stats.resp_pkts,
+                )
+            })
+            .collect();
+        fetched.sort();
+        fetched
+    }
+
+    /// Packets of one instant around a fetch, a packet the capture hands
+    /// over late, and a clock set back: every change reaches one incremental
+    /// fetch, and no fetch repeats a session that did not change.
+    #[tokio::test]
+    #[serial]
+    async fn an_incremental_fetch_loses_and_repeats_no_change() {
+        let capture = FlodbaddCapture::new();
+        capture.set_filter(SessionFilter::All).await;
+        let instant = Utc::now();
+        packet_at(&capture, 50_001, instant).await;
+        packet_at(&capture, 50_002, instant).await;
+        assert_eq!(packets_fetched(&capture).await, [(50_001, 1), (50_002, 1)]);
+        assert!(packets_fetched(&capture).await.is_empty());
+
+        // The same instant again, twice, on both sides of a fetch.
+        packet_at(&capture, 50_001, instant).await;
+        assert_eq!(packets_fetched(&capture).await, [(50_001, 2)]);
+        packet_at(&capture, 50_001, instant).await;
+        assert_eq!(packets_fetched(&capture).await, [(50_001, 3)]);
+        assert!(packets_fetched(&capture).await.is_empty());
+
+        // Captured before the fetch above, handed over after it.
+        packet_at(&capture, 50_002, instant - chrono::Duration::seconds(3)).await;
+        assert_eq!(packets_fetched(&capture).await, [(50_002, 2)]);
+
+        // The clock goes back an hour.
+        let back = instant - chrono::Duration::hours(1);
+        packet_at(&capture, 50_001, back).await;
+        assert_eq!(packets_fetched(&capture).await, [(50_001, 4)]);
+        assert!(packets_fetched(&capture).await.is_empty());
+
+        // A full fetch gives everything, and the next one nothing.
+        *capture.last_update_completed.write().await = Instant::now();
+        assert_eq!(capture.get_sessions(false).await.len(), 2);
+        assert!(packets_fetched(&capture).await.is_empty());
+    }
+
+    /// The blacklist and the whitelist passes match what changed since they
+    /// last looked, not what is dated after their last run: a session that
+    /// begins with the clock set back is matched, and so is a name learned
+    /// then.
+    #[tokio::test]
+    #[serial]
+    async fn a_list_pass_matches_a_session_dated_before_its_last_run() {
+        let capture = FlodbaddCapture::new();
+        capture.set_filter(SessionFilter::All).await;
+        capture
+            .set_custom_blacklists(
+                &serde_json::json!({
+                    "date": "x",
+                    "signature": "x",
+                    "blacklists": [{
+                        "name": "listed",
+                        "description": null,
+                        "last_updated": null,
+                        "source_url": null,
+                        "ip_ranges": ["198.51.100.0/24"],
+                    }],
+                })
+                .to_string(),
+            )
+            .await
+            .expect("the blacklist loads");
+        capture
+            .set_custom_whitelists(
+                &serde_json::json!({
+                    "date": "x",
+                    "signature": null,
+                    "whitelists": [{
+                        "name": "custom_whitelist",
+                        "extends": null,
+                        "endpoints": [{
+                            "domain": "good.example",
+                            "port": 443,
+                            "protocol": "TCP",
+                        }],
+                    }],
+                })
+                .to_string(),
+            )
+            .await;
+        capture.update_sessions().await;
+
+        let before = Utc::now() - chrono::Duration::hours(1);
+        packet_at(&capture, 50_001, Utc::now()).await;
+        let key = capture.sessions.iter().next().unwrap().key().clone();
+        {
+            let mut entry = capture.sessions.get_mut(&key).unwrap();
+            entry.last_modified = before;
+            entry.dst_domain = Some("good.example".to_string());
+            entry.dst_domain_type = DomainResolutionType::SNI;
+        }
+        capture.update_sessions().await;
+        {
+            let entry = capture.sessions.get(&key).unwrap();
+            assert_eq!(entry.criticality, "blacklist:listed");
+            assert_eq!(entry.is_whitelisted, WhitelistState::Conforming);
+        }
+
+        // Another name for the same session, stamped in the past as well.
+        {
+            let mut entry = capture.sessions.get_mut(&key).unwrap();
+            entry.last_modified = before;
+            entry.dst_domain = Some("other.example".to_string());
+        }
+        capture.update_sessions().await;
+        assert_eq!(
+            capture.sessions.get(&key).unwrap().is_whitelisted,
+            WhitelistState::NonConforming
+        );
+
+        capture.set_custom_blacklists("").await.unwrap();
+        capture.set_custom_whitelists("").await;
+        whitelists::reset_to_default().await;
+        blacklists::reset_to_default().await;
+    }
+
+    /// A session the filter leaves out was not given: it is, once the filter
+    /// takes it.
+    #[tokio::test]
+    #[serial]
+    async fn a_session_the_filter_left_out_is_given_later() {
+        let capture = FlodbaddCapture::new();
+        capture.set_filter(SessionFilter::All).await;
+        packet_at(&capture, 50_001, Utc::now()).await;
+        *capture.filter.write().await = SessionFilter::LocalOnly;
+        assert!(packets_fetched(&capture).await.is_empty());
+        *capture.filter.write().await = SessionFilter::All;
+        assert_eq!(packets_fetched(&capture).await, [(50_001, 1)]);
+    }
+
     #[tokio::test]
     #[serial]
     async fn test_get_current_sessions_incremental() {
@@ -5892,6 +6391,51 @@ mod tests {
                 "{target}:{port} is no longer allowed: {out}"
             );
         }
+    }
+
+    /// An entry a person bound to a program stays bound to it: a session of
+    /// another program to the same place does not take the binding away from
+    /// the entry. A process name in a learned entry came from a session and is
+    /// dropped.
+    #[tokio::test]
+    #[serial]
+    async fn test_augment_keeps_the_process_a_person_wrote() {
+        use crate::whitelists::{CUSTOM_WHITELIST_NAME, LEARNED_ENTRY_DESCRIPTION_PREFIX};
+        let custom = serde_json::json!({
+            "date": "x",
+            "signature": null,
+            "whitelists": [{
+                "name": CUSTOM_WHITELIST_NAME,
+                "extends": null,
+                "endpoints": [
+                    {"domain": "bound.example.com", "port": 443, "protocol": "TCP", "process": "curl", "description": "written by a person"},
+                    {"domain": "plain.example.com", "port": 443, "protocol": "TCP", "process": "git"},
+                    {"domain": "learned.example.com", "port": 443, "protocol": "TCP", "process": "node",
+                     "description": format!("{LEARNED_ENTRY_DESCRIPTION_PREFIX}learned.example.com (203.0.113.9:443)")},
+                ],
+            }],
+        });
+        let capture = FlodbaddCapture::new();
+        capture.set_custom_whitelists(&custom.to_string()).await;
+        assert!(whitelists::is_custom().await, "the list is loaded");
+        let (out, _) = capture.augment_custom_whitelists().await.unwrap();
+        capture.set_custom_whitelists("").await;
+
+        let parsed: WhitelistsJSON = serde_json::from_str(&out).unwrap();
+        let process_of = |name: &str| {
+            let entries: Vec<_> = parsed
+                .whitelists
+                .iter()
+                .filter(|w| w.name == CUSTOM_WHITELIST_NAME)
+                .flat_map(|w| w.endpoints.iter())
+                .filter(|e| e.domain.as_deref() == Some(name))
+                .collect();
+            assert_eq!(entries.len(), 1, "{name}: {out}");
+            entries[0].process.clone()
+        };
+        assert_eq!(process_of("bound.example.com").as_deref(), Some("curl"));
+        assert_eq!(process_of("plain.example.com").as_deref(), Some("git"));
+        assert_eq!(process_of("learned.example.com"), None);
     }
 
     /// The other whitelists of a loaded custom list are kept as they are,
@@ -8174,8 +8718,12 @@ mod tests {
         // Start capture (stand-alone mode within test)
         let capture_start_result = capture.start(&interfaces).await;
         if let Err(e) = capture_start_result {
-            error!("Capture start failed: {}", e);
-            panic!("Capture start failed: {}", e);
+            // No device opened (no rights to capture): nothing may say that
+            // the capture runs.
+            assert!(!capture.is_capturing().await, "failed to start: {e}");
+            assert_eq!(capture.capture_task_handles.len(), 0);
+            println!("test_capture_flag_consistency: the capture did not start ({e})");
+            return;
         }
 
         // Allow a small grace period for tasks to spawn
@@ -8217,12 +8765,16 @@ mod tests {
 
         let capture = Arc::new(FlodbaddCapture::new());
 
-        // Start capture
-        let capture_start_result = capture.start(&interfaces).await;
-        if let Err(e) = capture_start_result {
-            error!("Capture start failed: {}", e);
-            panic!("Capture start failed: {}", e);
+        // Start capture. Without the right to capture no device opens: a
+        // task that runs until it is stopped stands in for one.
+        if let Err(e) = capture.start(&interfaces).await {
+            println!("test_capture_session_clearing_on_stop: no device opened ({e})");
+            let (stop_tx, _) = watch::channel(false);
+            capture
+                .capture_task_handles
+                .insert("example0".to_string(), running_task(stop_tx));
         }
+        assert!(capture.is_capturing().await);
 
         // Add some mock sessions to verify they get cleared
         let test_session = Session {
@@ -8295,6 +8847,8 @@ mod tests {
             !capture.blacklisted_sessions.read().await.is_empty(),
             "Blacklisted sessions should contain test data"
         );
+        let _ = capture.get_sessions(true).await;
+        assert!(capture.sessions_read.lock().await.len() > 0);
 
         // Stop capture - this should clear all session data
         capture.stop().await;
@@ -8318,37 +8872,15 @@ mod tests {
             "Blacklisted sessions should be cleared after stop"
         );
 
-        // Verify fetch timestamps are reset
-        let epoch = DateTime::<Utc>::from(std::time::UNIX_EPOCH);
-        assert_eq!(
-            *capture.last_get_sessions_fetch_timestamp.read().await,
-            epoch,
-            "Sessions fetch timestamp should be reset"
-        );
-        assert_eq!(
-            *capture
-                .last_get_current_sessions_fetch_timestamp
-                .read()
-                .await,
-            epoch,
-            "Current sessions fetch timestamp should be reset"
-        );
-        assert_eq!(
-            *capture
-                .last_get_blacklisted_sessions_fetch_timestamp
-                .read()
-                .await,
-            epoch,
-            "Blacklisted sessions fetch timestamp should be reset"
-        );
-        assert_eq!(
-            *capture
-                .last_get_whitelist_exceptions_fetch_timestamp
-                .read()
-                .await,
-            epoch,
-            "Whitelist exceptions fetch timestamp should be reset"
-        );
+        // Every incremental read starts over
+        for cursor in [
+            &capture.sessions_read,
+            &capture.current_sessions_read,
+            &capture.blacklisted_sessions_read,
+            &capture.whitelist_exceptions_read,
+        ] {
+            assert_eq!(cursor.lock().await.len(), 0);
+        }
 
         println!("Session clearing on stop verified - clean slate achieved");
     }
@@ -8735,6 +9267,11 @@ mod tests {
             post_first_traffic_stats.total_processed_cumulative
                 - pre_first_traffic_stats.total_processed_cumulative
         );
+
+        // The packets read were compared with the system clock.
+        let clock = capture.capture_run().await.clock;
+        println!("Packet clock behind the system clock: {:?}", clock);
+        assert!(clock.is_some_and(|clock| clock.lag_ms.abs() < 1_000));
 
         // Get initial session details for comparison
         let initial_all_sessions = analyzer.get_sessions().await;
@@ -9421,6 +9958,271 @@ mod tests {
         println!("   - All session retrieval methods work consistently");
     }
 
+    /// A capture task that runs until it is stopped, without a device.
+    fn running_task(stop_tx: watch::Sender<bool>) -> CaptureTask {
+        let mut stop_rx = stop_tx.subscribe();
+        CaptureTask {
+            task: TaskHandle {
+                handle: tokio::spawn(async move {
+                    let _ = stop_rx.changed().await;
+                }),
+                stop_tx: Arc::new(stop_tx),
+            },
+            end: TaskEnd::default(),
+        }
+    }
+
+    /// A capture task on `interface` that ended by itself for `cause`.
+    async fn ended_task(
+        capture: &FlodbaddCapture,
+        interface: &str,
+        cause: CaptureEndCause,
+    ) -> CaptureTask {
+        let end = TaskEnd::default();
+        let mut of_task = EndOfTask::new(interface, end.clone(), capture.unasked_ends.clone());
+        let (stop_tx, _) = watch::channel(false);
+        let handle = tokio::spawn(async move {
+            of_task.capturing();
+            of_task.because(cause);
+        });
+        while !handle.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        CaptureTask {
+            task: TaskHandle {
+                handle,
+                stop_tx: Arc::new(stop_tx),
+            },
+            end,
+        }
+    }
+
+    /// The handle of a task that ended stays until the next start or stop:
+    /// it says nothing about whether the capture runs.
+    #[tokio::test]
+    #[serial]
+    async fn a_capture_whose_tasks_ended_is_not_running() {
+        let capture = FlodbaddCapture::new();
+        assert!(!capture.is_capturing().await);
+        assert_eq!(capture.capture_run().await, CaptureRun::default());
+
+        let (stop_tx, _stop_rx) = watch::channel(false);
+        capture
+            .capture_task_handles
+            .insert("en0".to_string(), running_task(stop_tx));
+        let gone = ended_task(&capture, "en1", CaptureEndCause::ReadFailed).await;
+        capture.capture_task_handles.insert("en1".to_string(), gone);
+        assert!(capture.is_capturing().await, "one task of two still runs");
+        let run = capture.capture_run().await;
+        assert_eq!(run.running, ["en0"]);
+        assert_eq!(run.ended.len(), 1);
+        assert_eq!(run.ended[0].interface, "en1");
+        assert_eq!(run.ended[0].cause, CaptureEndCause::ReadFailed);
+        assert_eq!(run.unasked_ends, 1);
+
+        // The other one is killed.
+        capture
+            .capture_task_handles
+            .get("en0")
+            .unwrap()
+            .value()
+            .task
+            .handle
+            .abort();
+        for _ in 0..1000 {
+            if !capture.is_capturing().await {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(!capture.is_capturing().await, "no task is left");
+
+        // A stop still clears what the capture left.
+        let (key, info) = client_hello_named_session("example.com");
+        capture.sessions.insert(key, info);
+        capture.stop().await;
+        assert!(capture.sessions.is_empty());
+        let run = capture.capture_run().await;
+        assert!(run.running.is_empty() && run.ended.is_empty());
+        assert_eq!(run.unasked_ends, 1, "the count outlives the stop");
+        assert_eq!(run.recent_unasked_ends.len(), 1);
+        assert_eq!(run.recent_unasked_ends[0].interface, "en1");
+    }
+
+    /// A device that does not open says whether the host's default route is
+    /// on it: whether what is not captured is the traffic to the internet.
+    #[tokio::test]
+    #[serial]
+    async fn a_device_that_does_not_open_says_whether_the_default_route_is_on_it() {
+        let routed = std::net::UdpSocket::bind("0.0.0.0:0")
+            .and_then(|socket| {
+                socket.connect("8.8.8.8:80")?;
+                socket.local_addr()
+            })
+            .map(|address| address.ip());
+        let Ok(IpAddr::V4(routed)) = routed else {
+            eprintln!("skipped: this host has no IPv4 default route");
+            return;
+        };
+        for (address, default_route) in [(routed, true), (Ipv4Addr::new(192, 0, 2, 11), false)] {
+            let capture = FlodbaddCapture::new();
+            let interface = interface_with_ipv4("flodbadd-none0", address);
+            let opened = capture
+                .start_capture_task_for_device(&pcap::Device::from("flodbadd-none0"), &interface)
+                .await;
+            assert!(opened.await.expect("an answer").is_err());
+            let run = capture.capture_run().await;
+            assert!(run.running.is_empty(), "{run:?}");
+            assert_eq!(run.ended.len(), 1, "{run:?}");
+            assert_eq!(run.ended[0].cause, CaptureEndCause::NotOpened);
+            assert_eq!(run.ended[0].default_route, default_route, "{run:?}");
+            assert_eq!(run.unasked_ends, 0, "nothing was captured, no gap");
+        }
+    }
+
+    /// A start whose devices all fail to open is a start that failed; one
+    /// device that opens is enough.
+    #[tokio::test]
+    #[serial]
+    async fn a_start_fails_when_no_device_opens() {
+        let capture = FlodbaddCapture::new();
+        let not_opened = || CaptureStartError::new(CaptureStartCause::NoCaptureRights, "device-7");
+        let answers = |answers: Vec<Option<OpenedDevice>>| {
+            answers
+                .into_iter()
+                .map(|answer| {
+                    let (tx, rx) = oneshot::channel();
+                    if let Some(answer) = answer {
+                        tx.send(answer).unwrap();
+                    }
+                    rx
+                })
+                .collect::<Vec<_>>()
+        };
+        let failure = capture
+            .wait_for_devices(answers(vec![Some(Err(not_opened())), None]))
+            .await
+            .expect_err("no device opened");
+        assert_eq!(failure.cause, CaptureStartCause::NoCaptureRights);
+        capture
+            .wait_for_devices(answers(vec![Some(Err(not_opened())), Some(Ok(()))]))
+            .await
+            .expect("one device opened");
+    }
+
+    /// An interface is known by its number: the loopback has one, `any` has
+    /// none, and a number the system never gave names nothing.
+    #[cfg(all(
+        any(target_os = "macos", target_os = "linux"),
+        feature = "asyncpacketcapture"
+    ))]
+    #[test]
+    fn an_interface_is_known_by_its_number() {
+        let loopback = if cfg!(target_os = "macos") {
+            "lo0"
+        } else {
+            "lo"
+        };
+        let number = opened_interface::number_of(loopback).expect("a loopback");
+        assert!(opened_interface::exists(number));
+        assert_eq!(opened_interface::number_of("any"), None);
+        assert!(!opened_interface::exists(i32::MAX as u32));
+    }
+
+    /// The device of a running capture goes away and comes back, on real
+    /// devices: the capture reads as ended, once, and a new start captures
+    /// again. Needs root in a network namespace of its own:
+    ///
+    /// ```text
+    /// sudo unshare -n <test binary> --ignored --exact
+    ///   capture::tests::a_device_that_goes_away_ends_the_capture
+    /// ```
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "needs root in a network namespace of its own"]
+    async fn a_device_that_goes_away_ends_the_capture() {
+        fn ip(args: &str) {
+            let status = std::process::Command::new("ip")
+                .args(args.split_whitespace())
+                .status()
+                .expect("ip");
+            assert!(status.success(), "ip {args}");
+        }
+        fn up() {
+            ip("link add cap0 type dummy");
+            ip("addr add 192.0.2.11/24 dev cap0");
+            ip("link set cap0 up");
+        }
+        let (_guard, logged) = crate::test_logs::capture("Packet capture");
+        // The lists of a test are served on the loopback, which is down here.
+        ip("link set lo up");
+        up();
+        let interfaces = FlodbaddInterfaces {
+            interfaces: vec![interface_with_ipv4("cap0", Ipv4Addr::new(192, 0, 2, 11))],
+        };
+        let capture = FlodbaddCapture::new();
+        capture
+            .start(&interfaces)
+            .await
+            .expect("the capture starts");
+        assert_eq!(capture.capture_run().await.running, ["cap0"]);
+
+        ip("link del cap0");
+        for _ in 0..300 {
+            if !capture.is_capturing().await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(!capture.is_capturing().await, "the device is gone");
+        let run = capture.capture_run().await;
+        assert_eq!(run.unasked_ends, 1);
+        let end = run.recent_unasked_ends.last().expect("an end").clone();
+        assert_eq!(end.interface, "cap0");
+        assert_eq!(end.cause, CaptureEndCause::InterfaceGone);
+        assert!(!end.default_route, "no default route here");
+        assert_eq!(end.interfaces_left, 0);
+        assert_eq!(logged.error(), 0, "an interface that went is no failure");
+
+        up();
+        capture.start(&interfaces).await.expect("it starts again");
+        assert!(capture.is_capturing().await);
+        capture.stop().await;
+        let run = capture.capture_run().await;
+        assert_eq!(run.unasked_ends, 1, "a stop that was asked is no end more");
+
+        // Two devices, the default route on one: each end says which it was.
+        ip("route add default dev cap0");
+        ip("link add cap1 type dummy");
+        ip("addr add 198.51.100.11/24 dev cap1");
+        ip("link set cap1 up");
+        let both = FlodbaddInterfaces {
+            interfaces: vec![
+                interface_with_ipv4("cap0", Ipv4Addr::new(192, 0, 2, 11)),
+                interface_with_ipv4("cap1", Ipv4Addr::new(198, 51, 100, 11)),
+            ],
+        };
+        capture.start(&both).await.expect("two devices");
+        assert_eq!(capture.capture_run().await.running, ["cap0", "cap1"]);
+        for (device, default_route, interfaces_left, ends) in
+            [("cap1", false, 1, 2), ("cap0", true, 0, 3)]
+        {
+            ip(&format!("link del {device}"));
+            for _ in 0..300 {
+                if capture.capture_run().await.unasked_ends == ends {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            let run = capture.capture_run().await;
+            assert_eq!(run.unasked_ends, ends);
+            let end = run.recent_unasked_ends.last().expect("an end").clone();
+            assert_eq!(end.interface, device);
+            assert_eq!(end.default_route, default_route, "{device}");
+            assert_eq!(end.interfaces_left, interfaces_left, "{device}");
+        }
+    }
+
     fn interface_with_ipv4(name: &str, ip: Ipv4Addr) -> FlodbaddInterface {
         FlodbaddInterface {
             name: name.to_string(),
@@ -9464,13 +10266,9 @@ mod tests {
         // What start_capture_task_for_device sets up for a task on en0.
         let own_ips = capture.register_own_ips(&before.interfaces[0]);
         let (stop_tx, _stop_rx) = watch::channel(false);
-        capture.capture_task_handles.insert(
-            "en0".to_string(),
-            TaskHandle {
-                handle: tokio::spawn(async {}),
-                stop_tx: Arc::new(stop_tx),
-            },
-        );
+        capture
+            .capture_task_handles
+            .insert("en0".to_string(), running_task(stop_tx));
 
         assert_eq!(
             capture.restart(&before).await.unwrap(),
@@ -9566,13 +10364,9 @@ mod tests {
 
         *capture.interfaces.write().await = en0.clone();
         let (stop_tx, _stop_rx) = watch::channel(false);
-        capture.capture_task_handles.insert(
-            "en0".to_string(),
-            TaskHandle {
-                handle: tokio::spawn(async {}),
-                stop_tx: Arc::new(stop_tx),
-            },
-        );
+        capture
+            .capture_task_handles
+            .insert("en0".to_string(), running_task(stop_tx));
         let outcome = capture
             .restart(&FlodbaddInterfaces {
                 interfaces: Vec::new(),

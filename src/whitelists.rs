@@ -1,4 +1,6 @@
+use crate::asn_db::network_name;
 use crate::dns_patterns::is_reverse_dns_pattern;
+use crate::session_cursor::SessionCursor;
 use crate::sessions::{
     DomainResolutionType, NameConfirmation, Session, SessionInfo, WhitelistState,
 };
@@ -51,7 +53,7 @@ const SHARED_INFRASTRUCTURE_FILE_NAME: &str = "shared-infrastructure-db.json";
 /// raw.githubusercontent.com answer on the same Fastly addresses, and any
 /// customer's S3 bucket, Azure storage account or Cloudflare site sits behind
 /// the provider's front-end addresses. Every whitelist reads them, a custom
-/// one included (see [`is_shared_infrastructure_owner`]).
+/// one included (see [`is_shared_infrastructure`]).
 ///
 /// A file of its own rather than a field of `whitelists-db.json`:
 /// [`WhitelistsJSON`] refuses unknown fields, in this build and in every
@@ -64,9 +66,29 @@ pub struct SharedInfrastructureJSON {
     pub date: String,
     pub signature: String,
     /// Owner keywords, each matched case-insensitively as a substring of the
-    /// AS owner (MaxMind's organization name); see
+    /// name of the network ([`network_name`]); see
     /// [`shared_infrastructure_from_published_json`].
     pub shared_infrastructure_owners: Vec<String>,
+    /// The AS numbers of the shared networks whose name holds none of the
+    /// keywords (Amazon's government cloud is "GOVCLOUD").
+    pub shared_infrastructure_networks: Vec<u32>,
+}
+
+/// What the matcher and the learner read of the published
+/// shared-infrastructure file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SharedInfrastructureInForce {
+    owners: Vec<String>,
+    networks: Vec<u32>,
+}
+
+impl From<&SharedInfrastructureJSON> for SharedInfrastructureInForce {
+    fn from(data: &SharedInfrastructureJSON) -> Self {
+        SharedInfrastructureInForce {
+            owners: data.shared_infrastructure_owners.clone(),
+            networks: data.shared_infrastructure_networks.clone(),
+        }
+    }
 }
 
 impl CloudSignature for SharedInfrastructureJSON {
@@ -102,6 +124,11 @@ pub fn shared_infrastructure_from_published_json(data: &str) -> Result<SharedInf
         return Err(anyhow!(
             "shared_infrastructure_owners[{}] is not an owner keyword (printable ASCII, no uppercase letter, no space at either end)",
             index
+        ));
+    }
+    if parsed.shared_infrastructure_networks.contains(&0) {
+        return Err(anyhow!(
+            "shared_infrastructure_networks holds 0, which is no AS number"
         ));
     }
     Ok(parsed)
@@ -151,11 +178,11 @@ lazy_static! {
     /// snapshot's only until the model starts, which the first reader makes
     /// happen. The embedded snapshot parses, as the model's own start
     /// requires (a test holds it to that).
-    static ref SHARED_INFRASTRUCTURE_OWNERS: ArcSwap<Vec<String>> = ArcSwap::from_pointee(
-        shared_infrastructure_from_published_json(&shared_infrastructure_json())
-            .expect("the embedded shared-infrastructure owners parse")
-            .shared_infrastructure_owners
-    );
+    static ref SHARED_INFRASTRUCTURE_IN_FORCE: ArcSwap<SharedInfrastructureInForce> =
+        ArcSwap::from_pointee(SharedInfrastructureInForce::from(
+            &shared_infrastructure_from_published_json(&shared_infrastructure_json())
+                .expect("the embedded shared-infrastructure owners parse")
+        ));
 }
 
 /// Puts the list `model` starts from in force for the matcher and the
@@ -166,32 +193,55 @@ lazy_static! {
 /// builds: both yield the guard as an iterator.
 fn put_in_force_at_start(model: &CloudModel<SharedInfrastructureJSON>) {
     if let Some(data) = model.data.try_read().into_iter().next() {
-        SHARED_INFRASTRUCTURE_OWNERS.store(Arc::new(data.shared_infrastructure_owners.clone()));
+        SHARED_INFRASTRUCTURE_IN_FORCE.store(Arc::new((&*data).into()));
     }
 }
 
 /// The owners in force, read after the model has started: the first reader
 /// starts it, and its start puts the list it starts from in force.
-fn owners_in_force() -> arc_swap::Guard<Arc<Vec<String>>> {
+fn owners_in_force() -> arc_swap::Guard<Arc<SharedInfrastructureInForce>> {
     lazy_static::initialize(&SHARED_INFRASTRUCTURE);
-    SHARED_INFRASTRUCTURE_OWNERS.load()
+    SHARED_INFRASTRUCTURE_IN_FORCE.load()
 }
 
 /// The published shared-infrastructure owners in force (see
 /// [`SharedInfrastructureJSON`]).
 pub fn shared_infrastructure_owners() -> Vec<String> {
-    Vec::clone(&owners_in_force())
+    owners_in_force().owners.clone()
 }
 
-/// Whether an AS owner runs shared infrastructure: its lowercase form
-/// contains one of the published shared-infrastructure owners in force
-/// ([`shared_infrastructure_owners`]). An address in it does not identify a
-/// destination, only a domain does.
-pub fn is_shared_infrastructure_owner(owner: &str) -> bool {
-    let owner_lower = owner.to_lowercase();
-    owners_in_force()
-        .iter()
-        .any(|keyword| owner_lower.contains(keyword.as_str()))
+/// Whether a network is shared infrastructure: its number is one of the
+/// published networks in force, or the lowercase form of its name
+/// ([`network_name`]) contains one of the published shared-infrastructure
+/// owners ([`shared_infrastructure_owners`]). An address in it does not
+/// identify a destination, only a domain does.
+pub fn is_shared_infrastructure(as_number: Option<u32>, as_owner: Option<&str>) -> bool {
+    let in_force = owners_in_force();
+    as_number.is_some_and(|number| in_force.networks.contains(&number))
+        || as_owner.is_some_and(|owner| {
+            let name = network_name(owner).to_lowercase();
+            in_force
+                .owners
+                .iter()
+                .any(|keyword| name.contains(keyword.as_str()))
+        })
+}
+
+/// Whether an AS owner a whitelist entry names is the owner of a session's
+/// network, for an entry that gives no AS number. The names come from a
+/// published table whose wording changes ("COGENT-174" became "COGENT-174 -
+/// Cogent Communications, LLC", "WIDE-BB WIDE Project" became "WIDE-BB - WIDE
+/// Project"), so an entry that holds an earlier wording still matches: the
+/// whole owner, the name of the network alone, or the two parts without the
+/// dash between them. Compared ignoring ASCII case.
+fn owner_is(named: &str, owner: &str) -> bool {
+    named.eq_ignore_ascii_case(owner)
+        || named.eq_ignore_ascii_case(network_name(owner))
+        || owner
+            .split_once(" - ")
+            .is_some_and(|(handle, organization)| {
+                named.eq_ignore_ascii_case(&format!("{handle} {organization}"))
+            })
 }
 
 /// Updates the published shared-infrastructure owners from `branch`. Every
@@ -208,12 +258,7 @@ pub async fn update_shared_infrastructure(branch: &str, force: bool) -> Result<U
         .await;
 
     put_in_force(|| async {
-        SHARED_INFRASTRUCTURE
-            .data
-            .read()
-            .await
-            .shared_infrastructure_owners
-            .clone()
+        SharedInfrastructureInForce::from(&*SHARED_INFRASTRUCTURE.data.read().await)
     })
     .await;
 
@@ -243,16 +288,16 @@ pub async fn update_shared_infrastructure(branch: &str, force: bool) -> Result<U
 async fn put_in_force<F, Fut>(mut read_held: F) -> bool
 where
     F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Vec<String>>,
+    Fut: std::future::Future<Output = SharedInfrastructureInForce>,
 {
     loop {
-        let before = SHARED_INFRASTRUCTURE_OWNERS.load_full();
+        let before = SHARED_INFRASTRUCTURE_IN_FORCE.load_full();
         let held = read_held().await;
         if *before == held {
             return false;
         }
         let replaced = {
-            let previous = SHARED_INFRASTRUCTURE_OWNERS.compare_and_swap(&before, Arc::new(held));
+            let previous = SHARED_INFRASTRUCTURE_IN_FORCE.compare_and_swap(&before, Arc::new(held));
             Arc::ptr_eq(&before, &previous)
         };
         if replaced {
@@ -695,7 +740,7 @@ fn plain_host_labels(name: &str) -> Option<Vec<String>> {
 ///   name (see [`is_identifying_domain`]) matches an entry with domains only by
 ///   name; the entry's addresses stand in only for sessions without a name.
 ///   An address-only entry does not cover a named destination on shared
-///   infrastructure (see [`is_shared_infrastructure_owner`]).
+///   infrastructure (see [`is_shared_infrastructure`]).
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)] // Enforce no unknown fields
 pub struct WhitelistEndpoint {
@@ -726,6 +771,15 @@ pub struct WhitelistEndpoint {
 impl WhitelistEndpoint {
     fn is_unresolved_only(&self) -> bool {
         self.unresolved_only == Some(true)
+    }
+
+    /// The country and the owner that decide what the entry allows: none
+    /// where it gives the network's number, which decides alone.
+    fn network_words(&self) -> (Option<&str>, Option<&str>) {
+        match self.as_number {
+            Some(_) => (None, None),
+            None => (self.as_country.as_deref(), self.as_owner.as_deref()),
+        }
     }
 
     /// The entry's domain patterns, ASCII lowercase, sorted, without
@@ -1011,7 +1065,7 @@ impl Whitelists {
     ///   name, except on shared infrastructure, where an address identifies
     ///   nothing;
     /// - an unnamed destination on shared infrastructure (a CDN or cloud front
-    ///   end: see [`is_shared_infrastructure_owner`]) becomes an entry for its
+    ///   end: see [`is_shared_infrastructure`]) becomes an entry for its
     ///   network (AS) that covers unnamed sessions only
     ///   ([`WhitelistEndpoint::unresolved_only`]): shared addresses are never
     ///   learned;
@@ -1038,7 +1092,7 @@ impl Whitelists {
             let shared_infrastructure = session
                 .dst_asn
                 .as_ref()
-                .map_or(false, |asn| is_shared_infrastructure_owner(&asn.owner));
+                .is_some_and(|asn| is_shared_infrastructure(Some(asn.as_number), Some(&asn.owner)));
 
             // When include_process is enabled, we need a valid process name.
             // Skip sessions without resolved process info to avoid creating wildcard entries.
@@ -1167,8 +1221,6 @@ impl Whitelists {
                 endpoint.port,
                 endpoint.protocol.clone(),
                 endpoint.as_number,
-                endpoint.as_country.clone(),
-                endpoint.as_owner.clone(),
                 endpoint.process.clone(),
                 endpoint.unresolved_only,
             );
@@ -1270,6 +1322,18 @@ impl Whitelists {
         whitelist_name: &str,
         session: &SessionInfo,
     ) -> (bool, Option<String>, Option<MatchBasis>) {
+        let (conforms, reason, matched) = self.match_session_with_entry(whitelist_name, session);
+        (conforms, reason, matched.map(|matched| matched.basis))
+    }
+
+    /// [`Whitelists::match_session`], with the entry the session matched
+    /// ([`EntryMatch`], `None` when it does not conform). The decision is
+    /// `match_session`'s.
+    pub fn match_session_with_entry(
+        &self,
+        whitelist_name: &str,
+        session: &SessionInfo,
+    ) -> (bool, Option<String>, Option<EntryMatch>) {
         let endpoints = match self.get_all_endpoints(whitelist_name, &mut HashSet::new()) {
             Ok(endpoints) => endpoints,
             Err(e) => {
@@ -1283,7 +1347,7 @@ impl Whitelists {
                 )
             }
         };
-        match_endpoints_with_basis(whitelist_name, &endpoints, &SessionFields::of(session))
+        match_endpoints_with_entry(whitelist_name, &endpoints, &SessionFields::of(session))
     }
 
     /// Learn from a set of sessions on top of an existing custom whitelist.
@@ -1524,11 +1588,13 @@ impl Whitelists {
             out
         }
 
-        // Ports, addresses, the description, and whether an entry a person
-        // wrote is in the group.
+        // Ports, addresses, the description, whether an entry a person wrote
+        // is in the group, and the country and owner an entry with a number
+        // is labelled with: the last one's, the most recent wording.
+        type Labels = (Option<String>, Option<String>);
         let mut groups: std::collections::HashMap<
             Key,
-            (Vec<PortSpec>, Vec<String>, Option<String>, bool),
+            (Vec<PortSpec>, Vec<String>, Option<String>, bool, Labels),
         > = std::collections::HashMap::new();
 
         for ep in &input.endpoints {
@@ -1578,8 +1644,8 @@ impl Whitelists {
                 },
                 protocol: ep.protocol.clone(),
                 as_number: ep.as_number,
-                as_country: ep.as_country.clone(),
-                as_owner: ep.as_owner.clone(),
+                as_country: ep.network_words().0.map(str::to_owned),
+                as_owner: ep.network_words().1.map(str::to_owned),
                 process: ep.process.clone(),
                 unresolved_only: ep.is_unresolved_only(),
                 holds_addresses: domains_vec.is_empty() && !ips.is_empty(),
@@ -1589,9 +1655,15 @@ impl Whitelists {
 
             let entry = groups
                 .entry(key)
-                .or_insert_with(|| (Vec::new(), Vec::new(), None, false));
+                .or_insert_with(|| (Vec::new(), Vec::new(), None, false, (None, None)));
             entry.0.extend(ports);
             entry.1.extend(ips);
+            if ep.as_country.is_some() {
+                entry.4 .0 = ep.as_country.clone();
+            }
+            if ep.as_owner.is_some() {
+                entry.4 .1 = ep.as_owner.clone();
+            }
             // Keep the first description present, but a learned description
             // never replaces the description of an entry a person wrote, none
             // included: the fold reads a learned description as the
@@ -1607,7 +1679,7 @@ impl Whitelists {
 
         // Post-process to dedup and merge port ranges per group
         let mut endpoints: Vec<WhitelistEndpoint> = Vec::with_capacity(groups.len());
-        for (key, (ports, mut ips, description, _written)) in groups {
+        for (key, (ports, mut ips, description, _written, labels)) in groups {
             // Merge port ranges again (in case multiple endpoints added overlapping specs)
             let merged_ports = {
                 // Convert to Option<u16> + list and reuse normalize
@@ -1700,8 +1772,8 @@ impl Whitelists {
                 port,
                 protocol: key.protocol,
                 as_number: key.as_number,
-                as_country: key.as_country,
-                as_owner: key.as_owner,
+                as_country: labels.0,
+                as_owner: labels.1,
                 process: key.process,
                 description,
                 ports,
@@ -1893,7 +1965,7 @@ fn is_plain_label_part(part: &str) -> bool {
 
 /// Whether a description is one the learner writes (an entry for one
 /// destination, or a family).
-fn is_learned_description(description: Option<&str>) -> bool {
+pub(crate) fn is_learned_description(description: Option<&str>) -> bool {
     description.map_or(false, |d| {
         d.starts_with(LEARNED_ENTRY_DESCRIPTION_PREFIX)
             || d.starts_with(LEARNED_FAMILY_DESCRIPTION_PREFIX)
@@ -2512,7 +2584,8 @@ pub struct AugmentOutcome {
 }
 
 /// A key of everything in `ep` that changes what it allows: its names,
-/// addresses and ports (lists in a stable order), protocol, AS fields,
+/// addresses and ports (lists in a stable order), protocol, AS fields (the
+/// number alone where there is one, see [`WhitelistEndpoint::network_words`]),
 /// process and whether it covers unnamed sessions only. Two entries with the
 /// same key allow the same sessions; the description is not part of it.
 pub(crate) fn endpoint_fingerprint(ep: &WhitelistEndpoint) -> String {
@@ -2524,8 +2597,8 @@ pub(crate) fn endpoint_fingerprint(ep: &WhitelistEndpoint) -> String {
         "port": ep.port,
         "protocol": ep.protocol,
         "as_number": ep.as_number,
-        "as_country": ep.as_country,
-        "as_owner": ep.as_owner,
+        "as_country": ep.network_words().0,
+        "as_owner": ep.network_words().1,
         "process": ep.process,
         "unresolved_only": ep.is_unresolved_only(),
     });
@@ -2657,6 +2730,17 @@ pub enum MatchBasis {
     Network,
 }
 
+/// The entry a conforming session matched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct EntryMatch {
+    /// What identified the session in the entry.
+    pub basis: MatchBasis,
+    /// The entry's position: in the whitelist's own `endpoints` when it is
+    /// below their number, else among the entries the whitelist inherits,
+    /// which follow its own. The first entry that matches is the one named.
+    pub index: usize,
+}
+
 impl MatchBasis {
     /// The identity of `endpoint` that matched a session whose destination
     /// name, as the endpoint reads it ([`effective_domain`]), is
@@ -2745,17 +2829,17 @@ fn match_endpoints(
     endpoints: &[WhitelistEndpoint],
     fields: &SessionFields,
 ) -> (bool, Option<String>) {
-    let (matches, reason, _basis) = match_endpoints_with_basis(whitelist_name, endpoints, fields);
+    let (matches, reason, _entry) = match_endpoints_with_entry(whitelist_name, endpoints, fields);
     (matches, reason)
 }
 
 /// [`match_endpoints`], with the [`MatchBasis`] of the first endpoint that
 /// matched.
-fn match_endpoints_with_basis(
+fn match_endpoints_with_entry(
     whitelist_name: &str,
     endpoints: &[WhitelistEndpoint],
     fields: &SessionFields,
-) -> (bool, Option<String>, Option<MatchBasis>) {
+) -> (bool, Option<String>, Option<EntryMatch>) {
     if endpoints.is_empty() {
         return (
             false,
@@ -2766,16 +2850,16 @@ fn match_endpoints_with_basis(
             None,
         );
     }
-    for endpoint in endpoints {
+    for (index, endpoint) in endpoints.iter().enumerate() {
         let (matches, _reason) = endpoint_matches_fields(fields, endpoint);
         if matches {
             return (
                 true,
                 None,
-                Some(MatchBasis::of_match(
-                    effective_domain(fields, endpoint),
-                    endpoint,
-                )),
+                Some(EntryMatch {
+                    basis: MatchBasis::of_match(effective_domain(fields, endpoint), endpoint),
+                    index,
+                }),
             );
         }
     }
@@ -2822,8 +2906,9 @@ lazy_static! {
     // can wait instead of spawning duplicate expensive work ("single-flight").
     static ref ENDPOINT_PENDING: DashSet<String> = DashSet::new();
 
-    static ref LAST_WHITELIST_RUN: CustomMutex<DateTime<Utc>> =
-        CustomMutex::new(DateTime::<Utc>::from(std::time::UNIX_EPOCH));
+    // The sessions the recomputation has evaluated, in the state it saw them.
+    static ref EVALUATED_SESSIONS: CustomMutex<SessionCursor> =
+        CustomMutex::new(SessionCursor::default());
 
     // Flag indicating a full whitelist recompute is required.
     static ref NEED_FULL_RECOMPUTE_WHITELIST: AtomicBool = AtomicBool::new(false);
@@ -3000,7 +3085,7 @@ fn endpoint_matches_fields(
 ///   `raw.githubusercontent.com` entry never admits `gist.githubusercontent.com`
 ///   because the two share Fastly addresses;
 /// - an address-only entry matches by address, except a named destination on
-///   shared infrastructure (see [`is_shared_infrastructure_owner`]), which only
+///   shared infrastructure (see [`is_shared_infrastructure`]), which only
 ///   a domain entry identifies;
 /// - an AS-only entry is checked on its AS fields;
 /// - an entry marked `unresolved_only` never matches a named destination.
@@ -3100,7 +3185,7 @@ fn endpoint_matches_with_reason(
     }
 
     if ip_specified {
-        if named_destination && as_owner.map_or(false, is_shared_infrastructure_owner) {
+        if named_destination && is_shared_infrastructure(as_number, as_owner) {
             return (
                 false,
                 Some(format!(
@@ -3144,10 +3229,17 @@ fn endpoint_matches_with_reason(
         }
     }
 
+    // The owner and the country identify a network only where the entry gives
+    // no number: they are the wording of the table the entry was written from,
+    // which changes while the network stays the same.
+    if endpoint.as_number.is_some() {
+        return (true, None);
+    }
+
     // Check AS owner if specified
     if let Some(ref whitelist_owner) = endpoint.as_owner {
         match as_owner {
-            Some(session_owner) if session_owner.eq_ignore_ascii_case(whitelist_owner) => {
+            Some(session_owner) if owner_is(whitelist_owner, session_owner) => {
                 // Owner matches, continue
             }
             _ => {
@@ -3470,8 +3562,8 @@ pub async fn set_custom_whitelists(whitelist_json: &str) -> Result<(), anyhow::E
 /// The function will:
 /// 1. Determine if the underlying whitelist database has changed via the
 ///    NEED_FULL_RECOMPUTE_WHITELIST flag – this triggers a full recompute.
-/// 2. Otherwise evaluate only sessions with `last_modified` newer than the last
-///    execution **or** still in `Unknown` state.
+/// 2. Otherwise evaluate only the sessions that changed since an execution
+///    last saw them **or** are still in `Unknown` state.
 /// 3. Refresh `whitelist_exceptions` vector & `whitelist_conformance` flag.
 pub async fn recompute_whitelist_for_sessions(
     whitelist_name_arc: &Arc<CustomRwLock<String>>, // currently configured name
@@ -3489,9 +3581,6 @@ pub async fn recompute_whitelist_for_sessions(
     // Determine if a full recompute has been requested via the global flag.
     let flag_full_recompute = NEED_FULL_RECOMPUTE_WHITELIST.swap(false, Ordering::SeqCst);
 
-    // Snapshot last run timestamp (used to decide incremental vs. full recompute)
-    let last_run_ts = *LAST_WHITELIST_RUN.lock().await;
-
     // Decide whether to run a full recompute or an incremental pass.  The
     // decision now depends solely on the module-wide flag that is set whenever
     // the underlying whitelist database changes (e.g., update / custom load).
@@ -3507,21 +3596,24 @@ pub async fn recompute_whitelist_for_sessions(
         return;
     }
 
+    // Given back at the end: a run cut short leaves none, and the next one
+    // evaluates every session.
+    let mut evaluated = std::mem::take(&mut *EVALUATED_SESSIONS.lock().await);
+
     // Build working sets for faster processing: Keep exceptions that still exist + find all sessions to evaluate
     let (current_exceptions, sessions_to_evaluate, session_snapshots) = {
         // 1. Get current exceptions (we'll filter only those still in sessions map)
         let exceptions = whitelist_exceptions.read().await.clone();
 
         // 2. Collect all sessions needing evaluation
-        let mut to_evaluate: Vec<Session> = if full_recompute {
-            // If full recompute, gather all sessions
-            sessions.iter().map(|entry| entry.key().clone()).collect()
-        } else {
-            // Otherwise just sessions modified since last run or in Unknown state
+        // Every session on a full recompute, otherwise those that changed since
+        // a run evaluated them or are in Unknown state
+        let mut to_evaluate: Vec<Session> = {
+            let mut read = evaluated.read(full_recompute);
             sessions
                 .iter()
                 .filter(|entry| {
-                    entry.value().last_modified > last_run_ts
+                    read.takes(entry.key(), entry.value().last_modified)
                         || entry.value().is_whitelisted == WhitelistState::Unknown
                 })
                 .map(|entry| entry.key().clone())
@@ -3641,6 +3733,7 @@ pub async fn recompute_whitelist_for_sessions(
             let info_mut = entry.value_mut();
 
             // Get the current values
+            let changed_at = info_mut.last_modified;
             let current_state = info_mut.is_whitelisted;
             let current_reason = info_mut.whitelist_reason.clone();
 
@@ -3660,7 +3753,14 @@ pub async fn recompute_whitelist_for_sessions(
             if state_changed || reason_changed {
                 info_mut.is_whitelisted = new_state;
                 info_mut.whitelist_reason = new_reason;
-                info_mut.last_modified = Utc::now();
+                info_mut.touch(Utc::now());
+                // This verdict asks for no other look; what changed since
+                // the snapshot does.
+                if let Some(snapshot) = session_snapshots.get(&session_key) {
+                    if snapshot.last_modified == changed_at {
+                        evaluated.own_change(&session_key, changed_at, info_mut.last_modified);
+                    }
+                }
             }
         }
         // entry is dropped here, releasing the shard lock
@@ -3697,8 +3797,7 @@ pub async fn recompute_whitelist_for_sessions(
         whitelist_conformance.store(true, Ordering::Relaxed);
     }
 
-    // Update last run timestamp
-    *LAST_WHITELIST_RUN.lock().await = Utc::now();
+    *EVALUATED_SESSIONS.lock().await = evaluated;
 
     info!(
         "Whitelist recomputation completed with {} exceptions for {} sessions",
@@ -4224,10 +4323,10 @@ mod tests {
                     .block_on(SHARED_INFRASTRUCTURE.reset_to_default());
             })
             .join();
-            SHARED_INFRASTRUCTURE_OWNERS.store(Arc::new(
-                SHIPPED_SHARED_INFRASTRUCTURE_OWNERS
-                    .map(String::from)
-                    .to_vec(),
+            SHARED_INFRASTRUCTURE_IN_FORCE.store(Arc::new(
+                (&shared_infrastructure_from_published_json(&shared_infrastructure_json())
+                    .expect("the embedded snapshot parses"))
+                    .into(),
             ));
             NEED_FULL_RECOMPUTE_WHITELIST.store(self.recompute_requested, Ordering::SeqCst);
         }
@@ -4248,7 +4347,7 @@ mod tests {
     #[serial]
     fn test_the_list_a_model_starts_from_is_in_force_from_its_start() {
         let _restored = EmbeddedOwnersRestored::new();
-        assert!(!is_shared_infrastructure_owner("AS-STARTHOST-1"));
+        assert!(!is_shared_infrastructure(None, Some("AS-STARTHOST-1")));
         let kept = serde_json::to_string(&shipped_with("starthost")).unwrap();
         let model = CloudModel::initialize(
             "shared-infrastructure-start-test.json".to_string(),
@@ -4258,7 +4357,7 @@ mod tests {
         .expect("the data parses");
         put_in_force_at_start(&model);
         assert!(
-            is_shared_infrastructure_owner("AS-STARTHOST-1"),
+            is_shared_infrastructure(None, Some("AS-STARTHOST-1")),
             "the list the model starts from is in force"
         );
         assert_eq!(
@@ -4277,9 +4376,12 @@ mod tests {
         if std::env::var_os("FLODBADD_OWNERS_FIRST_READER_CHILD").is_none() {
             return;
         }
-        SHARED_INFRASTRUCTURE_OWNERS.store(Arc::new(vec!["beforestart".to_string()]));
+        SHARED_INFRASTRUCTURE_IN_FORCE.store(Arc::new(SharedInfrastructureInForce {
+            owners: vec!["beforestart".to_string()],
+            networks: Vec::new(),
+        }));
         assert!(
-            !is_shared_infrastructure_owner("AS-BEFORESTART-1"),
+            !is_shared_infrastructure(None, Some("AS-BEFORESTART-1")),
             "the list in force before the model started is still read"
         );
         assert_eq!(
@@ -4323,7 +4425,7 @@ mod tests {
     #[serial]
     async fn test_update_puts_the_held_list_in_force_and_requests_a_recompute() {
         let _restored = EmbeddedOwnersRestored::new();
-        assert!(!is_shared_infrastructure_owner("AS-REVIEWHOST-1"));
+        assert!(!is_shared_infrastructure(None, Some("AS-REVIEWHOST-1")));
 
         SHARED_INFRASTRUCTURE
             .set_custom_data(shipped_with("reviewhost"))
@@ -4332,7 +4434,7 @@ mod tests {
         let status = update_shared_infrastructure("main", false).await.unwrap();
         assert_eq!(status, UpdateStatus::SkippedCustom);
         assert!(
-            is_shared_infrastructure_owner("AS-REVIEWHOST-1"),
+            is_shared_infrastructure(None, Some("AS-REVIEWHOST-1")),
             "the changed list is in force"
         );
         assert!(
@@ -4356,8 +4458,8 @@ mod tests {
     #[serial]
     async fn test_a_refresh_never_puts_an_older_list_back_in_force() {
         let _restored = EmbeddedOwnersRestored::new();
-        let older = shipped_with("olderhost").shared_infrastructure_owners;
-        let later = shipped_with("laterhost").shared_infrastructure_owners;
+        let older = SharedInfrastructureInForce::from(&shipped_with("olderhost"));
+        let later = SharedInfrastructureInForce::from(&shipped_with("laterhost"));
         NEED_FULL_RECOMPUTE_WHITELIST.store(false, Ordering::SeqCst);
         let revision = WHITELIST_REVISION.load(Ordering::SeqCst);
         let mut reads = 0;
@@ -4369,7 +4471,7 @@ mod tests {
                 if first {
                     // The other refresh puts the later list in force after
                     // this one read the model.
-                    SHARED_INFRASTRUCTURE_OWNERS.store(Arc::new(later));
+                    SHARED_INFRASTRUCTURE_IN_FORCE.store(Arc::new(later));
                     older
                 } else {
                     later
@@ -4388,8 +4490,8 @@ mod tests {
             revision,
             "a swap that did not happen leaves the revision"
         );
-        assert_eq!(shared_infrastructure_owners(), later);
-        assert!(!is_shared_infrastructure_owner("AS-OLDERHOST-1"));
+        assert_eq!(shared_infrastructure_owners(), later.owners);
+        assert!(!is_shared_infrastructure(None, Some("AS-OLDERHOST-1")));
     }
 
     /// Every shipped owner, in any case inside the AS owner, keeps an address
@@ -4431,11 +4533,11 @@ mod tests {
         };
         for keyword in SHIPPED_SHARED_INFRASTRUCTURE_OWNERS {
             let owner = format!("AS-{}-Edge", keyword.to_uppercase());
-            assert!(is_shared_infrastructure_owner(&owner), "{owner}");
+            assert!(is_shared_infrastructure(None, Some(&owner)), "{owner}");
             assert!(!covered(&owner), "{owner}: an address covered a name");
             assert_eq!(learned_ip(&owner), None, "{owner}: an address learned");
         }
-        assert!(!is_shared_infrastructure_owner("EXAMPLE-HOSTING"));
+        assert!(!is_shared_infrastructure(None, Some("EXAMPLE-HOSTING")));
         assert!(covered("EXAMPLE-HOSTING"));
         assert_eq!(
             learned_ip("EXAMPLE-HOSTING"),
@@ -4453,6 +4555,7 @@ mod tests {
                 "date": "December 10th 2026",
                 "signature": "x",
                 "shared_infrastructure_owners": owners,
+                "shared_infrastructure_networks": [8987],
             })
             .to_string()
         };
@@ -4487,7 +4590,12 @@ mod tests {
             );
         }
 
-        for missing in ["date", "signature", "shared_infrastructure_owners"] {
+        for missing in [
+            "date",
+            "signature",
+            "shared_infrastructure_owners",
+            "shared_infrastructure_networks",
+        ] {
             let mut value: serde_json::Value =
                 serde_json::from_str(&file(serde_json::json!(["cdn"]))).unwrap();
             value.as_object_mut().unwrap().remove(missing);
@@ -4936,18 +5044,97 @@ mod tests {
         let (ok, why) = m(Some(13335), Some("US"), Some("GOOGLE"));
         assert!(!ok);
         assert!(why.unwrap().contains("AS number mismatch"));
-        let (ok, why) = m(Some(15169), Some("US"), Some("CLOUDFLARE"));
-        assert!(!ok);
-        assert!(why.unwrap().contains("Owner mismatch"));
-        let (ok, why) = m(Some(15169), Some("FR"), Some("GOOGLE"));
-        assert!(!ok);
-        assert!(why.unwrap().contains("Country mismatch"));
+        // The number is the network: the owner and the country are the
+        // table's wording for it, and change without it.
+        for (country, owner) in [
+            ("US", "GOOGLE - Google LLC"),
+            ("US", "a later wording"),
+            ("IE", "GOOGLE"),
+        ] {
+            assert_eq!(
+                m(Some(15169), Some(country), Some(owner)),
+                (true, None),
+                "{country} {owner}"
+            );
+        }
         let (ok, why) = m(None, None, None);
         assert!(
             !ok,
             "session without ASN data cannot satisfy an AS-identified endpoint"
         );
         assert!(why.unwrap().contains("AS number mismatch"));
+    }
+
+    /// An entry that names an owner and no number: the owner, in the wording
+    /// of the table it was written from or a later one, and the country.
+    #[test]
+    fn an_owner_only_entry_follows_the_wording_of_the_table() {
+        let matches = |named: &str, country: Option<&str>, owner: &str| {
+            let e = WhitelistEndpoint {
+                as_owner: Some(named.into()),
+                as_country: country.map(str::to_owned),
+                port: Some(443),
+                protocol: Some("TCP".into()),
+                ..ep()
+            };
+            endpoint_matches_with_reason(
+                None,
+                Some("1.2.3.4"),
+                443,
+                "TCP",
+                Some(64500),
+                Some("US"),
+                Some(owner),
+                None,
+                &e,
+            )
+            .0
+        };
+        for (named, owner) in [
+            ("COGENT-174", "COGENT-174 - Cogent Communications, LLC"),
+            ("wide-bb wide project", "WIDE-BB - WIDE Project"),
+            ("Example Cloud", "AS64500 - Example Cloud"),
+            (
+                "COGENT-174 - Cogent Communications, LLC",
+                "COGENT-174 - Cogent Communications, LLC",
+            ),
+        ] {
+            assert!(matches(named, None, owner), "{named} / {owner}");
+        }
+        for (named, owner) in [
+            ("COGENT", "COGENT-174 - Cogent Communications, LLC"),
+            (
+                "Cogent Communications, LLC",
+                "COGENT-174 - Cogent Communications, LLC",
+            ),
+            ("COGENT-174", "OTHER - COGENT-174"),
+        ] {
+            assert!(!matches(named, None, owner), "{named} / {owner}");
+        }
+        assert!(matches("COGENT-174", Some("us"), "COGENT-174 - Cogent"));
+        assert!(!matches("COGENT-174", Some("FR"), "COGENT-174 - Cogent"));
+    }
+
+    /// The published whitelists name networks by number alone: no entry
+    /// depends on the wording of an owner.
+    #[test]
+    fn the_published_whitelists_name_networks_by_number() {
+        let published: WhitelistsJSON =
+            serde_json::from_str(&whitelists_json()).expect("the embedded whitelists parse");
+        let mut numbered = 0;
+        for list in &published.whitelists {
+            for endpoint in &list.endpoints {
+                numbered += usize::from(endpoint.as_number.is_some());
+                assert!(
+                    endpoint.as_number.is_some()
+                        || (endpoint.as_owner.is_none() && endpoint.as_country.is_none()),
+                    "{}: {:?}",
+                    list.name,
+                    endpoint.description
+                );
+            }
+        }
+        assert!(numbered > 0, "the lists were read");
     }
 
     #[test]
@@ -5729,6 +5916,57 @@ mod tests {
             .expect("Should have no-ASN IP-only endpoint");
         assert_eq!(nope.ip.as_deref(), Some("10.0.0.1"));
         assert_eq!(nope.port, Some(8080));
+    }
+
+    /// Two learned entries of one network written before and after its owner
+    /// was reworded are one entry, labelled with the later wording, and have
+    /// one fingerprint.
+    #[test]
+    fn a_reworded_owner_does_not_split_a_learned_network() {
+        let learned = |ip: &str, owner: &str| WhitelistEndpoint {
+            ip: Some(ip.into()),
+            port: Some(443),
+            protocol: Some("TCP".into()),
+            as_number: Some(8075),
+            as_country: Some("US".into()),
+            as_owner: Some(owner.into()),
+            ..ep()
+        };
+        let reworded = "MICROSOFT-CORP-MSN-AS-BLOCK - Microsoft Corporation";
+        let factored = Whitelists::factorize_whitelist(&WhitelistInfo {
+            name: "custom_whitelist".to_string(),
+            extends: None,
+            endpoints: vec![
+                learned("20.42.65.84", "MICROSOFT-CORP-MSN-AS-BLOCK"),
+                learned("20.42.73.27", reworded),
+            ],
+        });
+        assert_eq!(factored.endpoints.len(), 1, "{:?}", factored.endpoints);
+        assert_eq!(factored.endpoints[0].as_owner.as_deref(), Some(reworded));
+        assert_eq!(
+            endpoint_fingerprint(&learned("20.42.65.84", "MICROSOFT-CORP-MSN-AS-BLOCK")),
+            endpoint_fingerprint(&learned("20.42.65.84", reworded)),
+        );
+    }
+
+    /// A shared network whose name holds no keyword is listed by number.
+    #[test]
+    #[serial]
+    fn a_shared_network_is_known_by_its_number_or_its_name() {
+        assert!(is_shared_infrastructure(Some(8987), Some("AWS-EXPANSION")));
+        assert!(is_shared_infrastructure(Some(21245), None));
+        assert!(is_shared_infrastructure(
+            Some(13335),
+            Some("CLOUDFLARENET - Cloudflare, Inc.")
+        ));
+        assert!(!is_shared_infrastructure(Some(64500), Some("EXAMPLE-NET")));
+        // A customer of a shared network is not one: the organization's
+        // words do not count where the network has a name of its own.
+        assert!(!is_shared_infrastructure(
+            Some(64500),
+            Some("EXAMPLE-NET - Example, hosted on Amazon")
+        ));
+        assert!(!is_shared_infrastructure(None, None));
     }
 
     /// Test that IP-only endpoints with the same ASN but *different* protocols
@@ -9522,7 +9760,8 @@ mod tests {
             ),
         ];
 
-        for (domain, owner, ip_str) in &reverse_dns_patterns {
+        // Five networks: an entry is keyed on the number, whatever the owner.
+        for (number, (domain, owner, ip_str)) in (64501..).zip(&reverse_dns_patterns) {
             let ip: IpAddr = ip_str.parse().unwrap();
             sessions.push(SessionInfo {
                 session: Session {
@@ -9544,7 +9783,7 @@ mod tests {
                 l7: None,
                 src_asn: None,
                 dst_asn: Some(Record {
-                    as_number: 12345,
+                    as_number: number,
                     owner: owner.to_string(),
                     country: "US".to_string(),
                 }),

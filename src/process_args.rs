@@ -150,9 +150,112 @@ pub fn macos_command_line_and_runtime_switches(
     }
 }
 
+/// The longest name the Linux kernel keeps for a process (`comm`), in bytes.
+const COMM_BYTES: usize = 15;
+
+/// The name of the program a Linux process runs, from the kernel's name of
+/// the process (`/proc/<pid>/comm`), its image and its arguments.
+///
+/// The kernel names a process after the file it was started from: the image,
+/// the link it was reached through (`sh` for `dash`) or the script an
+/// interpreter runs for it. A program can then give its main thread another
+/// name (Node 24: `MainThread`; Firefox: `Isolated Web Co`), and that is what
+/// `comm` holds from then on. That name says nothing of the program, and the
+/// same process seen by the kernel's connect sensor or the file monitor is
+/// named by its image. So a `comm` that names neither the image nor one of
+/// the first arguments is replaced by the image's file name. A name cut at 15
+/// bytes stays cut, and a process without an image (a kernel thread, or one
+/// this process may not read) keeps its `comm`.
+pub fn linux_program_name(comm: &str, image: &str, args: &[String]) -> String {
+    fn file_name(path: &str) -> &str {
+        path.rsplit('/').next().unwrap_or(path)
+    }
+    // `/proc/<pid>/exe` of a file removed since.
+    let image = image.strip_suffix(" (deleted)").unwrap_or(image);
+    let started_from =
+        |name: &str| name == comm || (comm.len() >= COMM_BYTES - 3 && name.starts_with(comm));
+    let image_name = file_name(image);
+    if comm.is_empty() && !image_name.is_empty() {
+        return image_name.to_string();
+    }
+    // A login shell's first argument begins with a dash. An interpreter's
+    // script is its first argument, or its second after one option.
+    let kept = image_name.is_empty()
+        || started_from(image_name)
+        || args.iter().take(3).any(|arg| {
+            started_from(arg)
+                || started_from(file_name(arg))
+                || arg.strip_prefix('-').is_some_and(started_from)
+        });
+    if kept {
+        comm.to_string()
+    } else {
+        image_name.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_is_named_after_what_was_started_not_after_its_main_thread() {
+        let named = |comm: &str, image: &str, args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+            linux_program_name(comm, image, &args)
+        };
+        // The main thread took a name of its own.
+        assert_eq!(
+            named(
+                "MainThread",
+                "/opt/node/bin/node",
+                &["node", "/srv/app/index.js"]
+            ),
+            "node"
+        );
+        assert_eq!(
+            named(
+                "Isolated Web Co",
+                "/usr/lib/firefox/firefox",
+                &["/usr/lib/firefox/firefox", "-contentproc"]
+            ),
+            "firefox"
+        );
+        assert_eq!(
+            named("MainThread", "/opt/node/bin/node (deleted)", &["node"]),
+            "node"
+        );
+        // The names a start gives stay as they are.
+        for (comm, image, args) in [
+            ("curl", "/usr/bin/curl", &["curl", "-s"][..]),
+            ("sh", "/usr/bin/dash", &["sh", "-c", "true"][..]),
+            ("sh", "/usr/bin/dash", &["-sh"][..]),
+            ("python3", "/usr/bin/python3.12", &["python3", "x.py"][..]),
+            (
+                "agentd",
+                "/usr/bin/python3.12",
+                &["/usr/bin/python3", "-u", "/usr/sbin/agentd"][..],
+            ),
+            (
+                "gnome-keyring-d",
+                "/usr/bin/gnome-keyring-daemon",
+                &["/usr/bin/gnome-keyring-daemon"][..],
+            ),
+            // A title written over the arguments as well.
+            (
+                "npm install lef",
+                "/usr/bin/node",
+                &["npm install left"][..],
+            ),
+            // No image: a kernel thread, or a process that may not be read.
+            ("kworker/0:1", "", &[][..]),
+            ("MainThread", "", &[][..]),
+        ] {
+            assert_eq!(named(comm, image, args), comm);
+        }
+        // A program that takes the name of another is named by its image.
+        assert_eq!(named("sshd", "/tmp/x", &["/tmp/x"]), "x");
+    }
 
     fn procargs(argc: i32, exe: &str, padding: usize, area: &[u8], environ: &[&str]) -> Vec<u8> {
         let mut buf = argc.to_ne_bytes().to_vec();

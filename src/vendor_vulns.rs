@@ -29,7 +29,9 @@ pub struct VulnerabilityVendorInfoListJSON {
 pub struct VulnerabilityInfoList {
     pub date: String,
     pub signature: String,
-    pub vendor_vulns: Arc<HashMap<String, VulnerabilityVendorInfo>>,
+    /// Each vendor's vulnerabilities, by name in descending order: the one
+    /// copy of the list (27 MB), which every lookup reads.
+    pub vendor_vulns: Arc<HashMap<String, Arc<Vec<VulnerabilityInfo>>>>,
 }
 
 impl CloudSignature for VulnerabilityInfoList {
@@ -42,37 +44,25 @@ impl CloudSignature for VulnerabilityInfoList {
 }
 
 impl VulnerabilityInfoList {
-    pub fn new_from_json(vuln_info: &VulnerabilityVendorInfoListJSON) -> Self {
+    pub fn new_from_json(vuln_info: VulnerabilityVendorInfoListJSON) -> Self {
         info!("Loading vendor info list from JSON");
 
-        let mut vendor_vulns: HashMap<String, VulnerabilityVendorInfo> = HashMap::new();
-        let mut vendor_vec: Vec<String> = Vec::new();
-
-        for vendor_info in &vuln_info.vulnerabilities {
-            vendor_vulns.insert(vendor_info.vendor.clone(), vendor_info.clone());
-            vendor_vec.push(vendor_info.vendor.clone());
-        }
-
-        vendor_vec.sort();
-
-        // We don't try to update the cache here because this is called from a non-async context
-        // The cache will be populated on first access instead
-
-        for vendor_info in &vuln_info.vulnerabilities {
-            let mut vulns_sorted = vendor_info.vulnerabilities.clone();
-            vulns_sorted.sort_by(|a, b| b.name.cmp(&a.name));
-
-            VULN_LISTS_CACHE.insert(vendor_info.vendor.clone(), Arc::new(vulns_sorted.clone()));
-
-            let vuln_names: Vec<String> = vulns_sorted.iter().map(|v| v.name.clone()).collect();
-            VULN_NAME_LISTS_CACHE.insert(vendor_info.vendor.clone(), Arc::new(vuln_names));
-        }
+        let vendor_vulns: HashMap<String, Arc<Vec<VulnerabilityInfo>>> = vuln_info
+            .vulnerabilities
+            .into_iter()
+            .map(|vendor_info| {
+                let mut vulns = vendor_info.vulnerabilities;
+                vulns.sort_by(|a, b| b.name.cmp(&a.name));
+                vulns.shrink_to_fit();
+                (vendor_info.vendor, Arc::new(vulns))
+            })
+            .collect();
 
         info!("Loaded {} vendors", vendor_vulns.len());
 
         VulnerabilityInfoList {
-            date: vuln_info.date.clone(),
-            signature: vuln_info.signature.clone(),
+            date: vuln_info.date,
+            signature: vuln_info.signature,
             vendor_vulns: Arc::new(vendor_vulns),
         }
     }
@@ -83,10 +73,13 @@ lazy_static! {
         let model = CloudModel::initialize(VENDOR_VULNS_NAME.to_string(), &vendor_vulns_json(), |data| {
             let vuln_info_json: VulnerabilityVendorInfoListJSON =
                 serde_json::from_str(data).with_context(|| "Failed to parse JSON data")?;
-            Ok(VulnerabilityInfoList::new_from_json(&vuln_info_json))
+            Ok(VulnerabilityInfoList::new_from_json(vuln_info_json))
         });
         match model {
+            #[cfg(not(test))]
             Ok(m) => m,
+            #[cfg(test)]
+            Ok(m) => crate::test_published::from_this_process(m),
             Err(e) => {
                 eprintln!("FATAL: Failed to initialize CloudModel for vendor vulns: {:?}", e);
                 panic!("Failed to initialize CloudModel for vendor vulns: {:?}", e);
@@ -96,24 +89,14 @@ lazy_static! {
 
     // Cache for vendor list (we only need one since it's cleared on update)
     static ref VENDOR_LIST_CACHE: Arc<CustomRwLock<Vec<String>>> = Arc::new(CustomRwLock::new(Vec::new()));
-
-    // Cache for vulnerabilities by vendor
-    static ref VULN_LISTS_CACHE: CustomDashMap<String, Arc<Vec<VulnerabilityInfo>>> = CustomDashMap::new("vendor_vulnerability_lists_cache");
-
-    // Cache for vulnerability names by vendor
-    static ref VULN_NAME_LISTS_CACHE: CustomDashMap<String, Arc<Vec<String>>> = CustomDashMap::new("vendor_vulnerability_names_cache");
 }
 
-// Clear all caches
+// Clear the cached vendor list
 async fn clear_caches() {
     // No try_write, we just execute the actual clear operation
     // in an async context where we can properly await
     let mut vendor_list = VENDOR_LIST_CACHE.write().await;
     vendor_list.clear();
-    drop(vendor_list); // Explicitly release the lock
-
-    VULN_LISTS_CACHE.clear();
-    VULN_NAME_LISTS_CACHE.clear();
 }
 
 pub async fn get_vendors() -> Vec<String> {
@@ -143,8 +126,8 @@ pub async fn get_vendors() -> Vec<String> {
 pub async fn get_description_from_vendor(vendor: &str) -> String {
     let vendors_map = VULNS.data.read().await.vendor_vulns.clone();
     vendors_map
-        .get(vendor)
-        .map_or_else(|| "".to_string(), |v| v.vendor.clone())
+        .get_key_value(vendor)
+        .map_or_else(|| "".to_string(), |(name, _)| name.clone())
 }
 
 /// Walk one level up a vendor name for the fallback lookup: drop the last
@@ -169,56 +152,32 @@ fn parent_vendor_name(vendor: &str) -> String {
     }
 }
 
-pub async fn get_vulns_of_vendor(vendor: &str) -> Vec<VulnerabilityInfo> {
+/// The vulnerabilities of `vendor`, or of the nearest name above it that the
+/// list has ([`parent_vendor_name`]), shared with the list.
+async fn vulns_of_vendor(vendor: &str) -> Option<Arc<Vec<VulnerabilityInfo>>> {
+    let vendors_map = VULNS.data.read().await.vendor_vulns.clone();
     let mut vendor_name = vendor.to_string();
     while !vendor_name.is_empty() {
-        // Check cache first
-        if let Some(cached_vulns) = VULN_LISTS_CACHE.get(&vendor_name) {
-            return cached_vulns.as_ref().clone();
+        if let Some(vulns) = vendors_map.get(&vendor_name) {
+            return Some(vulns.clone());
         }
-
-        // If not in cache, check if we have this vendor in our data
-        let vendors_map = VULNS.data.read().await.vendor_vulns.clone();
-        if let Some(vendor_data) = vendors_map.get(&vendor_name) {
-            let mut vulns_sorted = vendor_data.vulnerabilities.clone();
-            vulns_sorted.sort_by(|a, b| b.name.cmp(&a.name));
-
-            let arc_vulns = Arc::new(vulns_sorted.clone());
-            VULN_LISTS_CACHE.insert(vendor_name, arc_vulns);
-
-            return vulns_sorted;
-        }
-
         vendor_name = parent_vendor_name(&vendor_name);
     }
-    Vec::new()
+    None
+}
+
+pub async fn get_vulns_of_vendor(vendor: &str) -> Vec<VulnerabilityInfo> {
+    vulns_of_vendor(vendor)
+        .await
+        .map(|vulns| vulns.as_ref().clone())
+        .unwrap_or_default()
 }
 
 pub async fn get_vulns_names_of_vendor(vendor: &str) -> Vec<String> {
-    let mut vendor_name = vendor.to_string();
-    while !vendor_name.is_empty() {
-        // Check cache first
-        if let Some(cached_names) = VULN_NAME_LISTS_CACHE.get(&vendor_name) {
-            return cached_names.as_ref().clone();
-        }
-
-        // If not in cache, check if we have this vendor in our data
-        let vendors_map = VULNS.data.read().await.vendor_vulns.clone();
-        if let Some(vendor_data) = vendors_map.get(&vendor_name) {
-            let mut vulns_sorted = vendor_data.vulnerabilities.clone();
-            vulns_sorted.sort_by(|a, b| b.name.cmp(&a.name));
-
-            let vuln_names: Vec<String> = vulns_sorted.iter().map(|v| v.name.clone()).collect();
-
-            let arc_names = Arc::new(vuln_names.clone());
-            VULN_NAME_LISTS_CACHE.insert(vendor_name, arc_names);
-
-            return vuln_names;
-        }
-
-        vendor_name = parent_vendor_name(&vendor_name);
-    }
-    Vec::new()
+    vulns_of_vendor(vendor)
+        .await
+        .map(|vulns| vulns.iter().map(|vuln| vuln.name.clone()).collect())
+        .unwrap_or_default()
 }
 
 pub async fn update(branch: &str, force: bool) -> Result<UpdateStatus> {
@@ -227,11 +186,11 @@ pub async fn update(branch: &str, force: bool) -> Result<UpdateStatus> {
     let status = VULNS
         .update(branch, force, |data| {
             let vuln_info_json: VulnerabilityVendorInfoListJSON = serde_json::from_str(data)?;
-            Ok(VulnerabilityInfoList::new_from_json(&vuln_info_json))
+            Ok(VulnerabilityInfoList::new_from_json(vuln_info_json))
         })
         .await?;
 
-    // Clear caches on update
+    // The vendor list follows the model
     clear_caches().await;
 
     match status {
@@ -388,10 +347,8 @@ mod tests {
         clear_caches().await;
         let branch = "main";
         let status = update(branch, false).await.expect("Update failed");
-        assert!(
-            matches!(status, UpdateStatus::Updated | UpdateStatus::NotUpdated),
-            "Update status should be either Updated or NotUpdated"
-        );
+        // The list holds what is published: nothing to download.
+        assert_eq!(status, UpdateStatus::NotUpdated);
     }
 
     #[tokio::test]
@@ -413,11 +370,7 @@ mod tests {
         // Perform the update
         let status = update(branch, false).await.expect("Update failed");
 
-        // Check that the update was performed
-        assert!(
-            matches!(status, UpdateStatus::Updated | UpdateStatus::SkippedCustom),
-            "Expected the update to be performed or skipped due to custom data"
-        );
+        assert_eq!(status, UpdateStatus::Updated);
 
         // Check that the signature is no longer zeros
         let current_signature = VULNS.get_signature().await;

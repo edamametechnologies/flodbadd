@@ -11,13 +11,14 @@
 #![cfg(target_os = "macos")]
 
 use crate::l7_endpoints::{evidence_end, HostAddresses, SessionEnd, SocketEndpoints};
-use crate::sessions::{Protocol, Session};
+use crate::sessions::{is_in_shared_temp, Protocol, Session};
 use arc_swap::ArcSwapOption;
 use std::collections::HashMap;
 use std::ffi::CStr;
 use std::mem;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::raw::c_char;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::trace;
@@ -229,6 +230,54 @@ pub fn process_identity(pid: u32) -> Option<(String, String)> {
         None
     } else {
         Some((process_name, process_path))
+    }
+}
+
+/// The path of the program process `pid` runs, given the path it was started
+/// by (`started_as`, what the kernel keeps of the start and the process list
+/// shows) and its working directory.
+///
+/// A program started by a relative path (`./bin/tool`) is kept by that path,
+/// which says neither where the file is nor which file it is: the kernel's
+/// path of the running file is used. So it is for a file in a shared
+/// temporary directory that was started through a link somewhere else. Any
+/// other program keeps the path it was started by, a link included.
+pub fn program_path(pid: u32, started_as: &str, cwd: Option<&Path>) -> String {
+    choose_program_path(
+        started_as,
+        || process_identity(pid).map(|(_, path)| path),
+        cwd,
+    )
+}
+
+/// [`program_path`]'s choice, the kernel's path of the running file asked for
+/// with `file`. It gives none for a file that was removed since the start.
+fn choose_program_path(
+    started_as: &str,
+    file: impl FnOnce() -> Option<String>,
+    cwd: Option<&Path>,
+) -> String {
+    let file = file().filter(|file| file.starts_with('/'));
+    if started_as.starts_with('/') {
+        return match file {
+            Some(file) if is_in_shared_temp(&file) && !is_in_shared_temp(started_as) => file,
+            _ => started_as.to_string(),
+        };
+    }
+    if let Some(file) = file {
+        return file;
+    }
+    if started_as.is_empty() {
+        return String::new();
+    }
+    match cwd.filter(|cwd| cwd.is_absolute()) {
+        Some(cwd) => cwd
+            .join(started_as)
+            .components()
+            .collect::<PathBuf>()
+            .to_string_lossy()
+            .into_owned(),
+        None => started_as.to_string(),
     }
 }
 
@@ -543,6 +592,15 @@ pub fn running_code_signature(pid: u32, start_ms: u64) -> Option<RunningCodeSign
     running_code_signature_with(&KernelCodeReader, pid, start_ms)
 }
 
+/// Whether the signing identity of a process vouches for the code it runs,
+/// from its code signing status flags. The kernel names an identity that does
+/// only while it holds the code valid. A process a debugger attached to
+/// (`CS_DEBUGGED`) may run pages its signature does not cover, whatever
+/// identity it loaded with: it reads as code no identity vouches for.
+pub(crate) fn signature_vouches(flags: u32) -> bool {
+    flags & CS_VALID != 0 && flags & CS_DEBUGGED == 0
+}
+
 fn running_code_signature_with(
     reader: &impl RunningCodeReader,
     pid: u32,
@@ -552,11 +610,7 @@ fn running_code_signature_with(
         return None;
     }
     let flags = reader.status(pid).ok()?;
-    // The kernel names an identity that vouches for the running code only
-    // while it holds the code valid. A process a debugger attached to
-    // (`CS_DEBUGGED`) may run pages its signature does not cover, whatever
-    // identity it loaded with: it reads as code no identity vouches for.
-    let valid = flags & CS_VALID != 0 && flags & CS_DEBUGGED == 0;
+    let valid = signature_vouches(flags);
     let (signing_id, team_id) = if valid {
         (
             csops_identity(reader, pid, CS_OPS_IDENTITY)?,
@@ -844,6 +898,82 @@ mod tests {
 
         assert_eq!(running_code_signature(own, own_start + 1), None);
         assert_eq!(running_code_signature(0, 0), None);
+    }
+
+    /// What is kept of a start by a relative path, through a link, and of one
+    /// whose file is gone.
+    #[test]
+    fn a_program_path_says_where_the_file_is() {
+        let choose = |started_as: &str, file: Option<&str>, cwd: Option<&str>| {
+            choose_program_path(started_as, || file.map(str::to_string), cwd.map(Path::new))
+        };
+        let work = Some("/private/tmp/work");
+        let tool = "/private/tmp/work/bin/tool";
+        assert_eq!(choose("./bin/tool", Some(tool), work), tool);
+        assert_eq!(choose("bin/tool", Some(tool), None), tool);
+        // The file was removed: the working directory says where it was.
+        assert_eq!(choose("./bin/tool", None, work), tool);
+        assert_eq!(choose("./bin/tool", Some(""), work), tool);
+        assert_eq!(choose("./bin/tool", None, None), "./bin/tool");
+        assert_eq!(choose("./bin/tool", None, Some("work")), "./bin/tool");
+        // A link keeps its own path, as before, unless it leads to a file in
+        // a shared temporary directory.
+        let link = "/opt/homebrew/bin/tool";
+        let cellar = "/opt/homebrew/Cellar/tool/1.2/bin/tool";
+        assert_eq!(choose(link, Some(cellar), work), link);
+        assert_eq!(choose(link, Some(tool), None), tool);
+        assert_eq!(choose(link, None, work), link);
+        // A link in the temporary directory to a file elsewhere stays there,
+        // and so does the shorter spelling of the same directory.
+        assert_eq!(choose(tool, Some(cellar), None), tool);
+        assert_eq!(
+            choose("/tmp/work/bin/tool", Some(tool), None),
+            "/tmp/work/bin/tool"
+        );
+        assert_eq!(choose("", None, work), "");
+        assert_eq!(choose("", Some(tool), None), tool);
+    }
+
+    /// A program started as `./bin/tool` is known by the file it runs.
+    #[cfg(any(feature = "caller-lookup", feature = "etw", feature = "fim"))]
+    #[test]
+    fn a_program_started_by_a_relative_path_is_known_by_its_file() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let work = dir.path();
+        std::fs::create_dir(work.join("bin")).expect("bin");
+        // A link: macOS does not let a copy of a system program run.
+        std::os::unix::fs::symlink("/bin/sleep", work.join("bin/tool")).expect("a link");
+        let mut child = std::process::Command::new("./bin/tool")
+            .arg("20")
+            .current_dir(work)
+            .spawn()
+            .expect("the program starts");
+        let pid = child.id();
+        let pid_in_list = sysinfo::Pid::from_u32(pid);
+        // The child execs the program a moment after the fork.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut list = sysinfo::System::new().expect("a process list");
+        let started_as = loop {
+            list.refresh_processes_specifics(
+                sysinfo::ProcessesToUpdate::Some(&[pid_in_list]),
+                true,
+                sysinfo::ProcessRefreshKind::nothing().with_exe(sysinfo::UpdateKind::Always),
+            );
+            let started_as = list
+                .process(pid_in_list)
+                .and_then(|process| process.exe())
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if started_as.ends_with("bin/tool") || Instant::now() > deadline {
+                break started_as;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let known_as = program_path(pid, &started_as, None);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(started_as, "./bin/tool");
+        assert_eq!(known_as, "/bin/sleep");
     }
 
     /// A reader that answers what the test says: the starts in order (the

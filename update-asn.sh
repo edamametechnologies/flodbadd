@@ -42,37 +42,43 @@ download_asn "$V6_URL" "$TMP_DIR/ip2asn-v6.tsv"
 V6_LINES=$(wc -l < "$TMP_DIR/ip2asn-v6.tsv" | tr -d ' ')
 echo "  $V6_LINES entries"
 
-# Whitelist endpoints match a session's AS owner exactly (`as_owner`; learned
-# custom whitelists carry it), so a refresh that renames owners changes what
-# every stored whitelist matches. iptoasn.com did that on 2026-11-02 (AS174's
-# "COGENT-174" became "COGENT-174 - Cogent Communications, LLC", and many
-# handles changed). When an owner the tests anchor on (src/asn.rs) is not the
-# one they expect, keep the current databases: adopting a renamed source is a
-# decision that comes with a migration of the stored whitelists, not a refresh.
+# The published lists match a network by its AS number, but the owner's text is
+# still read where a list holds words (shared-infrastructure-db.json) and in
+# whitelist entries without a number, through the name of the network: what is
+# before the dash of "HANDLE - Organization" (`network_name`, src/asn_db.rs).
+# iptoasn.com has changed that text before (2026-11-02). When a network the
+# tests anchor on (src/asn.rs) is not named as they expect, keep the current
+# databases: adopting a table that names networks otherwise is a change of the
+# readers and of the lists, not a refresh.
 anchor_matches() {
-    awk -F'\t' -v as="$2" -v cc="$3" -v own="$4" \
-        '$3 == as && $4 == cc && $5 == own { found = 1; exit } END { exit !found }' "$1"
+    awk -F'\t' -v as="$2" -v name="$3" \
+        '$3 == as { split($5, part, " - "); found = (part[1] == name); exit } END { exit !found }' "$1"
 }
-if ! anchor_matches "$TMP_DIR/ip2asn-v4.tsv" 174 US "COGENT-174" \
-    || ! anchor_matches "$TMP_DIR/ip2asn-v4.tsv" 33191 US "NOTION" \
-    || ! anchor_matches "$TMP_DIR/ip2asn-v6.tsv" 2500 JP "WIDE-BB WIDE Project"; then
-    echo "WARNING: the downloaded ASN data renames the owners the tests anchor on" >&2
-    echo "  (AS174, AS33191, AS2500): whitelists that match as_owner would change." >&2
-    echo "  Keeping the current src/asn_v4_db.rs and src/asn_v6_db.rs." >&2
-    exit 0
-fi
+for anchor in 174:COGENT-174 714:APPLE-ENGINEERING 8075:MICROSOFT-CORP-MSN-AS-BLOCK 13335:CLOUDFLARENET \
+    15169:GOOGLE 16509:AMAZON-02 36459:GITHUB 54113:FASTLY; do
+    if ! anchor_matches "$TMP_DIR/ip2asn-v4.tsv" "${anchor%%:*}" "${anchor#*:}"; then
+        echo "WARNING: the downloaded ASN data no longer names AS${anchor%%:*} \"${anchor#*:}\"." >&2
+        echo "  Keeping the current src/asn_v4_db.rs and src/asn_v6_db.rs." >&2
+        exit 0
+    fi
+done
+
+# The owner and the country are written once for each network, and the ranges
+# nobody announces are left out: half the size in every program that embeds it.
+python3 -I "$SCRIPT_DIR/tools/compact_asn.py" "$TMP_DIR/ip2asn-v4.tsv" "$TMP_DIR/v4.tsv"
+python3 -I "$SCRIPT_DIR/tools/compact_asn.py" "$TMP_DIR/ip2asn-v6.tsv" "$TMP_DIR/v6.tsv"
 
 echo "Writing src/asn_v4_db.rs..."
 {
   printf 'pub static ASN_V4_DB: &str = r###"\n'
-  cat "$TMP_DIR/ip2asn-v4.tsv"
+  cat "$TMP_DIR/v4.tsv"
   printf '"###;\n'
 } > "$SRC_DIR/asn_v4_db.rs"
 
 echo "Writing src/asn_v6_db.rs..."
 {
   printf 'pub static ASN_V6_DB: &str = r###"\n'
-  cat "$TMP_DIR/ip2asn-v6.tsv"
+  cat "$TMP_DIR/v6.tsv"
   printf '"###;\n'
 } > "$SRC_DIR/asn_v6_db.rs"
 

@@ -26,6 +26,28 @@ impl PartialEq for Record {
 
 impl Eq for Record {}
 
+/// The name of a network in its owner's text. The table writes most owners
+/// as "HANDLE - Organization": the handle names the network, and is what the
+/// published lists and the table's earlier wording hold. A network without a
+/// handle of its own is written "AS64500 - Organization", and one of some
+/// registries "HANDLE Organization": then the organization, and the whole
+/// text.
+pub fn network_name(owner: &str) -> &str {
+    match owner.split_once(" - ") {
+        Some((handle, organization)) => {
+            let numbered = handle
+                .strip_prefix("AS")
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+            if numbered {
+                organization
+            } else {
+                handle
+            }
+        }
+        None => owner,
+    }
+}
+
 impl PartialOrd for Record {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
@@ -116,6 +138,9 @@ struct Interner {
     spans: HashMap<String, Span>,
     owners: Vec<Owner>,
     owner_ids: HashMap<Owner, u32>,
+    /// The holder each AS number was first read with, for the rows that do
+    /// not repeat it.
+    by_number: HashMap<u32, u32>,
 }
 
 impl Interner {
@@ -144,16 +169,22 @@ impl Interner {
         let id = u32::try_from(self.owners.len()).context("Too many distinct ASN owners")?;
         self.owners.push(owner);
         self.owner_ids.insert(owner, id);
+        self.by_number.entry(as_number).or_insert(id);
         Ok(id)
     }
 }
 
 impl Db {
-    /// Loads database from ASN data as provided by IPtoASN.
+    /// Loads a database from the ASN data of IPtoASN: first address, last
+    /// address, AS number, country, owner. A row without the last two is held
+    /// by the country and the owner its AS number was first given with
+    /// (`tools/compact_asn.py` writes them once per number).
     pub fn from_tsv(data: impl Read) -> Result<Db> {
         let mut rdr = csv::ReaderBuilder::new()
             .delimiter(b'\t')
             .has_headers(false)
+            .flexible(true)
+            .quoting(false)
             .from_reader(data);
 
         let mut v4: Vec<Range<u32>> = Vec::new();
@@ -162,11 +193,11 @@ impl Db {
 
         for result in rdr.records() {
             let record = result.context("Failed to read TSV record")?;
-            if record.len() < 5 {
+            if record.len() < 3 {
                 continue;
             }
-            let owner = &record[4];
-            if owner == "Not routed" || owner == "None" {
+            let names = record.get(3).zip(record.get(4));
+            if names.is_some_and(|(_, owner)| owner == "Not routed" || owner == "None") {
                 continue;
             }
 
@@ -177,6 +208,14 @@ impl Db {
                 .parse::<IpAddr>()
                 .context("Parsing range_end IP")?;
             let as_number = record[2].parse::<u32>().context("Parsing as_number")?;
+            let mut held_by = || match names {
+                Some((country, owner)) => interner.owner(as_number, country, owner),
+                None => interner
+                    .by_number
+                    .get(&as_number)
+                    .copied()
+                    .with_context(|| format!("AS{as_number} has no owner before its first use")),
+            };
 
             // Ensure the IP versions match and range is valid
             match (range_start, range_end) {
@@ -184,14 +223,14 @@ impl Db {
                     v4.push(Range {
                         start: u32::from(start),
                         end: u32::from(end),
-                        owner: interner.owner(as_number, &record[3], owner)?,
+                        owner: held_by()?,
                     });
                 }
                 (IpAddr::V6(start), IpAddr::V6(end)) if start <= end => {
                     v6.push(Range {
                         start: start.octets(),
                         end: end.octets(),
-                        owner: interner.owner(as_number, &record[3], owner)?,
+                        owner: held_by()?,
                     });
                 }
                 _ => {
@@ -286,7 +325,8 @@ mod tests {
 
     /// The table as it was held until the ranges were made compact: one row
     /// per range, its bounds as `IpAddr`s, its own copies of the names. The
-    /// compact table must answer every lookup as this one does.
+    /// compact table must answer every lookup as this one does. It reads
+    /// whole rows only (see [`written_out`]).
     mod reference {
         use super::super::Record;
         use anyhow::{Context, Result};
@@ -333,6 +373,7 @@ mod tests {
                 let mut rdr = csv::ReaderBuilder::new()
                     .delimiter(b'\t')
                     .has_headers(false)
+                    .quoting(false)
                     .from_reader(data);
 
                 let mut records = Vec::new();
@@ -417,6 +458,28 @@ mod tests {
         }
     }
 
+    /// `tsv` with the country and the owner on every row, as IPtoASN
+    /// publishes it: a row without them takes those of the first row of its
+    /// AS number.
+    fn written_out(tsv: &str) -> String {
+        let mut first: HashMap<&str, &str> = HashMap::new();
+        let mut out = String::with_capacity(tsv.len() * 2);
+        for line in tsv.lines() {
+            let mut fields = line.splitn(4, '\t');
+            let number = fields.nth(2);
+            let names = fields.next();
+            out.push_str(line);
+            if let (Some(number), Some(names)) = (number, names) {
+                first.entry(number).or_insert(names);
+            } else if let Some(names) = number.and_then(|number| first.get(number)) {
+                out.push('\t');
+                out.push_str(names);
+            }
+            out.push('\n');
+        }
+        out
+    }
+
     fn before(ip: IpAddr) -> Option<IpAddr> {
         match ip {
             IpAddr::V4(ip) => u32::from(ip)
@@ -492,11 +555,13 @@ mod tests {
     #[test]
     fn the_compact_table_answers_as_the_row_table_at_every_bound_of_the_embedded_data() {
         for (tsv, least_compared, least_found) in [
-            (ASN_V4_DB, 2_000_000, 900_000),
-            (ASN_V6_DB, 700_000, 240_000),
+            (ASN_V4_DB, 1_700_000, 900_000),
+            (ASN_V6_DB, 450_000, 240_000),
         ] {
             let compact = Db::from_tsv(BufReader::new(tsv.as_bytes())).unwrap();
-            let rows = reference::Db::from_tsv(BufReader::new(tsv.as_bytes())).unwrap();
+            let whole = written_out(tsv);
+            assert!(whole.len() > tsv.len(), "every row carries its names");
+            let rows = reference::Db::from_tsv(BufReader::new(whole.as_bytes())).unwrap();
             assert_eq!(compact.v4.len() + compact.v6.len(), rows.ranges());
             let (compared, found) = compare_at_every_bound(tsv, &compact, &rows);
             assert!(compared >= least_compared, "{compared} lookups compared");
@@ -588,6 +653,56 @@ mod tests {
             })
         );
         assert_eq!(compact.lookup("10.0.2.7".parse().unwrap()), None);
+    }
+
+    /// The names of a network are written once: a row without them is held by
+    /// the first holder its AS number was given with, whatever holder a row
+    /// in between names, and a number nobody named yet refuses the data. A
+    /// quote is a character of the name.
+    #[test]
+    fn a_row_without_names_is_held_by_the_first_holder_of_its_number() {
+        let tsv = concat!(
+            "10.0.0.0\t10.0.0.255\t64500\tAA\t\"ONE\" - One, Inc.\n",
+            "10.0.1.0\t10.0.1.255\t64501\tBB\tTWO - Two Ltd\n",
+            "10.0.2.0\t10.0.2.255\t64500\n",
+            "10.0.3.0\t10.0.3.255\t64500\tCC\tONE-ABROAD - One, Inc.\n",
+            "10.0.4.0\t10.0.4.255\t64500\n",
+        );
+        let db = Db::from_tsv(BufReader::new(tsv.as_bytes())).unwrap();
+        let owner = |ip: &str| db.lookup(ip.parse().unwrap()).unwrap();
+        for ip in ["10.0.0.1", "10.0.2.1", "10.0.4.1"] {
+            let record = owner(ip);
+            assert_eq!(record.as_number, 64500);
+            assert_eq!(
+                (record.country.as_str(), record.owner.as_str()),
+                ("AA", "\"ONE\" - One, Inc.")
+            );
+        }
+        assert_eq!(owner("10.0.1.1").owner, "TWO - Two Ltd");
+        assert_eq!(owner("10.0.3.1").country, "CC");
+
+        let unnamed = "10.0.0.0\t10.0.0.255\t64500\n";
+        let error = Db::from_tsv(BufReader::new(unnamed.as_bytes()))
+            .err()
+            .expect("a number without a holder is refused");
+        assert!(error.to_string().contains("AS64500"), "{error}");
+    }
+
+    #[test]
+    fn the_name_of_a_network_is_its_handle_or_its_organization() {
+        for (owner, name) in [
+            ("COGENT-174 - Cogent Communications, LLC", "COGENT-174"),
+            ("AS268014 - Example Telecom - ME", "Example Telecom - ME"),
+            (
+                "AKAMAI-ASN1 Akamai International B.V.",
+                "AKAMAI-ASN1 Akamai International B.V.",
+            ),
+            ("AS-ENECOM - Enecom,Inc.", "AS-ENECOM"),
+            ("NOTION", "NOTION"),
+            ("", ""),
+        ] {
+            assert_eq!(network_name(owner), name, "{owner}");
+        }
     }
 
     /// Data that does not load fails as before, with the same message.

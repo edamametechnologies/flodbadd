@@ -7,7 +7,7 @@
 // binary. See `src/cloud_model_fallback.rs` for the why and the runtime
 // decoder.
 //
-// Encoded size: 2860 bytes (plain: 11945, ratio: 4.18x).
+// Encoded size: 2961 bytes (plain: 13276, ratio: 4.48x).
 //
 // DO NOT EDIT BY HAND. Re-run the encoder if the upstream JSON changes.
 

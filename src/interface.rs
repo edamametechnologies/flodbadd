@@ -690,6 +690,25 @@ pub fn get_default_interface() -> Option<FlodbaddInterface> {
     }
 }
 
+/// Whether `own_ips`, the addresses of one interface, hold the address this
+/// host sends from when only its default route applies, IPv4 or IPv6.
+/// Connecting a UDP socket picks the route and sends nothing.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+pub fn carries_default_route(own_ips: &std::collections::HashSet<IpAddr>) -> bool {
+    const PROBES: [(&str, &str); 2] = [
+        ("0.0.0.0:0", "8.8.8.8:80"),
+        ("[::]:0", "[2001:4860:4860::8888]:80"),
+    ];
+    PROBES.iter().any(|(from, to)| {
+        UdpSocket::bind(from)
+            .and_then(|socket| {
+                socket.connect(to)?;
+                socket.local_addr()
+            })
+            .is_ok_and(|address| own_ips.contains(&address.ip()))
+    })
+}
+
 // Tests
 #[cfg(test)]
 mod tests {

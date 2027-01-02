@@ -65,6 +65,7 @@
 //! `creation_marks_total` / `creation_unresolved_total` to skip there
 //! instead of failing.
 
+use crate::linux_process::{BootTicks, ProcessRef};
 use crate::plain_open::open_directory;
 use dashmap::DashMap;
 use nix::libc;
@@ -107,8 +108,9 @@ const CREATOR_TTL: Duration = Duration::from_secs(15);
 /// be read and still be of that directory: the sensor thread runs behind on
 /// a loaded host (seconds in a serial test run right after a build).
 const CREATOR_LAG: Duration = Duration::from_secs(5);
-/// How long a creator is kept past [`CREATOR_TTL`] when the table is full:
-/// two detector ticks, whose drain-time pass asks for events of the last one.
+/// How long a creator is kept past [`CREATOR_TTL`] when the table is full, and
+/// once its directory is removed: two detector ticks, whose drain-time pass
+/// asks for events of the last one.
 const CREATOR_KEPT: Duration = Duration::from_secs(120);
 /// Subdirectories a directory-creation event marks along with the new
 /// directory (the ones created in the race before its mark landed).
@@ -195,6 +197,10 @@ struct DirectoryCreator {
     process_name: String,
     process_path: String,
     read_at_ms: u64,
+    /// When the directory was seen removed. What was written in it until then
+    /// can be asked for later: a build tool removes its tree seconds after it
+    /// wrote it, before the pass that asks.
+    removed_at_ms: Option<u64>,
 }
 
 impl DirectoryCreator {
@@ -209,6 +215,59 @@ impl DirectoryCreator {
                 .saturating_add(CREATOR_TTL.as_millis() as u64)
             && self.read_at_ms <= event_ms.saturating_add(CREATOR_LAG.as_millis() as u64)
     }
+
+    /// Whether the directory was gone at `event_ms`: a file there is in
+    /// another one, made since at the same path.
+    fn gone_at(&self, event_ms: u64) -> bool {
+        self.removed_at_ms
+            .is_some_and(|removed_at_ms| event_ms > removed_at_ms)
+    }
+}
+
+/// The creator of the nearest directory above `path`, below the watch roots,
+/// when its creation explains a write at `event_ms`.
+fn creator_explaining(
+    creators: &DashMap<String, DirectoryCreator>,
+    roots: &[String],
+    path: &str,
+    event_ms: u64,
+) -> Option<(u32, String, String)> {
+    let mut dir = normalize(path);
+    for _ in 0..8 {
+        let (parent, _) = dir.rsplit_once('/')?;
+        if parent.is_empty() || roots.iter().any(|root| root == parent) {
+            return None;
+        }
+        if let Some(creator) = creators.get(parent) {
+            if !creator.gone_at(event_ms) {
+                return creator.explains(event_ms).then(|| {
+                    (
+                        creator.pid,
+                        creator.process_name.clone(),
+                        creator.process_path.clone(),
+                    )
+                });
+            }
+        }
+        dir = parent.to_string();
+    }
+    None
+}
+
+/// The directory `key` was removed at `now_ms`, with what was under it: its
+/// creators explain nothing after that, and are kept for [`CREATOR_KEPT`]
+/// for the events of before.
+fn creators_removed(creators: &DashMap<String, DirectoryCreator>, key: &str, now_ms: u64) {
+    let prefix = format!("{key}/");
+    let kept_from = now_ms.saturating_sub(CREATOR_KEPT.as_millis() as u64);
+    creators.retain(|created, creator| {
+        if created == key || created.starts_with(&prefix) {
+            creator.removed_at_ms.get_or_insert(now_ms);
+        }
+        creator
+            .removed_at_ms
+            .is_none_or(|removed_at_ms| removed_at_ms >= kept_from)
+    });
 }
 
 /// Who deleted or renamed a path (the removal group), and when its record
@@ -682,9 +741,7 @@ pub fn forget_directory(dir: &Path) {
         table
             .removal_marked
             .retain(|marked, _| marked != &key && !marked.starts_with(&prefix));
-        table
-            .creators
-            .retain(|created, _| created != &key && !created.starts_with(&prefix));
+        creators_removed(&table.creators, &key, crate::store_writers::now_ms());
         forget_store_masks(table, Some(&key));
     }
 }
@@ -842,27 +899,7 @@ pub fn get_inferred_creator_attribution(
         return None;
     }
     let roots: Vec<String> = table.roots.iter().map(|root| root.key().clone()).collect();
-    let mut dir = normalize(path);
-    for _ in 0..8 {
-        let Some((parent, _)) = dir.rsplit_once('/') else {
-            return None;
-        };
-        if parent.is_empty() || roots.iter().any(|root| root == parent) {
-            return None;
-        }
-        if let Some(creator) = table.creators.get(parent) {
-            if creator.explains(event_ms) {
-                return Some((
-                    creator.pid,
-                    creator.process_name.clone(),
-                    creator.process_path.clone(),
-                ));
-            }
-            return None;
-        }
-        dir = parent.to_string();
-    }
-    None
+    creator_explaining(&table.creators, &roots, path, event_ms)
 }
 
 /// Events consumed since start (sensor counter for status / tests).
@@ -956,14 +993,14 @@ fn creation_group_mask(store_directory: bool) -> MaskFlags {
 }
 
 /// Feed the store-writer record with one operation on `path` by `pid`: the
-/// process's start as the kernel records it (the one derivation every
-/// sensor uses, `process_events::process_start_ms`), its image as resolved
-/// for the attribution table, the time the event was read.
+/// process as resolved for the attribution table, with its start as the
+/// kernel records it (the one derivation every sensor uses,
+/// `process_events::process_start_ms`), and the time the event was read.
 fn store_record(
     ops: u32,
     path: &str,
     pid: u32,
-    process_path: &str,
+    writer: &Writer,
     size: Option<u64>,
     identity: Option<crate::store_writers::FileId>,
 ) {
@@ -971,8 +1008,8 @@ fn store_record(
         path,
         ops,
         pid,
-        started_at_ms: crate::process_events::process_start_ms(pid),
-        process_path,
+        started_at_ms: writer.started_at_ms,
+        process_path: &writer.path,
         at_ms: crate::store_writers::now_ms(),
         size,
         identity,
@@ -1420,31 +1457,70 @@ fn mark_tree(table: &FanotifyTable, root: &Path, budget: usize) -> usize {
     added
 }
 
-/// Image of the writer: `/proc/<pid>` while it is alive, otherwise the
-/// exec record the process-event ring kept for that pid (a `sh -c 'echo
-/// > file'` writer is gone before the reader thread wakes up -- the very
-/// race this module exists to close).
-fn resolve_writer(pid: u32) -> (String, String) {
-    let process_path = std::fs::read_link(format!("/proc/{pid}/exe"))
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_default();
-    if !process_path.is_empty() {
-        let name = Path::new(&process_path)
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        return (name, process_path);
+/// The process a fanotify record names: what was found of it, empty where
+/// nothing was.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Writer {
+    name: String,
+    path: String,
+    started_at_ms: Option<u64>,
+}
+
+impl Writer {
+    fn is_unnamed(&self) -> bool {
+        self.name.is_empty() && self.path.is_empty()
     }
-    if let Ok(comm) = std::fs::read_to_string(format!("/proc/{pid}/comm")) {
-        let comm = comm.trim().to_string();
-        if !comm.is_empty() {
-            return (comm, String::new());
-        }
+}
+
+/// The process of a fanotify record: `/proc/<pid>` while it is alive,
+/// otherwise the record the process-event ring kept of its start (a `sh -c
+/// 'echo > file'` writer is gone before the reader thread wakes up -- the
+/// very race this module exists to close).
+///
+/// fanotify gives a pid, and neither a start nor a time. `read_at` is when
+/// the record's batch had been read: the writer had started by then, so a
+/// process that started later is not it, whether `/proc` or the ring shows
+/// it.
+fn resolve_writer(pid: u32, read_at: Option<BootTicks>) -> Writer {
+    let Some(read_at) = read_at else {
+        return Writer::default();
+    };
+    let live = ProcessRef::holding_at(pid, read_at).and_then(|writer| {
+        writer.read(|pid| {
+            let path = crate::linux_process::exe_path(pid).unwrap_or_default();
+            let name = match path.rsplit('/').next().filter(|name| !name.is_empty()) {
+                Some(name) => name.to_string(),
+                None => std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                    .ok()?
+                    .trim()
+                    .to_string(),
+            };
+            (!name.is_empty()).then(|| Writer {
+                name,
+                path,
+                started_at_ms: writer.start_ms(),
+            })
+        })
+    });
+    if let Some(live) = live {
+        return live;
     }
-    // Exited: the eBPF exec stream recorded the image at exec time. Searched
-    // in the ring, not copied out of it: a copy per event held the ring lock
-    // long enough to drop the sensor's pushes.
-    crate::process_events::latest_exec_image(pid).unwrap_or_default()
+    // Exited: the eBPF stream recorded the image at exec time. Its pids and
+    // its times are the kernel's: in a pid namespace of its own this process
+    // gets others from fanotify, and the record of the same number is another
+    // process's.
+    if !crate::linux_process::in_initial_namespaces() {
+        return Writer::default();
+    }
+    read_at
+        .unix_ms()
+        .and_then(|read_at_ms| crate::process_events::image_started_by(pid, read_at_ms))
+        .map(|(name, path, started_at_ms)| Writer {
+            name,
+            path,
+            started_at_ms: Some(started_at_ms),
+        })
+        .unwrap_or_default()
 }
 
 fn reader_loop(table: Arc<FanotifyTable>) {
@@ -1465,6 +1541,7 @@ fn reader_loop(table: Arc<FanotifyTable>) {
         };
         // Every event of this batch was queued by now.
         let read_at_ms = crate::store_writers::now_ms();
+        let read_at = BootTicks::now();
         for event in events {
             if event.mask().bits() & libc::FAN_Q_OVERFLOW != 0 {
                 note_queue_overflow(&table);
@@ -1487,7 +1564,7 @@ fn reader_loop(table: Arc<FanotifyTable>) {
             table
                 .events_total
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let (process_name, process_path) = resolve_writer(pid);
+            let writer = resolve_writer(pid, read_at);
             // The store-writer record takes the write with the pid alone
             // when the image could not be resolved, and the file's size as
             // the event's descriptor gives it.
@@ -1501,13 +1578,30 @@ fn reader_loop(table: Arc<FanotifyTable>) {
                 meta.as_ref()
                     .and_then(|meta| marked_store_path(&table, meta))
             };
+            // A close that names no writer is no operation of the closer
+            // either: the store's record keeps it out. The file is as the
+            // recorded writer left it, whose own events carried its size.
+            let key = normalize(&path);
+            let only_closed = event.mask().bits() & libc::FAN_MODIFY == 0
+                && !close_names_the_writer(
+                    table
+                        .entries
+                        .get(&key)
+                        .filter(|entry| entry.seen.elapsed() <= ATTRIBUTION_TTL)
+                        .as_deref(),
+                    pid,
+                    meta.as_ref().and_then(changed_at_ms),
+                );
+            if only_closed {
+                continue;
+            }
             if let Some(store_path) = store_path {
                 use std::os::unix::fs::MetadataExt;
                 store_record(
                     crate::store_writers::ops::WRITE,
                     &store_path,
                     pid,
-                    &process_path,
+                    &writer,
                     meta.as_ref().map(|meta| meta.len()),
                     meta.as_ref().map(|meta| crate::store_writers::FileId {
                         device: meta.dev(),
@@ -1515,22 +1609,8 @@ fn reader_loop(table: Arc<FanotifyTable>) {
                     }),
                 );
             }
-            if process_name.is_empty() && process_path.is_empty() {
+            if writer.is_unnamed() {
                 continue;
-            }
-            let key = normalize(&path);
-            if event.mask().bits() & libc::FAN_MODIFY == 0 {
-                let recorded = table
-                    .entries
-                    .get(&key)
-                    .filter(|entry| entry.seen.elapsed() <= ATTRIBUTION_TTL);
-                if !close_names_the_writer(
-                    recorded.as_deref(),
-                    pid,
-                    meta.as_ref().and_then(changed_at_ms),
-                ) {
-                    continue;
-                }
             }
             if table.entries.len() >= TABLE_MAX_ENTRIES {
                 let cutoff = Instant::now();
@@ -1542,8 +1622,8 @@ fn reader_loop(table: Arc<FanotifyTable>) {
                 key,
                 WriterAttribution {
                     pid,
-                    process_name,
-                    process_path,
+                    process_name: writer.name,
+                    process_path: writer.path,
                     seen: Instant::now(),
                     read_at_ms,
                 },
@@ -1780,6 +1860,7 @@ fn removal_loop(table: Arc<FanotifyTable>) {
             }
         };
         let read_at_ms = crate::store_writers::now_ms();
+        let read_at = BootTicks::now();
         if events_report_overflow(&buf[..nread]) {
             table.removal_overflows.fetch_add(1, Relaxed);
         }
@@ -1789,8 +1870,8 @@ fn removal_loop(table: Arc<FanotifyTable>) {
             }
             table.removed_total.fetch_add(1, Relaxed);
             // The process first: it can be gone a moment later.
-            let (process_name, process_path) = resolve_writer(record.pid as u32);
-            if process_name.is_empty() && process_path.is_empty() {
+            let writer = resolve_writer(record.pid as u32, read_at);
+            if writer.is_unnamed() {
                 continue;
             }
             let Some(parent) = resolve_removal_directory(&table, &record) else {
@@ -1801,8 +1882,8 @@ fn removal_loop(table: Arc<FanotifyTable>) {
                 normalize(&parent.join(&record.name).to_string_lossy()),
                 RemovalRecord {
                     pid: record.pid as u32,
-                    process_name,
-                    process_path,
+                    process_name: writer.name,
+                    process_path: writer.path,
                     read_at_ms,
                 },
             );
@@ -1943,6 +2024,7 @@ fn creation_loop(table: Arc<FanotifyTable>) {
         };
         let own_pid = std::process::id() as i32;
         let read_at_ms = crate::store_writers::now_ms();
+        let read_at = BootTicks::now();
         if events_report_overflow(&buf[..nread]) {
             note_queue_overflow(&table);
         }
@@ -1977,8 +2059,7 @@ fn creation_loop(table: Arc<FanotifyTable>) {
                         Ok(1) => crate::store_writers::ops::ATTRIBUTES,
                         _ => crate::store_writers::ops::LINK,
                     };
-                    let (_, process_path) = resolve_writer(pid);
-                    store_record(ops, &path, pid, &process_path, None, None);
+                    store_record(ops, &path, pid, &resolve_writer(pid, read_at), None, None);
                 }
                 continue;
             }
@@ -2003,8 +2084,7 @@ fn creation_loop(table: Arc<FanotifyTable>) {
                 } else if crate::store_writers::classify(&path).is_some() {
                     let ops = store_ops_for_mask(record.mask);
                     if ops != 0 {
-                        let (_, process_path) = resolve_writer(pid);
-                        store_record(ops, &path, pid, &process_path, None, None);
+                        store_record(ops, &path, pid, &resolve_writer(pid, read_at), None, None);
                     }
                     if record.mask & (libc::FAN_DELETE | libc::FAN_MOVED_FROM) != 0 {
                         table
@@ -2017,7 +2097,7 @@ fn creation_loop(table: Arc<FanotifyTable>) {
                 }
                 continue;
             }
-            let (process_name, process_path) = resolve_writer(pid);
+            let writer = resolve_writer(pid, read_at);
             // The store-writer record: a file's creation, with the process
             // that made it.
             if !record.is_dir {
@@ -2027,7 +2107,7 @@ fn creation_loop(table: Arc<FanotifyTable>) {
                         store_ops_for_mask(record.mask),
                         &path,
                         pid,
-                        &process_path,
+                        &writer,
                         None,
                         None,
                     );
@@ -2044,7 +2124,7 @@ fn creation_loop(table: Arc<FanotifyTable>) {
                 if crate::store_writers::is_store_directory(&created.to_string_lossy()) {
                     new_store_directory(&created, read_at_ms);
                 }
-                if !(process_name.is_empty() && process_path.is_empty()) {
+                if !writer.is_unnamed() {
                     if table.creators.len() >= TABLE_MAX_ENTRIES {
                         // Kept for the drain-time pass while there is room.
                         for kept in [CREATOR_KEPT, CREATOR_TTL] {
@@ -2059,13 +2139,14 @@ fn creation_loop(table: Arc<FanotifyTable>) {
                         normalize(&created.to_string_lossy()),
                         DirectoryCreator {
                             pid,
-                            process_name,
-                            process_path,
+                            process_name: writer.name,
+                            process_path: writer.path,
                             read_at_ms,
+                            removed_at_ms: None,
                         },
                     );
                 }
-            } else if !(process_name.is_empty() && process_path.is_empty()) {
+            } else if !writer.is_unnamed() {
                 // A file's creation names its first writer exactly.
                 if table.entries.len() >= TABLE_MAX_ENTRIES {
                     let cutoff = Instant::now();
@@ -2077,8 +2158,8 @@ fn creation_loop(table: Arc<FanotifyTable>) {
                     normalize(&created.to_string_lossy()),
                     WriterAttribution {
                         pid,
-                        process_name,
-                        process_path,
+                        process_name: writer.name,
+                        process_path: writer.path,
                         seen: Instant::now(),
                         read_at_ms,
                     },
@@ -2172,6 +2253,48 @@ mod tests {
             &inode_key(&std::fs::metadata(&dir).unwrap())
         ));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The files of a tree that is gone when they are asked for keep the
+    /// tree's creator; a file written there after that does not take it.
+    #[test]
+    fn a_removed_directory_still_explains_what_was_written_in_it() {
+        let creators = DashMap::new();
+        let made_by = |pid: u32, read_at_ms: u64| DirectoryCreator {
+            pid,
+            process_name: format!("tool-{pid}"),
+            process_path: format!("/usr/bin/tool-{pid}"),
+            read_at_ms,
+            removed_at_ms: None,
+        };
+        let roots = vec!["/w".to_string()];
+        let creator = |creators: &DashMap<String, DirectoryCreator>, path: &str, at: u64| {
+            creator_explaining(creators, &roots, path, at).map(|(pid, _, _)| pid)
+        };
+        let file = "/w/build/unit/out.d";
+        creators.insert("/w/build".to_string(), made_by(1, 100_000));
+        creators.insert("/w/build/unit".to_string(), made_by(2, 101_000));
+        creators.insert("/w/buildings".to_string(), made_by(3, 101_000));
+        assert_eq!(creator(&creators, file, 102_000), Some(2));
+
+        creators_removed(&creators, "/w/build", 104_000);
+        assert_eq!(creator(&creators, file, 102_000), Some(2));
+        assert_eq!(creator(&creators, "/w/build/top", 102_000), Some(1));
+        assert_eq!(creator(&creators, file, 104_001), None);
+        assert_eq!(creator(&creators, "/w/buildings/x", 104_001), Some(3));
+
+        // Made again at the same path: the new creator answers from then on.
+        creators.insert("/w/build".to_string(), made_by(4, 105_000));
+        assert_eq!(creator(&creators, file, 105_500), Some(4));
+
+        // A removed directory's creator is kept for the passes that can still
+        // ask for its files, and no longer.
+        let kept_ms = CREATOR_KEPT.as_millis() as u64;
+        creators_removed(&creators, "/w/other", 104_000 + kept_ms);
+        assert!(creators.contains_key("/w/build/unit"));
+        creators_removed(&creators, "/w/other", 104_001 + kept_ms);
+        assert!(!creators.contains_key("/w/build/unit"));
+        assert!(creators.contains_key("/w/build") && creators.contains_key("/w/buildings"));
     }
 
     #[test]
@@ -2376,7 +2499,9 @@ mod tests {
     }
 
     /// A writer gone before the reader thread woke up is named from the exec
-    /// the process-event ring kept for its pid. No fanotify needed.
+    /// the process-event ring kept for its pid, with its start; a program
+    /// that took the pid after the batch was read is not it. No fanotify
+    /// needed.
     #[test]
     #[serial_test::serial]
     fn exited_writer_is_resolved_from_the_exec_ring() {
@@ -2403,7 +2528,7 @@ mod tests {
             task_access_mode: None,
             task_access_mask: None,
             net_dst: None,
-            process_start_ms: None,
+            process_start_ms: BootTicks::from_ns(5_000_000_000).unwrap().unix_ms(),
             creator_verified: None,
             creator_pid: None,
             creator_start_ms: None,
@@ -2411,18 +2536,53 @@ mod tests {
             image_identity: None,
             image_verified: None,
         };
+        if !crate::linux_process::in_initial_namespaces() {
+            println!("Skipping: fanotify gives other pids than the ring here");
+            return;
+        }
+        let read_at = |second: u64| BootTicks::from_ns(second * 1_000_000_000);
         // The push and the lookup take a try-lock that can lose to a
         // concurrent reader: retry.
-        let mut resolved = (String::new(), String::new());
+        let mut resolved = Writer::default();
         for _ in 0..100 {
             push(exec.clone());
-            resolved = resolve_writer(pid);
-            if !resolved.0.is_empty() {
+            resolved = resolve_writer(pid, read_at(6));
+            if !resolved.is_unnamed() {
                 break;
             }
         }
-        assert_eq!(resolved, ("sh".to_string(), "/usr/bin/sh".to_string()));
-        assert_eq!(resolve_writer(pid + 1), (String::new(), String::new()));
+        assert_eq!(
+            resolved,
+            Writer {
+                name: "sh".to_string(),
+                path: "/usr/bin/sh".to_string(),
+                started_at_ms: exec.process_start_ms,
+            }
+        );
+        assert!(resolve_writer(pid + 1, read_at(6)).is_unnamed());
+        assert!(
+            resolve_writer(pid, read_at(4)).is_unnamed(),
+            "the program started after the batch was read"
+        );
+    }
+
+    /// A process that started after the batch was read is not its writer,
+    /// though it holds the pid now.
+    #[test]
+    fn a_process_started_since_the_batch_was_read_is_not_its_writer() {
+        let me = std::process::id();
+        let now = resolve_writer(me, BootTicks::now());
+        assert_eq!(
+            now.path,
+            std::env::current_exe().unwrap().to_string_lossy(),
+            "{now:?}"
+        );
+        assert_eq!(
+            now.started_at_ms,
+            crate::process_events::process_start_ms(me)
+        );
+        assert!(resolve_writer(me, BootTicks::from_ns(10_000_000)).is_unnamed());
+        assert!(resolve_writer(me, None).is_unnamed());
     }
 
     #[test]
@@ -2779,22 +2939,36 @@ mod tests {
     /// last copy, and the kernel reports the close as the child's. The writer
     /// stays the process that wrote. Then the child of a process that wrote
     /// nothing in the file changes it through a shared mapping, which reports
-    /// no write: that close names it.
+    /// no write: that close names it. The store-writer record reads the same:
+    /// the child that only closed is no writer of the store's file.
     #[test]
     #[ignore]
+    #[serial_test::serial(store_writers)]
     fn fanotify_names_who_wrote_and_not_the_child_that_closed_last() {
         struct Cleanup(PathBuf);
         impl Drop for Cleanup {
             fn drop(&mut self) {
+                crate::store_writers::clear();
                 let _ = std::fs::remove_dir_all(&self.0);
                 forget_directory(&self.0);
             }
         }
-        let dir =
+        let base =
             std::env::temp_dir().join(format!("flodbadd-fanotify-closer-{}", std::process::id()));
-        let _cleanup = Cleanup(dir.clone());
+        let _cleanup = Cleanup(base.clone());
+        let dir = base.join("projects").join("p");
         std::fs::create_dir_all(&dir).unwrap();
-        init(std::slice::from_ref(&dir));
+        crate::store_writers::configure(&[crate::store_writers::StoreSpec {
+            agent: "claude_code".to_string(),
+            roots: vec![base.join("projects")],
+            path_segment: String::new(),
+            excluded_segments: Vec::new(),
+            file_suffixes: vec![".jsonl".to_string()],
+            pid_file_roots: Vec::new(),
+            pid_file_suffixes: Vec::new(),
+            creation_reorder_ms: 1_000,
+        }]);
+        init(std::slice::from_ref(&base));
         assert!(is_active(), "fanotify init failed (are we root?)");
         let script = r#"
 import mmap, os, sys, time
@@ -2807,7 +2981,7 @@ def child(run):
         os._exit(1)
     return pid
 closed, go = os.pipe()
-fd = os.open(base + "/inherited", os.O_WRONLY | os.O_CREAT | os.O_CLOEXEC, 0o600)
+fd = os.open(base + "/inherited.jsonl", os.O_WRONLY | os.O_CREAT | os.O_CLOEXEC, 0o600)
 os.write(fd, b"written by the parent")
 def replaced():
     os.close(go)
@@ -2816,11 +2990,11 @@ def replaced():
 first = child(replaced)
 os.close(fd)
 os.write(go, b"x")
-with open(base + "/mapped", "wb") as f:
+with open(base + "/mapped.jsonl", "wb") as f:
     f.write(b"0" * 4096)
 time.sleep(1)
 def mapped():
-    fd = os.open(base + "/mapped", os.O_RDWR | os.O_CLOEXEC)
+    fd = os.open(base + "/mapped.jsonl", os.O_RDWR | os.O_CLOEXEC)
     view = mmap.mmap(fd, 4096)
     view[0:1] = b"1"
     view.close()
@@ -2852,7 +3026,17 @@ time.sleep(60)
             .collect();
         std::thread::sleep(Duration::from_secs(1));
         let named = |file: &str| get_file_attribution(&dir.join(file).to_string_lossy());
-        let (inherited, mapped) = (named("inherited"), named("mapped"));
+        let (inherited, mapped) = (named("inherited.jsonl"), named("mapped.jsonl"));
+        let store = crate::store_writers::rows_since("", 0, None).expect("the record is free");
+        let wrote = |file: &str, pid: u32| {
+            let path = dir.join(file).to_string_lossy().to_string();
+            store.files.iter().any(|rows| {
+                rows.path == path
+                    && rows.rows.iter().any(|row| {
+                        row.writer.pid == pid && row.ops & crate::store_writers::ops::WRITE != 0
+                    })
+            })
+        };
         let parent_pid = parent.id();
         for pid in &children {
             // SAFETY: a signal to a process this test started and has not
@@ -2866,6 +3050,9 @@ time.sleep(60)
         assert_eq!(pid, parent_pid, "attributed to {name} {path}");
         let (pid, name, path) = mapped.expect("the mapped change is attributed");
         assert_eq!(pid, children[1], "attributed to {name} {path}");
+        assert!(wrote("inherited.jsonl", parent_pid), "{:?}", store.files);
+        assert!(!wrote("inherited.jsonl", children[0]), "{:?}", store.files);
+        assert!(wrote("mapped.jsonl", children[1]), "{:?}", store.files);
     }
 
     /// End-to-end on a real kernel; needs CAP_SYS_ADMIN, so it is ignored by

@@ -31,8 +31,8 @@ pub struct WhitelistEndpoint {
     pub port: Option<u16>,            // Single port
     pub protocol: Option<String>,     // Protocol (TCP, UDP, ICMP, etc.)
     pub as_number: Option<u32>,       // Autonomous System number
-    pub as_country: Option<String>,   // Country code for the AS (case-insensitive)
-    pub as_owner: Option<String>,     // AS owner/organization name (case-insensitive)
+    pub as_country: Option<String>,   // Country code for the AS (case-insensitive); a label where as_number is given
+    pub as_owner: Option<String>,     // AS owner name (case-insensitive); a label where as_number is given
     pub process: Option<String>,      // Process name (case-insensitive)
     pub description: Option<String>,  // Human-readable description for documentation
     pub ports: Option<Vec<PortSpec>>, // List of ports and/or ranges
@@ -173,12 +173,17 @@ conforms nothing.
    name.
 4. **Addresses**: an endpoint with addresses and no domain matches by
    address, except a named destination on shared infrastructure (an AS owner
-   that is a CDN or a cloud front end, `is_shared_infrastructure_owner`; the
-   owner keywords are published data, see
+   that is a CDN or a cloud front end, `is_shared_infrastructure`; the
+   owner keywords and numbers are published data, see
    [Shared infrastructure owners](#shared-infrastructure-owners)): many sites
    answer on those addresses, so only a domain entry identifies one of them.
 5. **Networks**: an endpoint with neither domain nor address matches on its
-   AS fields (`as_number`, `as_owner`, `as_country`).
+   AS number. Where it gives a number, `as_owner` and `as_country` are labels
+   and decide nothing: they are the wording of the address table the entry was
+   written from, which changes while the network stays the same. An endpoint
+   without a number matches on `as_owner` and `as_country`: the owner as the
+   table writes it now ("HANDLE - Organization"), its handle alone, or an
+   earlier wording ("HANDLE Organization").
 6. **`unresolved_only: true`** restricts an endpoint to sessions without a
    name. For such an endpoint, a name the destination got only from a
    reverse lookup of its address (`DomainResolutionType::Reverse`) is no
@@ -193,6 +198,11 @@ conforms nothing.
    endpoint reads a reverse-lookup name as a name.
 
 Evaluation covers egress sessions only (`is_egress_session`).
+
+`Whitelists::match_session_with_entry` returns `match_session`'s decision with
+the entry the session matched: its position (the whitelist's own `endpoints`
+first, then those it inherits; the first entry that matches) and what
+identified the session in it.
 
 `Whitelists::match_session_with_basis` returns `match_session`'s decision
 with what identified the session in the endpoint it matched (`MatchBasis`):
@@ -268,9 +278,9 @@ one entry. The learning paths call it after factorizing:
   their description only: an entry a person copied from a learned list, or a
   learned entry whose name a person edited, keeps the learned description and
   folds. `FlodbaddCapture::augment_custom_whitelists*` drops `process` from
-  every entry before learning, the loaded list's included (process labels from
-  sessions are not reliable for whitelists): an entry's process binding
-  survives an augment through `Whitelists::augment_with_sessions` only.
+  the learned entries of the loaded list (process labels from sessions are not
+  reliable for whitelists) and keeps it in an entry a person wrote.
+  `Whitelists::augment_with_sessions` keeps every process binding.
 - **Members.** Candidates with the same protocol and ports, the same number of
   labels, differing in exactly one label. AS fields are not compared: matching
   a named session reads its name only. A family needs at least two names, at
@@ -573,6 +583,10 @@ their own, `shared-infrastructure-db.json`, with its embedded snapshot in
   is not, or without one of its fields, is refused whole and the list in
   force stays. Skipping an entry would treat that provider's addresses as
   identifying a destination.
+- A keyword is looked for in the name of the network, not in the
+  organization behind it ("HANDLE - Organization": the handle).
+  `shared_infrastructure_networks` lists by AS number the shared networks
+  whose name holds none of the keywords.
 - The keywords are not a field of `whitelists-db.json`: `WhitelistsJSON`
   refuses unknown fields, and so does every released build, which would then
   refuse the whole whitelist file.
@@ -712,6 +726,7 @@ mod tests {
 1. **Inheritance**: Check that every whitelist named in `extends` is defined: an undefined parent makes the whitelist impossible to evaluate, and every egress session is then non-conforming. A cycle in `extends` chains is tolerated
 2. **Pattern Syntax**: Verify wildcard patterns follow supported formats
 3. **Case Sensitivity**: Remember that protocols, countries, and owners are case-insensitive
+   - Name a network by `as_number`: an entry with `as_owner` alone depends on the wording of the address table
 4. **CIDR Notation**: Ensure IP ranges use valid CIDR format
 
 ### Debug Tools
@@ -730,7 +745,7 @@ println!("Match result: {}", result);
 ### Core Functions
 
 - `is_session_in_whitelist()` - Main matching function
-- `match_session()` / `match_session_with_basis()` - Evaluate one session against a named whitelist of a model (with the match basis, `MatchBasis`)
+- `match_session()` / `match_session_with_basis()` / `match_session_with_entry()` - Evaluate one session against a named whitelist of a model (with the match basis, `MatchBasis`, or the entry it matched, `EntryMatch`)
 - `new_from_sessions()` - Generate whitelist from traffic
 - `augment_with_sessions()` - Learn on top of a given whitelist
 - `fold_host_families()` - Fold learned rotating host names into families (`HostOwnership`)

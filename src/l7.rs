@@ -254,6 +254,19 @@ fn kernel_image_newer_than(pid: u32, since: Instant) -> bool {
     l7_es::exec_newer_than(pid, since)
 }
 
+/// What a session's process is read for: its image, command, directory, user,
+/// memory, disk counters and times. A round reads every process of the host,
+/// so what no session carries is left out: the environment, the root
+/// directory and, on Linux, one more entry (with files of its own to read)
+/// for every thread of every process.
+fn resolver_process_kind() -> ProcessRefreshKind {
+    ProcessRefreshKind::everything()
+        .without_cpu()
+        .without_environ()
+        .without_root()
+        .without_tasks()
+}
+
 /// The instant each live pid was first listed by the sysinfo table with its
 /// current start time. The table fixes a process's image when it first lists
 /// the pid and refreshes it only when the start time changes (pid reuse), so
@@ -333,8 +346,9 @@ pub struct FlodbaddL7 {
     l7_map: Arc<CustomDashMap<Session, L7Resolution>>,
     resolver_queue: Arc<CustomDashMap<Session, ()>>,
     resolver_handle: Option<TaskHandle>,
-    system: Arc<CustomRwLock<System>>,
-    users: Arc<CustomRwLock<Users>>,
+    /// `None` where sysinfo has no such table: nothing is resolved from it.
+    system: Arc<CustomRwLock<Option<System>>>,
+    users: Arc<CustomRwLock<Option<Users>>>,
     port_process_cache: Arc<CustomDashMap<(u16, Protocol), ProcessCacheEntry>>,
     cache_cleanup_handle: Option<TaskHandle>,
     sensitive_scan_handle: Option<TaskHandle>,
@@ -347,8 +361,17 @@ impl FlodbaddL7 {
             l7_map: Arc::new(CustomDashMap::new("l7_map")),
             resolver_queue: Arc::new(CustomDashMap::new("resolver_queue")),
             resolver_handle: None,
-            system: Arc::new(CustomRwLock::new(System::new_all())),
-            users: Arc::new(CustomRwLock::new(Users::new())),
+            system: Arc::new(CustomRwLock::new(
+                System::new_all()
+                    .inspect_err(|error| warn!("No process table: {error}"))
+                    .ok(),
+            )),
+            users: Arc::new(CustomRwLock::new(
+                // The App Store build lists no account.
+                Users::new()
+                    .inspect_err(|error| info!("No account table: {error}"))
+                    .ok(),
+            )),
             port_process_cache: Arc::new(CustomDashMap::new("port_process_cache")),
             cache_cleanup_handle: None,
             sensitive_scan_handle: None,
@@ -404,8 +427,7 @@ impl FlodbaddL7 {
 
         let resolver_handle = tokio::spawn(async move {
             info!("Starting L7 resolver task");
-            let refresh_kind = RefreshKind::nothing()
-                .with_processes(ProcessRefreshKind::everything().without_cpu());
+            let refresh_kind = RefreshKind::nothing().with_processes(resolver_process_kind());
 
             // Minimum spacing between two resolver rounds. A round refreshes
             // the whole process table and dumps the whole socket table; the
@@ -474,18 +496,20 @@ impl FlodbaddL7 {
                     let round_started = Instant::now();
                     last_round_started = Some(round_started);
                     {
-                        let mut sys = system.write().await;
-                        sys.refresh_specifics(refresh_kind);
-                        note_listed_processes(
-                            &mut listed_since,
-                            sys.processes()
-                                .iter()
-                                .map(|(pid, process)| (pid.as_u32(), process.start_time())),
-                            round_started,
-                        );
+                        if let Some(sys) = system.write().await.as_mut() {
+                            sys.refresh_specifics(refresh_kind);
+                            note_listed_processes(
+                                &mut listed_since,
+                                sys.processes()
+                                    .iter()
+                                    .map(|(pid, process)| (pid.as_u32(), process.start_time())),
+                                round_started,
+                            );
+                        }
 
-                        let mut users = users.write().await;
-                        users.refresh();
+                        if let Some(users) = users.write().await.as_mut() {
+                            users.refresh();
+                        }
                     }
 
                     // On macOS, use native libproc PROC_PIDFDSOCKETINFO for
@@ -536,13 +560,14 @@ impl FlodbaddL7 {
                     let users_read = users.read().await;
 
                     let pid_to_process: HashMap<u32, &Process> = system_read
-                        .processes()
                         .iter()
+                        .flat_map(System::processes)
                         .map(|(pid, process)| (pid.as_u32(), process))
                         .collect();
 
                     let uid_to_username: HashMap<&Uid, &str> = users_read
                         .iter()
+                        .flatten()
                         .map(|user| (user.id(), user.name()))
                         .collect();
 
@@ -575,9 +600,8 @@ impl FlodbaddL7 {
                         // Try eBPF first -- cheapest and most accurate for
                         // short-lived processes that may be gone by the time
                         // netstat runs.
-                        if let Some(mut l7_ebpf_data) = l7_ebpf::get_l7_for_session(&connection) {
-                            FlodbaddL7::enrich_ebpf_l7_from_proc(&mut l7_ebpf_data);
-                            let mut l7_ebpf_data = l7_ebpf_data;
+                        if let Some(connecting) = l7_ebpf::connecting_process(&connection) {
+                            let mut l7_ebpf_data = FlodbaddL7::l7_of_connecting(connecting);
                             Self::merge_previous_sensitive(&l7_map, &connection, &mut l7_ebpf_data);
                             l7_map.insert(
                                 connection.clone(),
@@ -754,7 +778,7 @@ impl FlodbaddL7 {
                             let from_cache = Self::try_resolve_from_host_cache_custom(
                                 &connection,
                                 &host_service_cache,
-                                &*system_read,
+                                system_read.as_ref(),
                                 &host_addresses,
                             )
                             .await;
@@ -763,7 +787,10 @@ impl FlodbaddL7 {
                             if let Some(l7_data_tuple) = &from_cache {
                                 let (session_l7_data, _source_from_host_cache, _) = l7_data_tuple;
                                 let source = if system_read
-                                    .process(Pid::from_u32(session_l7_data.pid))
+                                    .as_ref()
+                                    .and_then(|system| {
+                                        system.process(Pid::from_u32(session_l7_data.pid))
+                                    })
                                     .is_some()
                                 {
                                     L7ResolutionSource::HostCacheHitRunning
@@ -841,7 +868,7 @@ impl FlodbaddL7 {
                                     if let Some((l7_data, source)) = Self::try_resolve_from_cache(
                                         &connection,
                                         &port_process_cache,
-                                        &*system_read,
+                                        system_read.as_ref(),
                                         &host_addresses,
                                     )
                                     .await
@@ -977,7 +1004,7 @@ impl FlodbaddL7 {
                                     Self::try_resolve_from_cache(
                                         &connection,
                                         &port_process_cache,
-                                        &*system_read,
+                                        system_read.as_ref(),
                                         &host_addresses,
                                     )
                                     .await
@@ -1555,7 +1582,7 @@ impl FlodbaddL7 {
     async fn try_resolve_from_cache(
         connection: &Session,
         port_process_cache: &CustomDashMap<(u16, Protocol), ProcessCacheEntry>,
-        system: &System,
+        system: Option<&System>,
         host: &HostAddresses,
     ) -> Option<(SessionL7, L7ResolutionSource)> {
         let protocol = connection.protocol.clone();
@@ -1595,7 +1622,7 @@ impl FlodbaddL7 {
                 let entry = cached_entry.value();
                 let pid = entry.l7.pid;
                 let process_start_time = entry.process_start_time;
-                let process_opt = system.process(Pid::from_u32(pid));
+                let process_opt = system.and_then(|system| system.process(Pid::from_u32(pid)));
                 let process_exists = process_opt.is_some()
                     && process_opt.unwrap().start_time() == process_start_time;
                 let is_terminated = entry.termination_time.is_some();
@@ -1624,7 +1651,9 @@ impl FlodbaddL7 {
             }
             if let Some(l7_data) = l7_data_maybe {
                 if let Some(mut cached_entry) = port_process_cache.get_mut(key) {
-                    if let Some(process) = system.process(Pid::from_u32(pid)) {
+                    if let Some(process) =
+                        system.and_then(|system| system.process(Pid::from_u32(pid)))
+                    {
                         if process.start_time() == process_start_time {
                             let entry = cached_entry.value_mut();
                             entry.hit_count += 1;
@@ -1727,7 +1756,7 @@ impl FlodbaddL7 {
         host_service_cache: &Arc<
             CustomDashMap<String, Vec<(SocketEndpoints, Protocol, SessionL7)>>,
         >,
-        system: &System,
+        system: Option<&System>,
         host: &HostAddresses,
     ) -> Option<(SessionL7, L7ResolutionSource, SessionEnd)> {
         // Only apply host cache for inbound/server-side flows: destination IP must be local
@@ -1752,7 +1781,10 @@ impl FlodbaddL7 {
                     continue;
                 };
                 let service_port = endpoints.local_port;
-                if system.process(Pid::from_u32(l7_data.pid)).is_some() {
+                if system
+                    .and_then(|system| system.process(Pid::from_u32(l7_data.pid)))
+                    .is_some()
+                {
                     // Process still exists, remove from terminated list if present
                     TERMINATED_PIDS.remove(&l7_data.pid);
                     return Some((
@@ -1855,8 +1887,8 @@ impl FlodbaddL7 {
         // Try kernel-level sources eagerly: if a kernel table already has this
         // connection we can resolve it immediately before the process exits.
         if eager {
-            if let Some(mut l7_data) = l7_ebpf::get_l7_for_session(connection) {
-                Self::enrich_ebpf_l7_from_proc(&mut l7_data);
+            if let Some(connecting) = l7_ebpf::connecting_process(connection) {
+                let mut l7_data = Self::l7_of_connecting(connecting);
                 crate::open_files::add_same_image_parent_lock_files(&mut l7_data);
                 self.l7_map.insert(
                     connection.clone(),
@@ -1978,8 +2010,8 @@ impl FlodbaddL7 {
     fn try_kernel_resolve(&self, connection: &Session) -> Option<L7Resolution> {
         // Stamped before the tables are read (`L7Resolution::resolved_at`).
         let resolved_at = Instant::now();
-        if let Some(mut l7_data) = l7_ebpf::get_l7_for_session(connection) {
-            Self::enrich_ebpf_l7_from_proc(&mut l7_data);
+        if let Some(connecting) = l7_ebpf::connecting_process(connection) {
+            let mut l7_data = Self::l7_of_connecting(connecting);
             crate::open_files::add_same_image_parent_lock_files(&mut l7_data);
             let resolution = L7Resolution {
                 l7: Some(l7_data),
@@ -2309,12 +2341,8 @@ impl FlodbaddL7 {
                     debug!("No user_id found for PID {:?}", socket_pid);
                     String::new()
                 };
-                let process_name = process.name().to_string_lossy().to_string();
-                let process_path = if let Some(path) = process.exe() {
-                    path.to_string_lossy().to_string()
-                } else {
-                    String::new()
-                };
+                let process_name = program_name(process);
+                let process_path = program_path(process);
                 let process_start_time = process.start_time();
                 let cmd = process_cmd(process);
                 let cwd = process
@@ -2349,11 +2377,8 @@ impl FlodbaddL7 {
                         if let Some(parent_proc) = pid_to_process.get(&ppid) {
                             (
                                 Some(ppid),
-                                parent_proc.name().to_string_lossy().to_string(),
-                                parent_proc
-                                    .exe()
-                                    .map(|p| p.to_string_lossy().to_string())
-                                    .unwrap_or_default(),
+                                program_name(parent_proc),
+                                program_path(parent_proc),
                                 process_cmd(parent_proc),
                             )
                         } else {
@@ -2428,11 +2453,8 @@ impl FlodbaddL7 {
             String::new()
         };
 
-        let process_name = process.name().to_string_lossy().to_string();
-        let process_path = process
-            .exe()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_default();
+        let process_name = program_name(process);
+        let process_path = program_path(process);
         let process_start_time = process.start_time();
         let cmd: Vec<String> = process_cmd(process);
         let cwd = process
@@ -2464,11 +2486,8 @@ impl FlodbaddL7 {
                 if let Some(parent_proc) = pid_to_process.get(&ppid) {
                     (
                         Some(ppid),
-                        parent_proc.name().to_string_lossy().to_string(),
-                        parent_proc
-                            .exe()
-                            .map(|p| p.to_string_lossy().to_string())
-                            .unwrap_or_default(),
+                        program_name(parent_proc),
+                        program_path(parent_proc),
                         process_cmd(parent_proc),
                     )
                 } else {
@@ -2519,8 +2538,8 @@ impl FlodbaddL7 {
         // Refresh only the process and its two ancestors. This used to build
         // a full `System` snapshot (every process, args and environment) per
         // session, on the packet task, for each eager macOS resolution.
-        let kind = || ProcessRefreshKind::everything().without_cpu();
-        let mut fresh_system = System::new();
+        let kind = resolver_process_kind;
+        let mut fresh_system = System::new().ok()?;
         let target = Pid::from_u32(pid);
         fresh_system.refresh_processes_specifics(
             sysinfo::ProcessesToUpdate::Some(&[target]),
@@ -2541,8 +2560,7 @@ impl FlodbaddL7 {
                 );
             }
         }
-        let mut fresh_users = Users::new();
-        fresh_users.refresh();
+        let fresh_users = Users::new_with_refreshed_list().ok();
 
         let pid_to_process: HashMap<u32, &Process> = fresh_system
             .processes()
@@ -2551,6 +2569,7 @@ impl FlodbaddL7 {
             .collect();
         let uid_to_username: HashMap<&Uid, &str> = fresh_users
             .iter()
+            .flatten()
             .map(|user| (user.id(), user.name()))
             .collect();
         if let Some(process) = pid_to_process.get(&pid) {
@@ -2614,102 +2633,134 @@ impl FlodbaddL7 {
         Some((l7, 0))
     }
 
-    /// Enrich an eBPF-produced SessionL7 with parent lineage, open_files,
-    /// cwd, and spawned_from_tmp using /proc on Linux. On other platforms
-    /// this is a no-op since eBPF is Linux-only.
+    /// The session's process as the eBPF program recorded it, with what
+    /// `/proc` shows of it and of its ancestors: image, arguments, working
+    /// directory, open files, parent and grandparent.
+    ///
+    /// `/proc` is read after the connect, sometimes long after: the process
+    /// may have ended and its pid may be another one's. So everything read
+    /// is checked against the starts the program recorded at the connect
+    /// ([`crate::linux_process::ProcessRef::read`]): of a process that is no
+    /// longer there nothing is read, its name and its parent's come from the
+    /// stream's record of their starts, and what neither gives stays empty.
     #[cfg(target_os = "linux")]
-    fn enrich_ebpf_l7_from_proc(l7: &mut SessionL7) {
-        use std::fs;
-        use std::path::Path;
-
-        let pid = l7.pid;
-        if pid == 0 {
-            return;
-        }
-        let proc_dir = format!("/proc/{}", pid);
-        if !Path::new(&proc_dir).exists() {
-            return;
-        }
-
-        if l7.cwd.is_none() {
-            if let Ok(cwd) = fs::read_link(format!("{}/cwd", proc_dir)) {
-                let s = cwd.to_string_lossy().to_string();
-                if !s.is_empty() {
-                    l7.cwd = Some(s);
-                }
+    fn l7_of_connecting(connecting: l7_ebpf::ConnectingProcess) -> SessionL7 {
+        let l7_ebpf::ConnectingProcess {
+            l7,
+            process,
+            parent,
+        } = connecting;
+        let mut read = l7.clone();
+        let mut l7 = match process {
+            Some(process)
+                if process
+                    .read(|pid| Self::read_process(&mut read, pid))
+                    .is_some() =>
+            {
+                read
             }
-        }
-
-        if l7.cmd.is_empty() {
-            if let Ok(cmdline) = fs::read(format!("{}/cmdline", proc_dir)) {
-                l7.cmd = cmdline
-                    .split(|&b| b == 0)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| String::from_utf8_lossy(s).to_string())
-                    .collect();
-            }
-        }
-
+            _ => l7,
+        };
         // The eBPF program cannot resolve an image in the kernel: it fills
         // `process_path` with the connecting THREAD's `comm` as a placeholder
-        // (`session_l7_from_info` writes `/proc/<pid>` when that is empty),
-        // and `process_name` with the same thread name. Anything but an
-        // absolute image path is that placeholder. On a Linux host
-        // (2026-10-06) every session read `curl|curl`, and Codex's read
-        // `tokio-rt-worker` -- a runtime worker thread's name -- as name and
-        // path, so neither the program nor its location could be told. The image from `/proc/<pid>/exe` replaces both; when
-        // it cannot be read (the process is gone), the path is left empty
-        // rather than holding a thread name.
-        if is_ebpf_path_placeholder(&l7.process_path, pid) {
-            match fs::read_link(format!("{}/exe", proc_dir)) {
-                Ok(exe) if exe.is_absolute() => {
-                    if let Some(name) = exe.file_name() {
-                        l7.process_name = name.to_string_lossy().to_string();
-                    }
-                    l7.process_path = exe.to_string_lossy().to_string();
-                }
-                _ => l7.process_path.clear(),
+        // (`/proc/<pid>` when that is empty), and `process_name` with the
+        // same thread name. On a Linux host (2026-10-06) every session read
+        // `curl|curl`, and Codex's read `tokio-rt-worker` -- a runtime worker
+        // thread's name -- as name and path, so neither the program nor its
+        // location could be told. What is still that placeholder here is a
+        // program that ended, or whose image cannot be read: the kernel's
+        // record of its start names it (`MainThread` and `HTTP Client` were
+        // two Node.js programs, 2027-01-01). In a container with process ids
+        // of its own this is every program, when the container has tracefs:
+        // the sensor gives the machine's ids, `/proc` shows the container's.
+        // Without that record the name stays the thread's and the path is
+        // empty, rather than a thread's name too.
+        if is_ebpf_path_placeholder(&l7.process_path, l7.pid) {
+            match process.and_then(|process| process.recorded_image()) {
+                Some(path) => Self::name_by_image(&mut l7, path),
+                None => l7.process_path.clear(),
             }
         }
-
-        if let Ok(status) = fs::read_to_string(format!("{}/status", proc_dir)) {
-            for line in status.lines() {
-                if let Some(ppid_str) = line.strip_prefix("PPid:\t") {
-                    if let Ok(ppid) = ppid_str.trim().parse::<u32>() {
-                        l7.parent_pid = Some(ppid);
-                        let parent_proc = format!("/proc/{}", ppid);
-                        if Path::new(&parent_proc).exists() {
-                            if let Ok(comm) = fs::read_to_string(format!("{}/comm", parent_proc)) {
-                                l7.parent_process_name = comm.trim().to_string();
-                            }
-                            if let Ok(exe) = fs::read_link(format!("{}/exe", parent_proc)) {
-                                l7.parent_process_path = exe.to_string_lossy().to_string();
-                            }
-                            if let Ok(cmdline) = fs::read(format!("{}/cmdline", parent_proc)) {
-                                l7.parent_cmd = cmdline
-                                    .split(|&b| b == 0)
-                                    .filter(|s| !s.is_empty())
-                                    .map(|s| String::from_utf8_lossy(s).to_string())
-                                    .collect();
-                            }
-
-                            Self::enrich_grandparent_from_proc(l7, ppid);
-                        }
-                    }
-                    break;
-                }
-            }
-        }
-
-        l7.open_files = crate::open_files::aggregate_open_files(
-            crate::open_files::session_open_file_paths(pid),
-        );
-
+        Self::name_parents(&mut l7, parent);
         l7.note_ancestor_scripts();
+        l7
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn enrich_ebpf_l7_from_proc(_l7: &mut SessionL7) {}
+    fn l7_of_connecting(connecting: l7_ebpf::ConnectingProcess) -> SessionL7 {
+        connecting.l7
+    }
+
+    #[cfg(target_os = "linux")]
+    fn name_by_image(l7: &mut SessionL7, path: String) {
+        if let Some(name) = path.rsplit('/').next().filter(|name| !name.is_empty()) {
+            l7.process_name = name.to_string();
+        }
+        l7.process_path = path;
+    }
+
+    /// What `/proc/<pid>` shows of the session's process, whoever holds the
+    /// pid (the caller checks it).
+    #[cfg(target_os = "linux")]
+    fn read_process(l7: &mut SessionL7, pid: u32) -> Option<()> {
+        if let Ok(cwd) = std::fs::read_link(format!("/proc/{pid}/cwd")) {
+            l7.cwd = Some(cwd.to_string_lossy().to_string()).filter(|cwd| !cwd.is_empty());
+        }
+        l7.cmd = crate::linux_process::arguments_of(pid);
+        if let Some(path) = crate::linux_process::exe_path(pid).filter(|path| path.starts_with('/'))
+        {
+            Self::name_by_image(l7, path);
+        }
+        l7.open_files = crate::open_files::aggregate_open_files(
+            crate::open_files::session_open_file_paths(pid),
+        );
+        Some(())
+    }
+
+    /// The parent as it was at the connect, and the grandparent: each named
+    /// from `/proc` while it is the process it was, the parent else by the
+    /// record of its start.
+    #[cfg(target_os = "linux")]
+    fn name_parents(l7: &mut SessionL7, parent: Option<crate::linux_process::ProcessRef>) {
+        let Some(parent) = parent else {
+            return;
+        };
+        match parent.read(Self::read_ancestor) {
+            Some((name, path, cmd)) => {
+                l7.parent_process_name = name;
+                l7.parent_process_path = path;
+                l7.parent_cmd = cmd;
+            }
+            None => {
+                if let Some(path) = parent.recorded_image() {
+                    l7.parent_process_name = path.rsplit('/').next().unwrap_or("").to_string();
+                    l7.parent_process_path = path;
+                }
+            }
+        }
+        let Some((grandparent_pid, grandparent)) = parent.parent() else {
+            return;
+        };
+        l7.grandparent_pid = Some(grandparent_pid);
+        if let Some((name, path, cmd)) =
+            grandparent.and_then(|grandparent| grandparent.read(Self::read_ancestor))
+        {
+            l7.grandparent_process_name = name;
+            l7.grandparent_process_path = path;
+            l7.grandparent_cmd = cmd;
+        }
+    }
+
+    /// Name, image path and arguments `/proc/<pid>` shows, whoever holds the
+    /// pid (the caller checks it).
+    #[cfg(target_os = "linux")]
+    fn read_ancestor(pid: u32) -> Option<(String, String, Vec<String>)> {
+        let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+        let path = crate::linux_process::exe_path(pid).unwrap_or_default();
+        let cmd = crate::linux_process::arguments_of(pid);
+        let name = crate::process_args::linux_program_name(comm.trim(), &path, &cmd);
+        Some((name, path, cmd))
+    }
 
     fn resolve_grandparent_sysinfo(
         parent_pid: Option<u32>,
@@ -2728,50 +2779,12 @@ impl FlodbaddL7 {
         if let Some(gp_proc) = pid_to_process.get(&gppid) {
             (
                 Some(gppid),
-                gp_proc.name().to_string_lossy().to_string(),
-                gp_proc
-                    .exe()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_default(),
+                program_name(gp_proc),
+                program_path(gp_proc),
                 process_cmd(gp_proc),
             )
         } else {
             (Some(gppid), String::new(), String::new(), Vec::new())
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn enrich_grandparent_from_proc(l7: &mut SessionL7, parent_pid: u32) {
-        use std::fs;
-        use std::path::Path;
-
-        let parent_status_path = format!("/proc/{}/status", parent_pid);
-        let Ok(status) = fs::read_to_string(&parent_status_path) else {
-            return;
-        };
-        for line in status.lines() {
-            if let Some(gppid_str) = line.strip_prefix("PPid:\t") {
-                if let Ok(gppid) = gppid_str.trim().parse::<u32>() {
-                    l7.grandparent_pid = Some(gppid);
-                    let gp_proc = format!("/proc/{}", gppid);
-                    if Path::new(&gp_proc).exists() {
-                        if let Ok(comm) = fs::read_to_string(format!("{}/comm", gp_proc)) {
-                            l7.grandparent_process_name = comm.trim().to_string();
-                        }
-                        if let Ok(exe) = fs::read_link(format!("{}/exe", gp_proc)) {
-                            l7.grandparent_process_path = exe.to_string_lossy().to_string();
-                        }
-                        if let Ok(cmdline) = fs::read(format!("{}/cmdline", gp_proc)) {
-                            l7.grandparent_cmd = cmdline
-                                .split(|&b| b == 0)
-                                .filter(|s| !s.is_empty())
-                                .map(|s| String::from_utf8_lossy(s).to_string())
-                                .collect();
-                        }
-                    }
-                }
-                break;
-            }
         }
     }
 
@@ -2884,6 +2897,42 @@ fn get_windows_username_by_uid(uid: &Uid) -> Option<String> {
             );
             return None;
         }
+    }
+}
+
+/// The name of the program a process runs. On Linux the process list shows
+/// the name of the main thread ([`crate::process_args::linux_program_name`]).
+fn program_name(process: &Process) -> String {
+    let name = process.name().to_string_lossy();
+    #[cfg(target_os = "linux")]
+    {
+        let image = process
+            .exe()
+            .map(|path| path.to_string_lossy())
+            .unwrap_or_default();
+        crate::process_args::linux_program_name(&name, &image, &process_cmd(process))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        name.into_owned()
+    }
+}
+
+/// The path of the program a process runs, as the process list gives it. On
+/// macOS that is the path it was started by, which may be relative
+/// ([`l7_macos::program_path`]).
+fn program_path(process: &Process) -> String {
+    let started_as = process
+        .exe()
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    #[cfg(target_os = "macos")]
+    {
+        l7_macos::program_path(process.pid().as_u32(), &started_as, process.cwd())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        started_as
     }
 }
 
@@ -3357,10 +3406,71 @@ mod tests {
         }
     }
 
+    /// A round reads what a session carries, and no program's thread as a
+    /// process of its own (a kernel thread is one).
+    #[test]
+    fn a_resolver_round_reads_what_a_session_carries() {
+        let kind = resolver_process_kind();
+        assert!(kind.memory() && kind.disk_usage());
+        for (what, read) in [
+            ("exe", kind.exe()),
+            ("cmd", kind.cmd()),
+            ("cwd", kind.cwd()),
+            ("user", kind.user()),
+        ] {
+            assert_ne!(read, sysinfo::UpdateKind::Never, "{what}");
+        }
+        assert_eq!(kind.environ(), sysinfo::UpdateKind::Never);
+        assert!(!kind.tasks());
+
+        let threads: Vec<_> = (0..8)
+            .map(|_| std::thread::spawn(|| std::thread::sleep(Duration::from_secs(2))))
+            .collect();
+        let mut system = System::new().expect("a process table");
+        system.refresh_specifics(RefreshKind::nothing().with_processes(kind));
+        assert!(system.process(Pid::from_u32(std::process::id())).is_some());
+        assert!(system
+            .processes()
+            .values()
+            .all(|process| process.thread_kind() != Some(sysinfo::ThreadKind::Userland)));
+        threads
+            .into_iter()
+            .for_each(|thread| thread.join().unwrap());
+    }
+
+    /// What a round's read of the process table costs, against a read of
+    /// everything. Printed, not asserted (`--release -- --ignored
+    /// --nocapture`).
+    #[test]
+    #[ignore]
+    fn the_cost_of_a_resolver_round() {
+        let everything = || ProcessRefreshKind::everything().without_cpu();
+        for (what, kind) in [
+            ("everything", everything()),
+            ("a session's", resolver_process_kind()),
+        ] {
+            let kind = RefreshKind::nothing().with_processes(kind);
+            let mut system = System::new().expect("a process table");
+            let started = Instant::now();
+            system.refresh_specifics(kind);
+            let first = started.elapsed();
+            let mut next = Duration::MAX;
+            for _ in 0..10 {
+                let started = Instant::now();
+                system.refresh_specifics(kind);
+                next = next.min(started.elapsed());
+            }
+            println!(
+                "resolver round, {what}: first {first:?}, next {next:?}, {} entries",
+                system.processes().len()
+            );
+        }
+    }
+
     /// A process table holding this test process, so cached entries and
     /// socket rows that name it resolve.
     fn own_process_system() -> System {
-        let mut system = System::new();
+        let mut system = System::new().expect("a process table");
         system.refresh_processes_specifics(
             sysinfo::ProcessesToUpdate::Some(&[Pid::from_u32(std::process::id())]),
             false,
@@ -3550,14 +3660,14 @@ mod tests {
         assert!(FlodbaddL7::try_resolve_from_cache(
             &wireserver_http(41000),
             &cache,
-            &system,
+            Some(&system),
             &host()
         )
         .await
         .is_none());
 
         // The entry survives the miss and still answers its own conversation.
-        let hit = FlodbaddL7::try_resolve_from_cache(&daemon, &cache, &system, &host()).await;
+        let hit = FlodbaddL7::try_resolve_from_cache(&daemon, &cache, Some(&system), &host()).await;
         assert_eq!(
             hit.map(|(l7, source)| (l7.pid, source)),
             Some((pid, L7ResolutionSource::CacheHitRunning))
@@ -3631,7 +3741,7 @@ mod tests {
             &cache,
         )
         .await;
-        let hit = FlodbaddL7::try_resolve_from_cache(&egress, &cache, &system, &host()).await;
+        let hit = FlodbaddL7::try_resolve_from_cache(&egress, &cache, Some(&system), &host()).await;
         assert_eq!(
             hit.map(|(l7, source)| (l7.process_path, source)),
             Some((
@@ -3648,7 +3758,7 @@ mod tests {
             .get(&(41000, Protocol::TCP))
             .map(|e| e.resolved_at)
             .expect("entry present");
-        let hit = FlodbaddL7::try_resolve_from_cache(&egress, &cache, &system, &host()).await;
+        let hit = FlodbaddL7::try_resolve_from_cache(&egress, &cache, Some(&system), &host()).await;
         let (l7, source) = hit.expect("the entry still answers its conversation");
         assert_eq!(source, L7ResolutionSource::CacheHitRunning);
         assert_eq!(l7.pid, pid);
@@ -3672,7 +3782,7 @@ mod tests {
             .get(&(41000, Protocol::TCP))
             .map(|e| e.resolved_at)
             .expect("entry present");
-        let hit = FlodbaddL7::try_resolve_from_cache(&egress, &cache, &system, &host()).await;
+        let hit = FlodbaddL7::try_resolve_from_cache(&egress, &cache, Some(&system), &host()).await;
         assert_eq!(
             hit.map(|(l7, _)| l7.process_path),
             Some("/usr/bin/curl".to_string())
@@ -3805,7 +3915,7 @@ mod tests {
         assert!(FlodbaddL7::try_resolve_from_cache(
             &wireserver_http(41002),
             &cache,
-            &system,
+            Some(&system),
             &host()
         )
         .await
@@ -3813,7 +3923,7 @@ mod tests {
         assert!(FlodbaddL7::try_resolve_from_cache(
             &wireserver_dns(50002),
             &cache,
-            &system,
+            Some(&system),
             &host()
         )
         .await
@@ -3834,13 +3944,13 @@ mod tests {
         assert!(FlodbaddL7::try_resolve_from_cache(
             &wireserver_http(41002),
             &cache,
-            &system,
+            Some(&system),
             &host()
         )
         .await
         .is_none());
         assert!(
-            FlodbaddL7::try_resolve_from_cache(&inbound, &cache, &system, &host())
+            FlodbaddL7::try_resolve_from_cache(&inbound, &cache, Some(&system), &host())
                 .await
                 .is_some()
         );
@@ -3878,7 +3988,7 @@ mod tests {
                 FlodbaddL7::try_resolve_from_host_cache_custom(
                     &outbound,
                     &host_service_cache,
-                    &system,
+                    Some(&system),
                     &host(),
                 )
                 .await
@@ -3892,7 +4002,7 @@ mod tests {
         let hit = FlodbaddL7::try_resolve_from_host_cache_custom(
             &inbound,
             &host_service_cache,
-            &system,
+            Some(&system),
             &host(),
         )
         .await;
@@ -4013,7 +4123,7 @@ mod tests {
         sleep(Duration::from_millis(2500)).await;
 
         let refresh_kind = RefreshKind::nothing().with_processes(ProcessRefreshKind::everything());
-        let system = System::new_with_specifics(refresh_kind);
+        let system = System::new_with_specifics(refresh_kind).expect("a process table");
 
         let pid_to_process: HashMap<u32, &Process> = system
             .processes()
@@ -4033,8 +4143,7 @@ mod tests {
         // regression that blanks them on Linux/Windows is caught here too.
         #[cfg(target_os = "macos")]
         let (parent_pid, run_time) = {
-            let mut sys_users = Users::new();
-            sys_users.refresh();
+            let sys_users = Users::new_with_refreshed_list().expect("an account table");
             let uid_to_username: HashMap<&Uid, &str> = sys_users
                 .iter()
                 .map(|user| (user.id(), user.name()))
@@ -4546,19 +4655,133 @@ mod ebpf_placeholder_tests {
         assert!(!is_ebpf_path_placeholder("/usr/bin/curl", 7));
     }
 
-    /// The enrichment resolves this test process's own image.
+    /// The session of `l7`'s process as the program records it: the thread's
+    /// name for the program's, and the starts of it and of its parent.
+    #[cfg(target_os = "linux")]
+    fn connected_by(
+        process: Option<crate::linux_process::ProcessRef>,
+        pid: u32,
+        parent: Option<crate::linux_process::ProcessRef>,
+    ) -> crate::sessions::SessionL7 {
+        crate::l7::FlodbaddL7::l7_of_connecting(crate::l7_ebpf::ConnectingProcess {
+            l7: crate::sessions::SessionL7 {
+                pid,
+                process_name: "tokio-rt-worker".to_string(),
+                process_path: "tokio-rt-worker".to_string(),
+                parent_pid: parent.map(|parent| parent.pid()),
+                ..Default::default()
+            },
+            process,
+            parent,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn live(pid: u32) -> crate::linux_process::ProcessRef {
+        use crate::linux_process::{BootTicks, ProcessRef};
+        // Whoever holds the pid now: no start is later.
+        let any_start = BootTicks::from_ns(u64::MAX).unwrap();
+        ProcessRef::holding_at(pid, any_start).expect("a live process")
+    }
+
+    /// The process `pid` that started a second before the one holding it.
+    #[cfg(target_os = "linux")]
+    fn earlier_holder(pid: u32) -> crate::linux_process::ProcessRef {
+        let start_ms = live(pid).start_ms().unwrap();
+        let boot_ms = crate::process_events::linux_ticks_to_unix_ms(0).unwrap();
+        crate::linux_process::ProcessRef::at_event(pid, (start_ms - boot_ms - 1_000) * 1_000_000)
+            .unwrap()
+    }
+
+    /// The enrichment resolves this test process's own image, and its
+    /// parent's.
     #[cfg(target_os = "linux")]
     #[test]
     fn the_enrichment_replaces_a_thread_name_with_the_image() {
-        let mut l7 = crate::sessions::SessionL7 {
-            pid: std::process::id(),
-            process_name: "tokio-rt-worker".to_string(),
-            process_path: "tokio-rt-worker".to_string(),
-            ..Default::default()
-        };
-        crate::l7::FlodbaddL7::enrich_ebpf_l7_from_proc(&mut l7);
+        let (me, parent) = (std::process::id(), std::os::unix::process::parent_id());
+        let l7 = connected_by(Some(live(me)), me, Some(live(parent)));
         let exe = std::env::current_exe().unwrap();
         assert_eq!(l7.process_path, exe.to_string_lossy());
         assert_eq!(l7.process_name, exe.file_name().unwrap().to_string_lossy());
+        assert!(!l7.cmd.is_empty() && l7.cwd.is_some(), "{l7:?}");
+        assert_eq!(l7.parent_pid, Some(parent));
+        assert!(!l7.parent_process_name.is_empty(), "{l7:?}");
+    }
+
+    /// The pid of a program that ended is another program's now: nothing of
+    /// that one is attached to the session, and the same of its parent.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_later_holder_of_the_pid_is_not_the_sessions_program() {
+        let (me, parent) = (std::process::id(), std::os::unix::process::parent_id());
+        for process in [Some(earlier_holder(me)), None] {
+            let l7 = connected_by(process, me, Some(earlier_holder(parent)));
+            assert_eq!(l7.process_name, "tokio-rt-worker", "the thread's name");
+            assert_eq!(l7.process_path, "", "not measured");
+            assert!(l7.cmd.is_empty() && l7.cwd.is_none(), "{l7:?}");
+            assert!(l7.open_files.is_empty(), "{l7:?}");
+            assert_eq!(l7.parent_pid, Some(parent), "recorded at the connect");
+            assert_eq!(l7.parent_process_name, "");
+            assert_eq!(l7.parent_process_path, "");
+            assert_eq!(l7.grandparent_pid, None);
+        }
+    }
+
+    /// A program that ended before it was read is named by the kernel's
+    /// record of its start, and so is its parent; a record of another start
+    /// of the pid names neither, and no path is made up.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_program_that_ended_is_named_by_the_record_of_its_start() {
+        use crate::linux_process::ProcessRef;
+        use crate::process_events::{now_ms, push_retrying, ProcessEvent, ProcessEventKind};
+        // Above the largest pid Linux gives out (2^22).
+        let (ended, parent, unknown) = (4_194_305, 4_194_307, 4_194_306);
+        let started = |pid: u32, second: u64| ProcessRef::at_event(pid, second * 1_000_000_000);
+        for (pid, second, path) in [
+            (ended, 5_000, "/opt/node/bin/node"),
+            // Another program that held the pid later.
+            (ended, 9_000, "/usr/bin/other"),
+            (parent, 4_000, "/usr/bin/npm"),
+        ] {
+            let record: ProcessEvent = serde_json::from_value(serde_json::json!({
+                "timestamp_ms": now_ms(),
+                "kind": ProcessEventKind::Exec,
+                "pid": pid,
+                "process_name": "x",
+                "process_path": path,
+                "platform_path_marked": false,
+                "process_start_ms": started(pid, second).unwrap().start_ms(),
+            }))
+            .unwrap();
+            push_retrying(record);
+        }
+        // The record is read without waiting for its lock.
+        for _ in 0..100 {
+            if started(parent, 4_000).unwrap().recorded_image().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let l7 = connected_by(started(ended, 5_000), ended, started(parent, 4_000));
+        assert_eq!(
+            (l7.process_name.as_str(), l7.process_path.as_str()),
+            ("node", "/opt/node/bin/node")
+        );
+        assert_eq!(
+            (
+                l7.parent_process_name.as_str(),
+                l7.parent_process_path.as_str()
+            ),
+            ("npm", "/usr/bin/npm")
+        );
+        for (pid, second) in [(unknown, 5_000), (ended, 7_000)] {
+            let l7 = connected_by(started(pid, second), pid, None);
+            assert_eq!(
+                (l7.process_name.as_str(), l7.process_path.as_str()),
+                ("tokio-rt-worker", ""),
+                "{pid} started at {second}"
+            );
+        }
     }
 }

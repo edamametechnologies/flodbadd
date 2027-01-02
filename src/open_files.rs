@@ -3630,6 +3630,10 @@ mod win_handles {
         /// - `slow`: as `lockdups`, but the waiting handle's lock is granted and
         ///   released every `REVIEW2_PERIOD_MS` (the holder releases and takes
         ///   the range again), so a name query on it waits up to the period.
+        ///   Between two waits nothing holds the file object and queries
+        ///   answer at once: both threads run at the highest priority, so
+        ///   that a busy machine does not make that gap long enough for a
+        ///   read to go through every handle in it.
         ///
         /// Prints a ready token, returns when stdin closes.
         #[test]
@@ -3647,7 +3651,11 @@ mod win_handles {
                     ov: *mut [usize; 4],
                 ) -> i32;
                 fn UnlockFileEx(h: HANDLE, r: u32, lo: u32, hi: u32, ov: *mut [usize; 4]) -> i32;
+                fn GetCurrentThread() -> HANDLE;
+                fn SetThreadPriority(thread: HANDLE, priority: i32) -> i32;
             }
+            // THREAD_PRIORITY_TIME_CRITICAL.
+            let at_once = || assert_ne!(unsafe { SetThreadPriority(GetCurrentThread(), 15) }, 0);
             let Ok(mode) = std::env::var("REVIEW2_MODE") else {
                 return;
             };
@@ -3693,19 +3701,25 @@ mod win_handles {
                         unsafe { LockFileEx(w as HANDLE, 2, 0, !0, !0, &mut ov) };
                     });
                 } else {
-                    std::thread::spawn(move || loop {
-                        let mut ov = [0usize; 4];
-                        unsafe { LockFileEx(h as HANDLE, 2, 0, !0, !0, &mut ov) };
-                        std::thread::sleep(Duration::from_millis(period));
-                        let mut ov = [0usize; 4];
-                        unsafe { UnlockFileEx(h as HANDLE, 0, !0, !0, &mut ov) };
+                    std::thread::spawn(move || {
+                        at_once();
+                        loop {
+                            let mut ov = [0usize; 4];
+                            unsafe { LockFileEx(h as HANDLE, 2, 0, !0, !0, &mut ov) };
+                            std::thread::sleep(Duration::from_millis(period));
+                            let mut ov = [0usize; 4];
+                            unsafe { UnlockFileEx(h as HANDLE, 0, !0, !0, &mut ov) };
+                        }
                     });
                     std::thread::sleep(Duration::from_millis(50));
-                    std::thread::spawn(move || loop {
-                        let mut ov = [0usize; 4];
-                        unsafe { LockFileEx(w as HANDLE, 2, 0, !0, !0, &mut ov) };
-                        let mut ov = [0usize; 4];
-                        unsafe { UnlockFileEx(w as HANDLE, 0, !0, !0, &mut ov) };
+                    std::thread::spawn(move || {
+                        at_once();
+                        loop {
+                            let mut ov = [0usize; 4];
+                            unsafe { LockFileEx(w as HANDLE, 2, 0, !0, !0, &mut ov) };
+                            let mut ov = [0usize; 4];
+                            unsafe { UnlockFileEx(w as HANDLE, 0, !0, !0, &mut ov) };
+                        }
                     });
                 }
                 keep.push(holder);
@@ -4028,7 +4042,8 @@ mod win_handles {
         /// A file object whose pending lock is granted every 0.4 s: every
         /// query answers inside its timeout, none is given up on, and the read
         /// still stops at the process's budget, the handles left counted
-        /// unanswered.
+        /// unanswered. Its 64 handles would take 25 s without the budget:
+        /// twice the budget leaves a busy machine its time.
         #[test]
         #[serial_test::serial(open_files_os_state)]
         fn a_process_answering_inside_the_timeout_stops_at_its_budget() {
@@ -4036,7 +4051,7 @@ mod win_handles {
             let (path, held) = held_sentinel("budget-cut");
             drop(held);
             let before = name_queries_waiting();
-            let child = naming_spawn_with_period("slow", &path, 8, 400).expect("child");
+            let child = naming_spawn_with_period("slow", &path, 64, 400).expect("child");
             let read = naming_read_bounded(child.id());
             naming_stop(child);
             let released = naming_wait_released(before);
@@ -4045,7 +4060,7 @@ mod win_handles {
             assert!(released);
             assert!(read.unanswered >= 1, "{read:?}");
             assert!(
-                took < NAME_QUERY_PROCESS_BUDGET + Duration::from_millis(300),
+                took < NAME_QUERY_PROCESS_BUDGET * 2,
                 "one process took {took:?}: {read:?}"
             );
         }
@@ -5280,7 +5295,7 @@ mod tests {
     #[serial_test::serial(open_files_os_state)]
     #[cfg(any(feature = "packetcapture", feature = "etw", feature = "fim"))]
     fn timing_probe_open_files_50_pids_twice() {
-        let mut sys = sysinfo::System::new();
+        let mut sys = sysinfo::System::new().expect("a process table");
         sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
         let pids: Vec<u32> = sys
             .processes()

@@ -162,15 +162,16 @@ fn the_embedded_tables_hold_few_bytes_in_few_blocks() {
             took.as_nanos() / count.max(1) as u128
         );
     }
-    // Every routed row's first address is found, every unrouted one is not.
-    assert!(
-        v4_found > 400_000 && v4_found < v4_probes.len(),
-        "{v4_found}"
-    );
-    assert!(
-        v6_found > 100_000 && v6_found < v6_probes.len(),
-        "{v6_found}"
-    );
+    // The tables hold routed rows only: the first address of each is found,
+    // and an address set aside for documentation is in none.
+    assert!(v4_probes.len() > 400_000, "{}", v4_probes.len());
+    assert!(v6_probes.len() > 100_000, "{}", v6_probes.len());
+    assert_eq!(v4_found, v4_probes.len());
+    assert_eq!(v6_found, v6_probes.len());
+    let in_none =
+        |db: &Db, address: &str| db.lookup(address.parse().expect("an address")).is_none();
+    assert!(in_none(&v4.db, "192.0.2.1"));
+    assert!(in_none(&v6.db, "2001:db8::1"));
 
     let bytes = v4.bytes + v6.bytes;
     let blocks = v4.blocks + v6.blocks;

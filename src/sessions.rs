@@ -270,7 +270,8 @@ pub struct SessionL7 {
     pub grandparent_cmd: Vec<String>,
     pub grandparent_script_path: Option<String>,
     /// True when the process, its parent, or its grandparent originates
-    /// from a writable temporary directory (`/tmp/`, `/var/tmp/`, `/dev/shm/`).
+    /// from a writable temporary directory (`/tmp/`, `/var/tmp/`,
+    /// `/dev/shm/`, and macOS's `/private` spelling of the first two).
     pub spawned_from_tmp: bool,
 }
 
@@ -304,7 +305,16 @@ impl SessionL7 {
         "bun",
     ];
 
-    const TMP_PREFIXES: &[&str] = &["/tmp/", "/var/tmp/", "/dev/shm/"];
+    /// The writable temporary directories every user shares. On macOS `/tmp`
+    /// and `/var` are links into `/private`: the kernel names an image by the
+    /// `/private` spelling, a command line by whichever was typed.
+    const TMP_PREFIXES: &[&str] = &[
+        "/tmp/",
+        "/var/tmp/",
+        "/dev/shm/",
+        "/private/tmp/",
+        "/private/var/tmp/",
+    ];
 
     fn extract_script_path(exe_path: &str, cmd: &[String]) -> Option<String> {
         if cmd.len() < 2 || exe_path.is_empty() {
@@ -352,12 +362,15 @@ impl SessionL7 {
         .chain(&self.parent_script_path)
         .chain(&self.grandparent_script_path)
         .chain(self.cmd.iter().take(2))
-        .any(|path| {
-            Self::TMP_PREFIXES
-                .iter()
-                .any(|prefix| path.starts_with(prefix))
-        })
+        .any(|path| is_in_shared_temp(path))
     }
+}
+
+/// Whether `path` is in one of the temporary directories every user shares.
+pub(crate) fn is_in_shared_temp(path: &str) -> bool {
+    SessionL7::TMP_PREFIXES
+        .iter()
+        .any(|prefix| path.starts_with(prefix))
 }
 
 /// A [`SessionL7`] as a log line shows it: pid, process name and image path.
@@ -555,9 +568,23 @@ impl SessionInfo {
             changed |= record_resolved_name(&mut self.dst_domain, &mut self.dst_domain_type, dst);
         }
         if changed {
-            self.last_modified = now;
+            self.touch(now);
         }
         changed
+    }
+
+    /// Stamp a change of this session made at `at`. No two changes of a
+    /// session have the same `last_modified`, and it never goes back: a
+    /// change dated in the instant of the previous one or before it (a
+    /// packet read late, a clock set back) is stamped just after it. A
+    /// reader that compares the stamp with the one it saw misses no change.
+    #[inline]
+    pub fn touch(&mut self, at: DateTime<Utc>) {
+        self.last_modified = if at > self.last_modified {
+            at
+        } else {
+            self.last_modified + ChronoDuration::nanoseconds(1)
+        };
     }
 
     /// Refresh status flags from timestamps so cached snapshots do not report
@@ -1410,6 +1437,43 @@ mod tests {
         );
     }
 
+    /// macOS names an image in `/tmp` by the directory the link leads to.
+    #[test]
+    fn a_temporary_directory_counts_in_both_of_its_macos_spellings() {
+        let from = |process: &str, parent: &str, cmd: &[&str]| {
+            let mut l7 = SessionL7 {
+                process_path: process.to_string(),
+                parent_process_path: parent.to_string(),
+                cmd: cmd.iter().map(|arg| arg.to_string()).collect(),
+                ..SessionL7::default()
+            };
+            l7.note_ancestor_scripts();
+            l7.spawned_from_tmp
+        };
+        for root in ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"] {
+            let tool = format!("{root}/x/tool");
+            assert!(from(&tool, "/bin/zsh", &["tool"]), "{tool}");
+            assert!(from("/usr/bin/curl", &tool, &["curl"]), "{tool}");
+            assert!(
+                from("/bin/bash", "/bin/zsh", &["bash", &tool]),
+                "{tool} as a script"
+            );
+        }
+        assert!(!from("/private/etc/tool", "/bin/zsh", &["tool"]));
+        assert!(!from(
+            "/Users/alice/private/tmp/tool",
+            "/bin/zsh",
+            &["tool"]
+        ));
+        // An argument that only mentions the directory is not where the
+        // program comes from.
+        assert!(!from(
+            "/bin/bash",
+            "/bin/zsh",
+            &["bash", "-c", "ls /private/tmp/x"]
+        ));
+    }
+
     /// What a source already found stays, and a second call changes nothing.
     #[test]
     fn noting_the_scripts_again_changes_nothing() {
@@ -2011,6 +2075,34 @@ mod tests {
         ));
         assert_eq!(info.src_domain_type, Forward);
         assert_eq!(info.dst_domain_type, Forward);
+    }
+
+    /// Two changes of one instant, and one dated before the last, have stamps
+    /// of their own, each after the one before.
+    #[test]
+    fn a_stamp_never_repeats_and_never_goes_back() {
+        let t0 = Utc::now();
+        let mut info = SessionInfo {
+            last_modified: t0,
+            ..SessionInfo::default()
+        };
+        let mut last = t0;
+        for at in [
+            t0,
+            t0,
+            t0 - ChronoDuration::hours(1),
+            t0 + ChronoDuration::seconds(1),
+            t0 + ChronoDuration::seconds(1),
+        ] {
+            info.touch(at);
+            assert!(info.last_modified > last);
+            assert!(info.last_modified >= at);
+            last = info.last_modified;
+        }
+        assert_eq!(
+            last,
+            t0 + ChronoDuration::seconds(1) + ChronoDuration::nanoseconds(1)
+        );
     }
 
     /// `last_modified` moves when a name changes and when only its source

@@ -320,12 +320,13 @@ impl Default for FimConfig {
 /// bytes that copy has rewritten, up to `max_patched_bytes`.
 ///
 /// Both files are short-lived (a Burn bundle removes its layout when it
-/// exits, about 20 s after it started), so the monitor measures them itself:
-/// it looks at the write after a short delay, then every `look_interval_ms`,
-/// `looks` times, until the write's size has settled and its writer is
-/// known ([`layout_hash_budget`]). A read is bounded by `max_bytes`; a file
-/// larger than that, gone, or unreadable stays unmeasured (`None`), never a
-/// hash of part of it.
+/// exits, about 20 s after it started, or within a second when it has little
+/// to do), so the monitor measures them itself: it looks at the write after a
+/// short delay, again after that delay while the write's size changes, then
+/// every `look_interval_ms`, for as long as `looks` of them take, until the
+/// size has settled and the writer is known ([`layout_hash_budget`]). A read
+/// is bounded by `max_bytes`; a file larger than that, gone, or unreadable
+/// stays unmeasured (`None`), never a hash of part of it.
 ///
 /// Windows only: the layout exists there alone. On another platform the
 /// monitor does not take the scope and hashes nothing for it.
@@ -610,7 +611,7 @@ const WRITER_IMAGE_HASHES_MAX: usize = 256;
 /// ([`engine_copy_rewritten_bytes`]), by (image key, the image's content
 /// hash, the write's content hash): the count, and when it was taken. A
 /// write's events share its content, so its later events reuse the
-/// comparison, also once a file is gone.
+/// comparison, also once the image is gone.
 #[cfg(any(target_os = "windows", test))]
 static ENGINE_COPY_COMPARISONS: once_cell::sync::Lazy<
     undeadlock::CustomDashMap<(String, String, String), (u64, Instant)>,
@@ -683,20 +684,45 @@ fn writer_image_hash(
     Some(hash)
 }
 
-/// How many bytes `copy` holds rewritten when it is the engine copy the WiX
-/// Burn bundle `image` makes of itself ([`crate::burn_engine::EngineCopy`]):
-/// as long as the bundle's headers say, with the values those headers give
-/// where Burn rewrites them, and equal to the image everywhere else. The
-/// count is of the rewritten bytes whose value changed, and at most `limit`.
+/// The hash of the write at `path`, gone by this look, when the monitor read
+/// the file since `handled_at`, the moment it handled the write's event: a
+/// look at that path then would have read the same. The events of one write
+/// are looked at one after the other, and a file removed between two of these
+/// looks was read for one event and not for the next.
 ///
-/// `None` for anything else: another content or length, an image that is no
-/// bundle, more changed bytes than `limit`, an image over `max_bytes`, a file
-/// gone or unreadable. Both files are read whole in one pass and their
-/// contents must be `copy_hash` and `image_hash`, so a count is always about
-/// the two contents the event reports.
+/// Never an older read: it says nothing of what this event wrote.
+#[cfg(any(target_os = "windows", test))]
+fn content_read_since(
+    path: &Path,
+    max_bytes: u64,
+    handled_at: std::time::Instant,
+) -> Option<String> {
+    WRITER_IMAGE_HASHES
+        .get(&crate::fim_events::windows_path_key(
+            &path.to_string_lossy(),
+        ))
+        .filter(|known| known.at >= handled_at && known.size <= max_bytes)
+        .map(|known| known.hash.clone())
+}
+
+/// How many bytes the engine copy the WiX Burn bundle `image` makes of itself
+/// ([`crate::burn_engine::EngineCopy`]) holds rewritten, when `copy_hash` is
+/// the hash of that copy: as long as the bundle's headers say, with the
+/// values those headers give where Burn rewrites them, and equal to the image
+/// everywhere else. The count is of the rewritten bytes whose value changed,
+/// and at most `limit`.
+///
+/// `None` for anything else: the hash of another content, an image that is
+/// no bundle, more changed bytes than `limit`, an image over `max_bytes`,
+/// gone or unreadable. The image is read whole in one pass and its content
+/// must be `image_hash`, and the copy is made of the bytes that pass read, so
+/// a count is always about the two contents the event reports.
+///
+/// The copy itself is not read: its hash was taken from the file, and the
+/// bundle may have removed it since (the kernel session can name a write's
+/// writer seconds after the write, a bundle with little to do is done in one).
 #[cfg(any(target_os = "windows", test))]
 fn engine_copy_rewritten_bytes(
-    copy: &Path,
     copy_hash: &str,
     image: &Path,
     image_hash: &str,
@@ -705,54 +731,46 @@ fn engine_copy_rewritten_bytes(
 ) -> Option<u64> {
     use std::io::{Read, Seek};
 
-    let copy_len = get_file_size_metadata(copy)?;
+    const CHUNK: usize = 64 * 1024;
     let image_len = get_file_size_metadata(image)?;
-    if copy_len > image_len || image_len > max_bytes {
+    if image_len > max_bytes {
         return None;
     }
     let mut image_file = open_file_for_layout_hash(image).ok()?;
     let engine = crate::burn_engine::EngineCopy::of_image(&mut image_file, image_len).ok()??;
-    if engine.length() != copy_len {
-        return None;
-    }
     image_file.rewind().ok()?;
     let mut image_reader = image_file.take(image_len.saturating_add(1));
-    let mut copy_reader = open_file_for_layout_hash(copy)
-        .ok()?
-        .take(copy_len.saturating_add(1));
     let (mut copy_hasher, mut image_hasher) = (blake3::Hasher::new(), blake3::Hasher::new());
-    let mut copy_buffer = vec![0u8; 64 * 1024];
-    let mut image_buffer = vec![0u8; 64 * 1024];
-    let (mut copy_read, mut rewritten) = (0u64, 0u64);
-    loop {
-        let n = copy_reader.read(&mut copy_buffer).ok()?;
-        if n == 0 {
-            break;
-        }
-        let (copied, original) = (&copy_buffer[..n], &mut image_buffer[..n]);
+    let mut image_buffer = vec![0u8; CHUNK];
+    let mut copy_buffer = vec![0u8; CHUNK];
+    let (mut made, mut rewritten) = (0u64, 0u64);
+    while made < engine.length() {
+        let n = usize::try_from(engine.length() - made).map_or(CHUNK, |left| left.min(CHUNK));
+        let (original, copied) = (&mut image_buffer[..n], &mut copy_buffer[..n]);
         image_reader.read_exact(original).ok()?;
-        copy_hasher.update(copied);
         image_hasher.update(original);
         // The headers were read before this pass: they are this image's.
-        if !engine.is_derived_from(copy_read, original) {
+        if !engine.is_derived_from(made, original) {
             return None;
         }
+        copied.copy_from_slice(original);
+        engine.rewrite(made, copied);
         rewritten += copied
             .iter()
             .zip(original.iter())
             .filter(|(copy_byte, image_byte)| copy_byte != image_byte)
             .count() as u64;
-        engine.rewrite(copy_read, original);
-        if copied != &*original || rewritten > limit {
+        if rewritten > limit {
             return None;
         }
-        copy_read += n as u64;
+        copy_hasher.update(copied);
+        made += n as u64;
     }
-    if copy_read != copy_len || copy_hasher.finalize().to_hex().as_str() != copy_hash {
+    if copy_hasher.finalize().to_hex().as_str() != copy_hash {
         return None;
     }
     // The rest of the image, for its hash.
-    let mut image_read = copy_read;
+    let mut image_read = made;
     loop {
         let n = image_reader.read(&mut image_buffer).ok()?;
         if n == 0 {
@@ -765,17 +783,15 @@ fn engine_copy_rewritten_bytes(
         .then_some(rewritten)
 }
 
-/// [`engine_copy_rewritten_bytes`] of the write `copy` (content `copy_hash`)
-/// and its writer's image `image` (content `image_hash`): from
+/// [`engine_copy_rewritten_bytes`] of a write of content `copy_hash` and its
+/// writer's image `image` (content `image_hash`): from
 /// [`ENGINE_COPY_COMPARISONS`] when another event of the same contents took
 /// it at most `recent` before `now`, else read now, and kept when there is a
-/// count. No count is not kept: a file one event could not read says nothing
-/// of the two contents, and another event of the same write may still read
-/// it.
+/// count. No count is not kept: an image one event could not read says
+/// nothing of the two contents, and another event of the same write may still
+/// read it.
 #[cfg(any(target_os = "windows", test))]
-#[allow(clippy::too_many_arguments)]
 fn engine_copy_comparison(
-    copy: &Path,
     copy_hash: &str,
     image: &str,
     image_hash: &str,
@@ -794,14 +810,8 @@ fn engine_copy_comparison(
             return Some(known.0).filter(|count| *count <= limit);
         }
     }
-    let count = engine_copy_rewritten_bytes(
-        copy,
-        copy_hash,
-        Path::new(image),
-        image_hash,
-        max_bytes,
-        limit,
-    )?;
+    let count =
+        engine_copy_rewritten_bytes(copy_hash, Path::new(image), image_hash, max_bytes, limit)?;
     if ENGINE_COPY_COMPARISONS.len() >= WRITER_IMAGE_HASHES_MAX {
         ENGINE_COPY_COMPARISONS.clear();
     }
@@ -1894,6 +1904,11 @@ fn translate_notify_event_with_attribution(
 ) -> Option<Vec<FimEvent>> {
     #[cfg(target_os = "windows")]
     let _ = hash_threshold;
+    // Events were lost: what a name stands for since is not known.
+    #[cfg(target_os = "windows")]
+    if event.need_rescan() {
+        SEEN_DIRECTORIES.clear();
+    }
 
     // The delivery probe's own files: counted as delivered, never stored
     // (whatever the kind: a create may come back as an access or a metadata
@@ -1944,10 +1959,21 @@ fn translate_notify_event_with_attribution(
         }
 
         // A directory's own modify event is its last-write time moving
-        // because an entry inside it changed (Windows reports one for every
-        // child write): not a write, and no writer to name. The child's own
-        // event carries the change and its writer.
-        if event_type == FimEventType::Modify && path_is_directory(path) {
+        // because an entry inside it changed: not a write, and no writer to
+        // name. The child's own event carries the change and its writer.
+        // Windows raises most of them, the last one as the directory is
+        // removed, and the entry is read once, for this and for the size.
+        #[cfg(target_os = "windows")]
+        let entry = if event_type == FimEventType::Delete {
+            NamedEntry::Unread
+        } else {
+            entry_without_opening(path)
+        };
+        #[cfg(target_os = "windows")]
+        let own_modify = is_a_directory_s_own_modify(event_type, &path_str, entry);
+        #[cfg(not(target_os = "windows"))]
+        let own_modify = event_type == FimEventType::Modify && path_is_directory(path);
+        if own_modify {
             continue;
         }
 
@@ -1962,10 +1988,9 @@ fn translate_notify_event_with_attribution(
         // For the same reason the Windows size comes from the directory
         // entry, not from `is_file` / `metadata`, which open the file.
         #[cfg(target_os = "windows")]
-        let (size, hash) = if event_type != FimEventType::Delete {
-            (file_size_without_opening(path), None)
-        } else {
-            (None, None)
+        let (size, hash) = match entry {
+            NamedEntry::File(size) => (Some(size), None),
+            NamedEntry::Directory | NamedEntry::Unread => (None, None),
         };
         #[cfg(not(target_os = "windows"))]
         let (size, hash) = if event_type != FimEventType::Delete && path.is_file() {
@@ -2059,6 +2084,9 @@ struct LayoutHashStage {
     max_bytes: u64,
     max_patched_bytes: u64,
     look_interval: std::time::Duration,
+    /// When the monitor handled the event: a read of the file since then
+    /// stands for a look of this one ([`content_read_since`]).
+    handled_at: std::time::Instant,
     /// How old a read of a file gone since may be, to stand for it (the
     /// measurement's own budget, [`layout_hash_budget`]).
     recent: std::time::Duration,
@@ -2123,6 +2151,7 @@ fn fim_layout_hash_work_item_for_event(
             max_bytes: scope.max_bytes,
             max_patched_bytes: scope.max_patched_bytes,
             look_interval: std::time::Duration::from_millis(scope.look_interval_ms),
+            handled_at: now,
             recent: budget,
             deadline: now + budget,
             content_hash: None,
@@ -2138,6 +2167,12 @@ fn fim_layout_hash_work_item_for_event(
 /// of itself ([`engine_copy_comparison`]). Returns the item to look at
 /// again; `None` when the write is gone or over the bound, or when the
 /// budget is spent.
+///
+/// A size seen for the first time is looked at again after the delay the
+/// first look had: a copy's first events carry the size it had while it was
+/// written, and the copy may be gone a second later. A write gone before it
+/// was hashed takes the content read for another event of it since this one
+/// was handled ([`content_read_since`]).
 ///
 /// The event is marked as measured once both are done for a writer the
 /// monitor measured: a guess (a process that held the file when the write
@@ -2157,6 +2192,7 @@ fn process_fim_layout_hash_work_item(
     now: std::time::Instant,
 ) -> Option<FimHashWorkItem> {
     let mut stage = work.layout.take()?;
+    let mut settling = false;
     if stage.content_hash.is_none() {
         match get_file_size_metadata(&work.path) {
             Some(current) if current <= stage.max_bytes => {
@@ -2177,12 +2213,22 @@ fn process_fim_layout_hash_work_item(
                     }
                 } else {
                     work.size = current;
+                    settling = true;
                 }
             }
-            // Gone, or over the bound: nothing to compare an image with.
-            _ => {
-                store.finish_layout_hash(&work.uid);
-                return None;
+            // Gone, or over the bound: nothing to compare an image with,
+            // unless the file was read for another event of this write.
+            gone_or_over => {
+                let read = gone_or_over
+                    .is_none()
+                    .then(|| content_read_since(&work.path, stage.max_bytes, stage.handled_at))
+                    .flatten();
+                let Some(hash) = read else {
+                    store.finish_layout_hash(&work.uid);
+                    return None;
+                };
+                store.update_content_hash(&work.uid, Some(hash.clone()));
+                stage.content_hash = Some(hash);
             }
         }
     }
@@ -2207,14 +2253,13 @@ fn process_fim_layout_hash_work_item(
             stage.content_hash.as_deref(),
             image.hash.as_deref(),
         ) {
-            // One comparison per image: both files were hashed, so one that
-            // cannot be compared now is gone or rewritten, and the write
+            // One comparison per image: both files were hashed, so an image
+            // that cannot be compared now is gone or rewritten, and the write
             // stays without a count.
             image.compared = Some(if content == image_hash {
                 Some(0)
             } else {
                 engine_copy_comparison(
-                    &work.path,
                     content,
                     path,
                     image_hash,
@@ -2244,6 +2289,8 @@ fn process_fim_layout_hash_work_item(
         stage.content_hash.is_some() && (writer.is_none() || (measured && guessed));
     let interval = if waits_for_a_name {
         LAYOUT_WRITER_POLL.min(stage.look_interval)
+    } else if settling {
+        std::time::Duration::from_millis(FIM_HASH_QUIET_DELAY_MS).min(stage.look_interval)
     } else {
         stage.look_interval
     };
@@ -2760,6 +2807,23 @@ pub fn attribution_counters() -> FimAttributionCounters {
     }
 }
 
+/// Times the kernel sensor that names the writers of the file events reported
+/// events it could not deliver, since the process started: the ETW session's
+/// lost events (Windows), the Endpoint Security client's skipped messages
+/// (macOS), the fanotify queue's overflows (Linux). A write of such a moment
+/// can be without its writer, or without its record. 0 without a sensor.
+/// Carried to the core with the monitor's status.
+pub fn sensor_loss_reports() -> u64 {
+    #[cfg(all(target_os = "linux", feature = "ebpf"))]
+    {
+        crate::fim_fanotify::queue_overflows()
+    }
+    #[cfg(not(all(target_os = "linux", feature = "ebpf")))]
+    {
+        crate::l7_etw::lost_event_reports() + crate::l7_es::dropped_message_gaps()
+    }
+}
+
 /// How the lookups of the sensitive writes ended on Windows since the
 /// process started, one count per write, and how long the notifications
 /// waited for their handling. A write without a writer is counted by what
@@ -2774,7 +2838,7 @@ pub struct FimWriterOutcomes {
     pub guessed: u64,
     /// No writer: the access record may lack operations on the file around
     /// the write (its bound, a rename undecided, an operation whose file
-    /// could not be told).
+    /// could not be told, events the session reported lost).
     pub record_incomplete: u64,
     /// No writer: the session saw no process close the file in the second
     /// before the write's notification, and no delete of it followed.
@@ -3012,6 +3076,9 @@ struct DeferredLookups<'a> {
     /// path around this time: its bound dropped the file's objects, or it
     /// is unsure about the file then (`l7_etw::file_access_forgot`).
     forgot: &'a dyn Fn(&str, u64) -> bool,
+    /// Whether the session may have lost operations around this time
+    /// (`l7_etw::may_have_lost_events_at`).
+    lost_events: &'a dyn Fn(u64) -> bool,
     /// Up to when the session has delivered every operation
     /// (`l7_etw::delivered_through_ms`).
     delivered_through: &'a dyn Fn() -> Option<u64>,
@@ -3376,11 +3443,12 @@ fn infer_remover_of_deleted_file(
     lookups: &DeferredLookups<'_>,
 ) -> Option<Unnamed> {
     // What the refusals before the delete is known say of the event.
-    let undeleted = if (lookups.forgot)(&work.path, work.event_ms) {
-        Some(Unnamed::RecordIncomplete)
-    } else {
-        Some(Unnamed::NoClose)
-    };
+    let undeleted =
+        if (lookups.forgot)(&work.path, work.event_ms) || (lookups.lost_events)(work.event_ms) {
+            Some(Unnamed::RecordIncomplete)
+        } else {
+            Some(Unnamed::NoClose)
+        };
     let unexplained = Some(Unnamed::DeleteNotExplained);
     if work.kind != AttributionKind::Writer {
         return undeleted;
@@ -3536,6 +3604,7 @@ fn process_fim_attribution_work_item(
             holder_is_a_guess: &holder_is_a_guess,
             closer: &closer,
             forgot: &forgot,
+            lost_events: &crate::l7_etw::may_have_lost_events_at,
             delivered_through: &delivered_through,
             process: &process,
             remember: &remember,
@@ -3749,43 +3818,23 @@ fn get_file_size_metadata(path: &Path) -> Option<u64> {
     std::fs::metadata(path).ok().map(|meta| meta.len())
 }
 
-/// Size of a file, queried by name: `None` for a directory or a path that is
-/// gone. `std::fs::metadata` (and `is_file`) open the file on Windows, and the
-/// file monitor sees a file right as its producer writes it; any open handle
-/// makes the producer's replace or its directory's rename fail.
-#[cfg(target_os = "windows")]
-fn file_size_without_opening(path: &Path) -> Option<u64> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::core::PCWSTR;
-    use windows::Win32::Storage::FileSystem::{
-        GetFileAttributesExW, GetFileExInfoStandard, FILE_ATTRIBUTE_DIRECTORY,
-        WIN32_FILE_ATTRIBUTE_DATA,
-    };
-
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let mut data = WIN32_FILE_ATTRIBUTE_DATA::default();
-    unsafe {
-        GetFileAttributesExW(
-            PCWSTR(wide.as_ptr()),
-            GetFileExInfoStandard,
-            &mut data as *mut WIN32_FILE_ATTRIBUTE_DATA as *mut core::ffi::c_void,
-        )
-    }
-    .ok()?;
-    if data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
-        return None;
-    }
-    Some((u64::from(data.nFileSizeHigh) << 32) | u64::from(data.nFileSizeLow))
+/// What a name stands for.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NamedEntry {
+    Directory,
+    /// A file, with its size.
+    File(u64),
+    /// Gone, or its directory entry could not be read.
+    Unread,
 }
 
-/// Whether `path` is a directory, from its directory entry: the file is not
-/// opened (a producer may hold it exclusively, see `file_size_without_opening`).
+/// What `path` stands for, queried by name. `std::fs::metadata` (and
+/// `is_file`) open the file on Windows, and the file monitor sees a file right
+/// as its producer writes it; any open handle makes the producer's replace or
+/// its directory's rename fail.
 #[cfg(target_os = "windows")]
-fn path_is_directory(path: &Path) -> bool {
+fn entry_without_opening(path: &Path) -> NamedEntry {
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
     use windows::Win32::Storage::FileSystem::{
@@ -3807,7 +3856,60 @@ fn path_is_directory(path: &Path) -> bool {
         )
     }
     .is_ok();
-    found && data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0
+    if !found {
+        NamedEntry::Unread
+    } else if data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
+        NamedEntry::Directory
+    } else {
+        NamedEntry::File((u64::from(data.nFileSizeHigh) << 32) | u64::from(data.nFileSizeLow))
+    }
+}
+
+#[cfg(all(test, not(target_os = "windows")))]
+fn entry_without_opening(path: &Path) -> NamedEntry {
+    match std::fs::symlink_metadata(path) {
+        Ok(found) if found.is_dir() => NamedEntry::Directory,
+        Ok(found) => NamedEntry::File(found.len()),
+        Err(_) => NamedEntry::Unread,
+    }
+}
+
+/// The names that stood for a directory at their last event, by
+/// [`crate::fim_events::windows_path_key`] ([`is_a_directory_s_own_modify`]).
+#[cfg(any(target_os = "windows", test))]
+static SEEN_DIRECTORIES: once_cell::sync::Lazy<undeadlock::CustomDashMap<String, ()>> =
+    once_cell::sync::Lazy::new(|| undeadlock::CustomDashMap::new("fim_seen_directories"));
+#[cfg(any(target_os = "windows", test))]
+const SEEN_DIRECTORIES_MAX: usize = 4_096;
+
+/// Whether this is a directory's own modify event: its last-write time moving
+/// because an entry inside it changed (Windows reports one for every child
+/// write), or its attributes set right before it is removed. Not a write, and
+/// no writer to name. The child's own event carries the change and its writer.
+///
+/// `entry` is what the name stands for as the event is handled. A directory
+/// gone by then is known by what the name stood for at its last event, and a
+/// removal, a rename away or a creation in between is an event too: the modify
+/// of a file is never taken for a directory's, whatever its name stood for
+/// before.
+#[cfg(any(target_os = "windows", test))]
+fn is_a_directory_s_own_modify(event_type: FimEventType, path: &str, entry: NamedEntry) -> bool {
+    let modify = event_type == FimEventType::Modify;
+    let key = crate::fim_events::windows_path_key(path);
+    match entry {
+        NamedEntry::Directory => {
+            if SEEN_DIRECTORIES.len() >= SEEN_DIRECTORIES_MAX {
+                SEEN_DIRECTORIES.clear();
+            }
+            SEEN_DIRECTORIES.insert(key, ());
+            modify
+        }
+        NamedEntry::Unread if modify => SEEN_DIRECTORIES.contains_key(&key),
+        NamedEntry::Unread | NamedEntry::File(_) => {
+            SEEN_DIRECTORIES.remove(&key);
+            false
+        }
+    }
 }
 
 /// Whether `path` is a directory (not following a symlink).
@@ -4466,7 +4568,7 @@ fn best_effort_process_attribution(
             let held: Vec<Holder> = holders
                 .iter()
                 .map(|holder| {
-                    let (name, path) = process_details_in(&processes, *holder, None);
+                    let (name, path) = process_details_in(processes.as_ref(), *holder, None);
                     Holder {
                         pid: *holder,
                         name,
@@ -4575,7 +4677,8 @@ const LSOF_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const LSOF_SUSPEND_SECS: u64 = 600;
 
-/// Tier 3: who holds `path` open, by `lsof`, bounded.
+/// Tier 3: who holds `path` open, by `lsof`, bounded. A process that only runs
+/// from the file is passed over ([`writer_among`]).
 ///
 /// `lsof` stats every mount: a dead network mount (a macOS host, 2026-10-16:
 /// a stale SMB Time Machine volume) leaves it in uninterruptible wait for
@@ -4594,14 +4697,12 @@ fn lookup_pid_for_path(path: &Path) -> Option<(u32, Option<String>)> {
     if now < LSOF_SUSPENDED_UNTIL.load(Ordering::Relaxed) {
         return None;
     }
-    let mut lsof = Command::new("lsof");
-    lsof.arg("-n").arg("-w").arg("-Fpc").arg("--").arg(path);
     let suspend = || {
         let at = Utc::now().timestamp().max(0) as u64;
         LSOF_SUSPENDED_UNTIL.store(at + LSOF_SUSPEND_SECS, Ordering::Relaxed);
     };
-    match lsof_holder(&mut lsof, LSOF_DEADLINE, suspend) {
-        Ok(holder) => holder,
+    match writer_by_lsof(path, LSOF_DEADLINE, suspend) {
+        Ok(writer) => writer,
         Err(LsofOverran { .. }) => {
             warn!(
                 "FIM: lsof did not answer within {:?} (a dead network mount?); not run for {} s",
@@ -4612,6 +4713,23 @@ fn lookup_pid_for_path(path: &Path) -> Option<(u32, Option<String>)> {
     }
 }
 
+/// The holder of `path` that may have written it ([`writer_among`]), by one
+/// `lsof` run of at most `deadline`.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn writer_by_lsof(
+    path: &Path,
+    deadline: std::time::Duration,
+    overran: impl FnOnce(),
+) -> Result<Option<(u32, Option<String>)>, LsofOverran> {
+    let mut lsof = Command::new("lsof");
+    lsof.arg("-n").arg("-w").arg("-Fpcf").arg("--").arg(path);
+    let holders = lsof_holders(&mut lsof, deadline, overran)?;
+    Ok(writer_among(holders, |pid| {
+        let image = lookup_process_details(pid, None).1?;
+        Some(std::fs::canonicalize(image).ok()? == std::fs::canonicalize(path).ok()?)
+    }))
+}
+
 /// An `lsof` run that was still going at its deadline (killed and reaped).
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[derive(Debug, PartialEq, Eq)]
@@ -4620,16 +4738,46 @@ struct LsofOverran {
     pid: u32,
 }
 
-/// Run `lsof` (the command, its arguments set) for at most `deadline` and
-/// read the first holder from its `-Fpc` output. `Ok(None)`: it could not
-/// start, failed, or named no holder. `overran` runs the moment the deadline
-/// passes, before the kill and the reap grace.
+/// A process `lsof` lists on a file.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn lsof_holder(
+#[derive(Debug, PartialEq, Eq)]
+struct LsofHolder {
+    pid: u32,
+    command: Option<String>,
+    /// It holds the file as the text of a program (`txt`) and through no
+    /// descriptor.
+    only_as_text: bool,
+}
+
+/// The holder that may have written the file: the first that is not merely
+/// running from it. Starting a program maps its file and writes nothing, and
+/// the writer of a program started at once has often closed it by the time
+/// `lsof` looks, which left the program named as the writer of its own file:
+/// an agent that builds a tool in a temporary folder and runs it read as a
+/// tool that had put itself there (agents lab, macos-15, 2027-01-01).
+/// `runs_from_the_file`: whether the image of a pid is the file; `None` when
+/// that could not be read, which keeps the holder, as before.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn writer_among(
+    holders: Vec<LsofHolder>,
+    runs_from_the_file: impl Fn(u32) -> Option<bool>,
+) -> Option<(u32, Option<String>)> {
+    holders
+        .into_iter()
+        .find(|holder| !(holder.only_as_text && runs_from_the_file(holder.pid) == Some(true)))
+        .map(|holder| (holder.pid, holder.command))
+}
+
+/// Run `lsof` (the command, its arguments set) for at most `deadline` and
+/// read the holders from its `-Fpcf` output. None: it could not start, failed,
+/// or named no holder. `overran` runs the moment the deadline passes, before
+/// the kill and the reap grace.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn lsof_holders(
     lsof: &mut Command,
     deadline: std::time::Duration,
     overran: impl FnOnce(),
-) -> Result<Option<(u32, Option<String>)>, LsofOverran> {
+) -> Result<Vec<LsofHolder>, LsofOverran> {
     use std::io::Read;
     let outcome = crate::child_reap::run_bounded_noting_overrun(
         lsof.stdin(std::process::Stdio::null())
@@ -4641,45 +4789,51 @@ fn lsof_holder(
     let (mut child, status) = match outcome {
         Ok(crate::child_reap::Bounded::Exited(child, status)) => (child, status),
         Ok(crate::child_reap::Bounded::Overran { pid }) => return Err(LsofOverran { pid }),
-        Err(_) => return Ok(None),
+        Err(_) => return Ok(Vec::new()),
     };
     if !status.success() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let mut stdout = String::new();
     let Some(mut pipe) = child.stdout.take() else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
     if pipe.read_to_string(&mut stdout).is_err() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
-    Ok(parse_lsof_pid_and_command(&stdout))
+    Ok(parse_lsof_holders(&stdout))
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn parse_lsof_pid_and_command(output: &str) -> Option<(u32, Option<String>)> {
-    let mut pid = None;
-    let mut command = None;
-
+fn parse_lsof_holders(output: &str) -> Vec<LsofHolder> {
+    let mut holders: Vec<LsofHolder> = Vec::new();
+    let mut descriptors = 0_usize;
     for line in output.lines() {
-        if pid.is_none() {
-            if let Some(rest) = line.strip_prefix('p') {
-                pid = rest.parse::<u32>().ok();
+        if let Some(pid) = line.strip_prefix('p') {
+            descriptors = 0;
+            if let Ok(pid) = pid.parse::<u32>() {
+                holders.push(LsofHolder {
+                    pid,
+                    command: None,
+                    only_as_text: false,
+                });
             }
             continue;
         }
-
-        if command.is_none() {
-            if let Some(rest) = line.strip_prefix('c') {
-                if !rest.is_empty() {
-                    command = Some(rest.to_string());
-                }
-                break;
+        let Some(holder) = holders.last_mut() else {
+            continue;
+        };
+        if let Some(command) = line.strip_prefix('c') {
+            if holder.command.is_none() && !command.is_empty() {
+                holder.command = Some(command.to_string());
             }
+        } else if let Some(descriptor) = line.strip_prefix('f') {
+            let text = descriptor == "txt";
+            holder.only_as_text = text && (descriptors == 0 || holder.only_as_text);
+            descriptors += 1;
         }
     }
-
-    pid.map(|pid| (pid, command))
+    holders
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -4687,38 +4841,63 @@ fn lookup_process_details(
     pid: u32,
     fallback_name: Option<String>,
 ) -> (Option<String>, Option<String>) {
-    process_details_in(&processes_named(&[pid]), pid, fallback_name)
+    process_details_in(processes_named(&[pid]).as_ref(), pid, fallback_name)
 }
 
 /// The names and images of the processes `pids`, read now, and of no other
 /// process. Reading them all opens every process of the host, for each event
-/// on a file somebody holds: 0.27 s and more on a Windows 10 host.
+/// on a file somebody holds: 0.27 s and more on a Windows 10 host. `None`
+/// where sysinfo has no process table.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-fn processes_named(pids: &[u32]) -> System {
+fn processes_named(pids: &[u32]) -> Option<System> {
     let pids: Vec<Pid> = pids.iter().map(|pid| Pid::from_u32(*pid)).collect();
-    let mut system = System::new();
+    let mut system = System::new().ok()?;
     system.refresh_processes_specifics(
         ProcessesToUpdate::Some(&pids),
         true,
         ProcessRefreshKind::nothing()
             .with_exe(UpdateKind::Always)
+            // The program's name on Linux is told with its arguments.
+            .with_cmd(if cfg!(target_os = "linux") {
+                UpdateKind::Always
+            } else {
+                UpdateKind::Never
+            })
             .without_tasks(),
     );
-    system
+    Some(system)
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn process_details_in(
-    system: &System,
+    system: Option<&System>,
     pid: u32,
     fallback_name: Option<String>,
 ) -> (Option<String>, Option<String>) {
-    let process = system.process(Pid::from_u32(pid));
+    let process = system.and_then(|system| system.process(Pid::from_u32(pid)));
     let process_path = process
         .and_then(|process| process.exe())
         .map(|path| path.to_string_lossy().to_string());
+    #[cfg(target_os = "macos")]
+    let process_path = process_path.map(|path| crate::l7_macos::program_path(pid, &path, None));
     let process_name = process
-        .map(|process| process.name().to_string_lossy().to_string())
+        .map(|process| {
+            let name = process.name().to_string_lossy().to_string();
+            #[cfg(target_os = "linux")]
+            let name = {
+                let args: Vec<String> = process
+                    .cmd()
+                    .iter()
+                    .map(|arg| arg.to_string_lossy().to_string())
+                    .collect();
+                crate::process_args::linux_program_name(
+                    &name,
+                    process_path.as_deref().unwrap_or_default(),
+                    &args,
+                )
+            };
+            name
+        })
         .or(fallback_name)
         .or_else(|| {
             process_path.as_ref().and_then(|path| {
@@ -5356,9 +5535,23 @@ fn ci_watch_paths() -> Vec<PathBuf> {
                 paths.push(p);
             }
         }
+        add_agent_roots(&mut paths, &home);
     }
 
     paths
+}
+
+/// The agents' own configuration under `home`
+/// (`sensitive-paths-db.json::watch_roots_ci`), beside a CI job's workspace:
+/// what an agent's hooks, servers and permissions are changed in lies there,
+/// not in the checkout. A directory made after the monitor started is watched
+/// from its next start, as a desktop's roots are.
+fn add_agent_roots(paths: &mut Vec<PathBuf>, home: &Path) {
+    for root in crate::sensitive_paths::ci_agent_watch_paths_for_home(home) {
+        if !paths.contains(&root) {
+            paths.push(root);
+        }
+    }
 }
 
 /// The default roots for `home`, by who chose what they keep
@@ -5692,6 +5885,22 @@ time.sleep(60)
     fn test_default_ci_paths_not_empty() {
         let paths = default_watch_paths(FimMode::CI);
         assert!(!paths.is_empty(), "CI watch paths should not be empty");
+    }
+
+    /// A CI monitor covers the agents' configuration in the home, each
+    /// directory once and only when it is there.
+    #[test]
+    fn test_ci_paths_cover_the_agents_configuration() {
+        let home = tempfile::tempdir().unwrap();
+        let mut paths = vec![PathBuf::from("/builds/project")];
+        add_agent_roots(&mut paths, home.path());
+        assert_eq!(paths.len(), 1, "nothing to watch in an empty home");
+        let claude = home.path().join(".claude");
+        std::fs::create_dir(&claude).unwrap();
+        std::fs::create_dir(home.path().join(".aws")).unwrap();
+        add_agent_roots(&mut paths, home.path());
+        add_agent_roots(&mut paths, home.path());
+        assert_eq!(paths, [PathBuf::from("/builds/project"), claude]);
     }
 
     #[test]
@@ -6097,6 +6306,100 @@ time.sleep(60)
             1,
             "the directory's creation"
         );
+    }
+
+    /// The modify event a directory's removal raises is handled when the
+    /// directory is gone: it is the directory's own all the same. A file
+    /// rewritten and then removed is still reported, also under a name that
+    /// stood for a directory before, and so is a name never seen.
+    #[test]
+    fn a_directory_s_last_modify_is_its_own_and_a_removed_file_s_is_not() {
+        use FimEventType::{Create, Delete, Modify, Rename};
+
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let own = |event_type: FimEventType, path: &Path| {
+            is_a_directory_s_own_modify(
+                event_type,
+                &path.to_string_lossy(),
+                entry_without_opening(path),
+            )
+        };
+
+        // Created, its entries changed, removed.
+        let staging = temp.path().join("staging");
+        fs::create_dir(&staging).expect("mkdir");
+        assert!(!own(Create, &staging), "the creation is reported");
+        assert!(own(Modify, &staging), "an entry inside changed");
+        fs::remove_dir(&staging).expect("rmdir");
+        assert!(own(Modify, &staging), "raised by the removal");
+        assert!(!own(Delete, &staging), "the removal is reported");
+
+        // A file under that name afterwards, handled when it is gone too.
+        assert!(!own(Create, &staging));
+        assert!(!own(Modify, &staging), "a file's write");
+
+        // The creation handled when the directory is gone, or never seen.
+        let unseen = temp.path().join("unseen");
+        assert!(!own(Modify, &unseen), "nothing says it was a directory");
+
+        // A file rewritten, then removed.
+        let file = temp.path().join("file.exe");
+        fs::write(&file, "first").expect("write");
+        assert!(!own(Create, &file));
+        fs::write(&file, "second").expect("rewrite");
+        assert!(!own(Modify, &file), "a file's write");
+        fs::remove_file(&file).expect("remove");
+        assert!(!own(Modify, &file), "a write of a file gone since");
+
+        // A directory of before the watch is known from its first modify, and
+        // a file put in its place is a file.
+        let replaced = temp.path().join("replaced");
+        fs::create_dir(&replaced).expect("mkdir");
+        assert!(own(Modify, &replaced));
+        fs::remove_dir(&replaced).expect("rmdir");
+        fs::write(&replaced, "a file").expect("write");
+        assert!(!own(Modify, &replaced), "a file's write");
+        fs::remove_file(&replaced).expect("remove");
+        assert!(!own(Modify, &replaced), "a write of a file gone since");
+
+        // Renamed away: the name stands for nothing.
+        let renamed = temp.path().join("renamed");
+        fs::create_dir(&renamed).expect("mkdir");
+        assert!(!own(Create, &renamed));
+        fs::rename(&renamed, temp.path().join("elsewhere")).expect("rename");
+        assert!(!own(Rename, &renamed), "the rename is reported");
+        assert!(!own(Modify, &renamed));
+    }
+
+    /// The same through the translation: what the monitor stores of a file
+    /// rewritten and then removed, and of a directory removed.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_translate_notify_event_of_a_directory_and_a_file_gone_since() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let explicit_roots = vec![temp.path().to_string_lossy().replace('\\', "/")];
+        let stored = |kind: EventKind, path: &Path| {
+            let event = Event {
+                kind,
+                paths: vec![path.to_path_buf()],
+                attrs: Default::default(),
+            };
+            translate_notify_event(&event, FIM_HASH_SIZE_THRESHOLD, &explicit_roots, None)
+                .unwrap_or_default()
+                .len()
+        };
+        let create = || EventKind::Create(notify::event::CreateKind::Any);
+        let modify = || EventKind::Modify(notify::event::ModifyKind::Any);
+        let dir = temp.path().join("staging");
+        fs::create_dir(&dir).expect("mkdir");
+        assert_eq!(stored(create(), &dir), 1);
+        fs::remove_dir(&dir).expect("rmdir");
+        assert_eq!(stored(modify(), &dir), 0, "the directory's own");
+        let file = temp.path().join("file.exe");
+        fs::write(&file, "first").expect("write");
+        assert_eq!(stored(create(), &file), 1);
+        fs::remove_file(&file).expect("remove");
+        assert_eq!(stored(modify(), &file), 1, "the file's write");
     }
 
     #[test]
@@ -6621,6 +6924,8 @@ time.sleep(60)
         asked_at: std::cell::RefCell<Vec<u64>>,
         remembered: std::cell::RefCell<Vec<Option<String>>>,
         forgotten: std::cell::Cell<usize>,
+        /// The session reported a loss around the event.
+        lost_events: std::cell::Cell<bool>,
     }
 
     /// The key the injected access record keeps the store under.
@@ -6640,6 +6945,7 @@ time.sleep(60)
                 asked_at: std::cell::RefCell::new(Vec::new()),
                 remembered: std::cell::RefCell::new(Vec::new()),
                 forgotten: std::cell::Cell::new(0),
+                lost_events: std::cell::Cell::new(false),
             }
         }
 
@@ -6760,6 +7066,7 @@ time.sleep(60)
                     holder_is_a_guess: &holder_is_a_guess,
                     closer: &closer,
                     forgot: &forgot,
+                    lost_events: &|_| self.lost_events.get(),
                     delivered_through: &delivered_through,
                     process: &process,
                     remember: &remember,
@@ -7380,19 +7687,23 @@ time.sleep(60)
     #[test]
     fn only_the_processes_asked_about_are_read() {
         let pid = std::process::id();
-        let read = processes_named(&[pid]);
+        let read = processes_named(&[pid]).expect("a process table");
         assert_eq!(read.processes().len(), 1);
-        let (name, path) = process_details_in(&read, pid, None);
-        let mut all = System::new();
+        let (name, path) = process_details_in(Some(&read), pid, None);
+        let mut all = System::new().expect("a process table");
         all.refresh_processes_specifics(
             ProcessesToUpdate::All,
             true,
             ProcessRefreshKind::everything().without_cpu(),
         );
         assert!(all.processes().len() > 1);
-        assert_eq!((name, path.clone()), process_details_in(&all, pid, None));
+        assert_eq!(
+            (name, path.clone()),
+            process_details_in(Some(&all), pid, None)
+        );
         assert!(path.is_some());
-        assert!(processes_named(&[]).processes().is_empty());
+        let none = processes_named(&[]).expect("a process table");
+        assert!(none.processes().is_empty());
     }
 
     /// A sensitive write the lookups leave without a writer says what the
@@ -7444,6 +7755,13 @@ time.sleep(60)
             })),
             Some(Unnamed::NoClose)
         );
+        // "Nobody closed it" is said only of a session that lost nothing.
+        let lossy = Compaction::with(Shape {
+            then: FimEventType::Rename,
+            ..Shape::default()
+        });
+        lossy.injected.lost_events.set(true);
+        assert_eq!(why(lossy), Some(Unnamed::RecordIncomplete));
         assert_eq!(
             why(Compaction::shaped(Shape::default(), |file, deleted_ms| {
                 let handled_ms = deleted_ms + Shape::default().lag_ms;
@@ -9887,7 +10205,7 @@ time.sleep(60)
         let started = std::time::Instant::now();
         // The pid comes back with the overrun: no handshake with the child,
         // which under load may not have run a line before its deadline.
-        let pid = match lsof_holder(&mut stuck, std::time::Duration::from_millis(300), || {
+        let pid = match lsof_holders(&mut stuck, std::time::Duration::from_millis(300), || {
             noted = true
         }) {
             Err(LsofOverran { pid }) => pid,
@@ -9907,26 +10225,139 @@ time.sleep(60)
         answers.arg("-c").arg("printf 'p4242\\nccursor\\nf4\\n'");
         let not_overrun = || panic!("an lsof that answered was noted as overrun");
         assert_eq!(
-            lsof_holder(
+            lsof_holders(
                 &mut answers,
                 std::time::Duration::from_secs(10),
                 not_overrun
             ),
-            Ok(Some((4242, Some("cursor".to_string()))))
+            Ok(vec![holds(4242, "cursor", false)])
         );
         let mut fails = Command::new("sh");
         fails.arg("-c").arg("printf 'p4242\\n'; exit 1");
         assert_eq!(
-            lsof_holder(&mut fails, std::time::Duration::from_secs(10), not_overrun),
-            Ok(None)
+            lsof_holders(&mut fails, std::time::Duration::from_secs(10), not_overrun),
+            Ok(Vec::new())
         );
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn holds(pid: u32, command: &str, only_as_text: bool) -> LsofHolder {
+        LsofHolder {
+            pid,
+            command: Some(command.to_string()),
+            only_as_text,
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
-    fn test_parse_lsof_pid_and_command_extracts_first_process() {
-        let parsed = parse_lsof_pid_and_command("p4242\nccursor\nf4\n");
-        assert_eq!(parsed, Some((4242, Some("cursor".to_string()))));
+    fn lsof_holders_are_read_with_how_they_hold_the_file() {
+        assert_eq!(
+            parse_lsof_holders("p4242\nccursor\nf4\n"),
+            vec![holds(4242, "cursor", false)]
+        );
+        assert_eq!(
+            parse_lsof_holders("p11\nctool\nftxt\np12\ncld\nf3\np13\nctool\nftxt\nf5\n"),
+            vec![
+                holds(11, "tool", true),
+                holds(12, "ld", false),
+                holds(13, "tool", false),
+            ]
+        );
+        assert_eq!(parse_lsof_holders(""), Vec::new());
+    }
+
+    /// Who runs from a file is not named as its writer; who holds it through
+    /// a descriptor is, the program itself included, and so is a program that
+    /// maps a file it does not run from (a library).
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_program_running_from_the_file_did_not_write_it() {
+        let tool = || holds(11, "tool", true);
+        let runs_it = |pid: u32| Some(pid == 11);
+        assert_eq!(writer_among(vec![tool()], runs_it), None);
+        assert_eq!(
+            writer_among(vec![tool(), holds(12, "ld", false)], runs_it),
+            Some((12, Some("ld".to_string())))
+        );
+        assert_eq!(
+            writer_among(vec![holds(11, "tool", false)], runs_it),
+            Some((11, Some("tool".to_string())))
+        );
+        assert_eq!(
+            writer_among(vec![holds(14, "app", true)], runs_it),
+            Some((14, Some("app".to_string())))
+        );
+        assert_eq!(
+            writer_among(vec![tool()], |_| None),
+            Some((11, Some("tool".to_string())))
+        );
+    }
+
+    /// The program of the test below: does nothing unless it is asked to stay.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn stays_when_asked() {
+        if std::env::var_os("FIM_TEST_STAYS").is_some() {
+            println!("staying");
+            std::thread::sleep(std::time::Duration::from_secs(120));
+        }
+    }
+
+    /// The same with a real program: started from a file that was just copied,
+    /// it is not its writer, and a process that holds the file open is found
+    /// beside it. Needs `lsof`, as the lookup does.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_program_started_from_a_new_file_is_not_its_writer() {
+        if Command::new("lsof").arg("-v").output().is_err() {
+            eprintln!("no lsof here: not tested");
+            return;
+        }
+        let named = |path: &Path| {
+            writer_by_lsof(path, std::time::Duration::from_secs(20), || {})
+                .expect("lsof answers")
+                .map(|(pid, _)| pid)
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        // A copy of this program: macOS ends a copy of one of its own.
+        let tool = dir.path().join("sitecheck");
+        std::fs::copy(std::env::current_exe().expect("image"), &tool).expect("copy");
+        let mut running = Command::new(&tool)
+            .args(["--exact", "fim::tests::stays_when_asked", "--nocapture"])
+            .env("FIM_TEST_STAYS", "1")
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("start");
+        let mut told = std::io::BufReader::new(running.stdout.take().expect("stdout"));
+        let mut line = String::new();
+        while !line.contains("staying") {
+            line.clear();
+            let read = std::io::BufRead::read_line(&mut told, &mut line).expect("read");
+            assert_ne!(read, 0, "the copied program ended");
+        }
+        let writer = named(&tool);
+        let still_runs = running.try_wait().expect("state").is_none();
+        let mut holding = Command::new("sh")
+            .arg("-c")
+            .arg("exec 3<\"$1\"; echo held; exec sleep 60")
+            .arg("sh")
+            .arg(&tool)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("start");
+        let mut said = [0_u8; 5];
+        std::io::Read::read_exact(holding.stdout.as_mut().expect("stdout"), &mut said)
+            .expect("held");
+        let holder = named(&tool);
+        let held_by = holding.id();
+        for child in [&mut running, &mut holding] {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        assert!(still_runs, "the copied program did not run");
+        assert_eq!(writer, None);
+        assert_eq!(holder, Some(held_by));
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -10252,17 +10683,9 @@ mod layout_hash_tests {
     /// `image`, both hashed as they are.
     fn count_of(copy: &[u8], image: &[u8], limit: u64) -> Option<u64> {
         let dir = tempfile::tempdir().expect("temp dir");
-        let (copy_path, image_path) = (dir.path().join("copy.exe"), dir.path().join("image.exe"));
-        fs::write(&copy_path, copy).expect("copy");
+        let image_path = dir.path().join("image.exe");
         fs::write(&image_path, image).expect("image");
-        engine_copy_rewritten_bytes(
-            &copy_path,
-            &hash_of(copy),
-            &image_path,
-            &hash_of(image),
-            1 << 30,
-            limit,
-        )
+        engine_copy_rewritten_bytes(&hash_of(copy), &image_path, &hash_of(image), 1 << 30, limit)
     }
 
     /// The engine copy a bundle makes of itself has a count: the bytes Burn
@@ -10415,25 +10838,14 @@ mod layout_hash_tests {
     #[test]
     fn a_count_is_of_the_two_hashed_contents() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let (copy_path, image_path) = (dir.path().join("copy.exe"), dir.path().join("image.exe"));
+        let image_path = dir.path().join("image.exe");
         let Bundle { image, engine, .. } = signed_bundle();
         let expected = Some(signed_bundle().rewritten());
-        let write = |copy: &[u8], image: &[u8]| {
-            fs::write(&copy_path, copy).expect("copy");
-            fs::write(&image_path, image).expect("image");
-        };
         let count = |copy_hash: &str, image_hash: &str, max_bytes: u64| {
-            engine_copy_rewritten_bytes(
-                &copy_path,
-                copy_hash,
-                &image_path,
-                image_hash,
-                max_bytes,
-                24,
-            )
+            engine_copy_rewritten_bytes(copy_hash, &image_path, image_hash, max_bytes, 24)
         };
         let (engine_hash, image_hash) = (hash_of(&engine), hash_of(&image));
-        write(&engine, &image);
+        fs::write(&image_path, &image).expect("image");
         assert_eq!(
             count(&engine_hash, &image_hash, image.len() as u64),
             expected
@@ -10448,34 +10860,29 @@ mod layout_hash_tests {
         assert_eq!(count(&engine_hash, &hash_of(b"another"), 1 << 30), None);
         // The image replaced since it was hashed by one with the same engine.
         let replaced = [image.as_slice(), b"another container"].concat();
-        write(&engine, &replaced);
+        fs::write(&image_path, &replaced).expect("image");
         assert_eq!(count(&engine_hash, &image_hash, 1 << 30), None);
         assert_eq!(count(&engine_hash, &hash_of(&replaced), 1 << 30), expected);
-        // Either file gone.
-        write(&engine, &image);
-        fs::remove_file(&copy_path).expect("remove");
-        assert_eq!(count(&engine_hash, &image_hash, 1 << 30), None);
-        write(&engine, &image);
+        // The image gone.
+        fs::write(&image_path, &image).expect("image");
         fs::remove_file(&image_path).expect("remove");
         assert_eq!(count(&engine_hash, &image_hash, 1 << 30), None);
     }
 
-    /// A comparison that gave no count (a file gone, or rewritten since it
+    /// A comparison that gave no count (the image gone, or rewritten since it
     /// was hashed) is not kept as an answer: the next event of the same two
     /// contents compares them, and one that gave a count serves for `recent`,
-    /// also once the files are gone.
+    /// also once the image is gone.
     #[test]
     fn a_comparison_without_a_count_is_not_remembered() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let (copy_path, image_path) = (dir.path().join("copy.exe"), dir.path().join("image.exe"));
+        let image_path = dir.path().join("image.exe");
         let bundle = signed_bundle();
         let expected = Some(bundle.rewritten());
-        fs::write(&image_path, &bundle.image).expect("image");
         let recent = Duration::from_secs(10);
         let start = Instant::now();
         let compare = |at: Instant, limit: u64| {
             engine_copy_comparison(
-                &copy_path,
                 &hash_of(&bundle.engine),
                 &image_path.to_string_lossy(),
                 &hash_of(&bundle.image),
@@ -10485,17 +10892,16 @@ mod layout_hash_tests {
                 recent,
             )
         };
-        assert_eq!(compare(start, 24), None, "the copy is not there");
-        fs::write(&copy_path, b"a payload").expect("copy");
+        assert_eq!(compare(start, 24), None, "the image is not there");
+        fs::write(&image_path, b"a payload").expect("image");
         assert_eq!(
             compare(start, 24),
             None,
             "another content than the hashed one"
         );
-        fs::write(&copy_path, &bundle.engine).expect("copy");
+        fs::write(&image_path, &bundle.image).expect("image");
         assert_eq!(compare(start, 24), expected);
         assert_eq!(compare(start, 1), None, "the bound holds for a kept count");
-        fs::remove_file(&copy_path).expect("remove");
         fs::remove_file(&image_path).expect("remove");
         assert_eq!(compare(start + Duration::from_secs(9), 24), expected);
         assert_eq!(compare(start + Duration::from_secs(11), 24), None);
@@ -10511,20 +10917,15 @@ mod layout_hash_tests {
         let bundle_one = signed_bundle();
         let bundle_two = bundle(true, Signed::EngineThenBundle);
         let image = dir.path().join("bundle.exe");
-        let genuine = dir.path().join("genuine.exe");
-        let changed = dir.path().join("changed.exe");
         let mut changed_bytes = bundle_one.engine.clone();
         let middle = changed_bytes.len() / 2;
         changed_bytes[middle] ^= 1;
         fs::write(&image, &bundle_one.image).expect("image");
-        fs::write(&genuine, &bundle_one.engine).expect("copy");
-        fs::write(&changed, &changed_bytes).expect("changed copy");
         let (hash_one, hash_two) = (hash_of(&bundle_one.image), hash_of(&bundle_two.image));
         assert_ne!(hash_one, hash_two);
         let now = Instant::now();
-        let compare = |copy: &Path, copy_hash: &str, image_hash: &str| {
+        let compare = |copy_hash: &str, image_hash: &str| {
             engine_copy_comparison(
-                copy,
                 copy_hash,
                 &image.to_string_lossy(),
                 image_hash,
@@ -10536,12 +10937,12 @@ mod layout_hash_tests {
         };
         let engine_hash = hash_of(&bundle_one.engine);
         assert_eq!(
-            compare(&genuine, &engine_hash, &hash_one),
+            compare(&engine_hash, &hash_one),
             Some(bundle_one.rewritten())
         );
-        assert_eq!(compare(&changed, &hash_of(&changed_bytes), &hash_one), None);
+        assert_eq!(compare(&hash_of(&changed_bytes), &hash_one), None);
         fs::write(&image, &bundle_two.image).expect("other image");
-        assert_eq!(compare(&genuine, &engine_hash, &hash_two), None);
+        assert_eq!(compare(&engine_hash, &hash_two), None);
     }
 
     /// An image rewritten in place while it is read: a copy that holds one
@@ -10554,7 +10955,7 @@ mod layout_hash_tests {
 
         let bundle = signed_bundle();
         let dir = tempfile::tempdir().expect("temp dir");
-        let (copy_path, image_path) = (dir.path().join("copy.exe"), dir.path().join("image.exe"));
+        let image_path = dir.path().join("image.exe");
         // Two images that differ only in the checksum the Burn header keeps.
         // The copy has the first one's checksum put back, and the event says
         // the image was the second one.
@@ -10562,7 +10963,6 @@ mod layout_hash_tests {
         let mut other_image = bundle.image.clone();
         other_image[kept_checksum_at..kept_checksum_at + 4]
             .copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
-        fs::write(&copy_path, &bundle.engine).expect("copy");
         fs::write(&image_path, &bundle.image).expect("image");
         let (copy_hash, other_hash) = (hash_of(&bundle.engine), hash_of(&other_image));
 
@@ -10591,15 +10991,8 @@ mod layout_hash_tests {
             });
             let accepted = (0..READS_DURING_THE_REWRITE)
                 .filter(|_| {
-                    engine_copy_rewritten_bytes(
-                        &copy_path,
-                        &copy_hash,
-                        &image_path,
-                        &other_hash,
-                        1 << 30,
-                        24,
-                    )
-                    .is_some()
+                    engine_copy_rewritten_bytes(&copy_hash, &image_path, &other_hash, 1 << 30, 24)
+                        .is_some()
                 })
                 .count();
             stop.store(true, Ordering::SeqCst);
@@ -10992,6 +11385,166 @@ mod layout_hash_tests {
             assert_eq!(measurement.pending_until, None, "{what}");
             // Both files measured at the first look: over from then on.
             assert_eq!(after_the_first_look.into_inner(), Some((hash, measurement)));
+        }
+    }
+
+    /// A bundle that only writes a layout (`/layout`) or ends early removes
+    /// its engine copy about a second after it wrote it. The first events of
+    /// the copy are handled while it is being written, with the size it had
+    /// then: each is measured before the copy goes, as the last one is. A
+    /// copy still growing is not hashed.
+    #[test]
+    fn an_engine_copy_removed_within_a_second_is_measured_for_each_of_its_events() {
+        let scope = burn_scope(1 << 20);
+        let whole = bundle(false, Signed::EngineThenBundle).engine.len() as u64;
+        // The size at the event, and until when the copy grows.
+        for (size, written_until) in [
+            (0, Duration::ZERO),
+            (4_096, Duration::ZERO),
+            (whole, Duration::ZERO),
+            (0, Duration::from_millis(400)),
+        ] {
+            let what = format!("{size} bytes, written for {written_until:?}");
+            let layout = bundle_layout_on_disk(Signed::EngineThenBundle);
+            let engine = &layout.bundle.engine;
+            let store = FimEventStore::new();
+            let mut event = create_event(&layout.clean_room);
+            event.size = Some(size);
+            event.process_path = Some(layout.image.to_string_lossy().to_string());
+            let handled_at = Instant::now();
+            let (uid, work) = handled(&store, event, &scope, handled_at);
+            run_looks(&store, work, handled_at, |since| {
+                if since >= Duration::from_secs(1) {
+                    let _ = fs::remove_file(&layout.clean_room);
+                } else if since < written_until {
+                    fs::write(&layout.clean_room, &engine[..engine.len() / 2]).expect("half of it");
+                } else {
+                    fs::write(&layout.clean_room, engine).expect("the copy");
+                }
+            });
+            let (hash, measurement) = measurement_of(&store, &uid);
+            assert_eq!(hash, Some(hash_of(engine)), "{what}");
+            assert_eq!(
+                measurement.writer_image_prefix_patched_bytes,
+                Some(layout.bundle.rewritten()),
+                "{what}"
+            );
+            assert_eq!(measurement.pending_until, None, "{what}");
+        }
+    }
+
+    /// The kernel session names a write's writer up to seconds after the
+    /// write, and a bundle with little to do has removed its engine copy by
+    /// then. The copy's content was hashed while it was there and the image
+    /// gives the copy it makes, so the two are compared all the same. A copy
+    /// with one byte changed, and the same copy written by another program,
+    /// have no count, as when the copy is still there.
+    #[test]
+    fn a_writer_named_once_the_copy_is_gone_is_still_compared() {
+        let scope = burn_scope(1 << 20);
+        let named_at = Duration::from_millis(FIM_ATTRIBUTION_RETRY_DELAYS_MS[0]);
+        let removed_at = Duration::from_millis(900);
+        assert!(removed_at < named_at);
+        for (what, changed, by_the_bundle, counted) in [
+            ("the engine copy", false, true, true),
+            ("one byte of it changed", true, true, false),
+            ("written by another program", false, false, false),
+        ] {
+            let layout = bundle_layout_on_disk(Signed::EngineThenBundle);
+            let mut content = layout.bundle.engine.clone();
+            if changed {
+                let middle = content.len() / 2;
+                content[middle] ^= 1;
+                fs::write(&layout.clean_room, &content).expect("the changed copy");
+            }
+            let writer = if by_the_bundle {
+                layout.image.clone()
+            } else {
+                let other = layout.image.with_file_name("other.exe");
+                fs::write(&other, vec![7u8; 300_000]).expect("another program");
+                other
+            };
+            let store = FimEventStore::new();
+            let mut event = create_event(&layout.clean_room);
+            event.size = Some(content.len() as u64);
+            let handled_at = Instant::now();
+            let (uid, work) = handled(&store, event, &scope, handled_at);
+            let (mut named, mut removed) = (false, false);
+            run_looks(&store, work, handled_at, |since| {
+                if !removed && since >= removed_at {
+                    fs::remove_file(&layout.clean_room).expect("remove the copy");
+                    removed = true;
+                }
+                if !named && since >= named_at {
+                    store.update_process_attribution(
+                        &uid,
+                        Some("bundle.exe".to_string()),
+                        Some(writer.to_string_lossy().to_string()),
+                        Some(4242),
+                        false,
+                    );
+                    named = true;
+                }
+            });
+            let (hash, measurement) = measurement_of(&store, &uid);
+            assert_eq!(hash, Some(hash_of(&content)), "{what}");
+            assert_eq!(
+                measurement.writer_image_hash,
+                Some(hash_of(&fs::read(&writer).expect("the writer's image"))),
+                "{what}"
+            );
+            assert_eq!(
+                measurement.writer_image_prefix_patched_bytes,
+                counted.then(|| layout.bundle.rewritten()),
+                "{what}"
+            );
+            assert_eq!(measurement.pending_until, None, "{what}");
+        }
+    }
+
+    /// A copy removed between the looks of two of its events: the event
+    /// looked at later takes the content read for the other, when that read
+    /// is from after it was handled. A read from before says nothing of what
+    /// the event wrote: unmeasured.
+    #[test]
+    fn a_copy_gone_at_an_event_s_look_is_known_by_a_read_since_that_event() {
+        let scope = burn_scope(1 << 20);
+        for (later_by, known) in [
+            (Duration::from_millis(10), true),
+            (Duration::from_millis(400), false),
+        ] {
+            let what = format!("handled {later_by:?} later");
+            let layout = bundle_layout_on_disk(Signed::EngineThenBundle);
+            let engine = &layout.bundle.engine;
+            let store = FimEventStore::new();
+            let event_of_size = |size: u64| {
+                let mut event = create_event(&layout.clean_room);
+                event.event_type = FimEventType::Modify;
+                event.uid = format!("{}-{size}", event.uid);
+                event.size = Some(size);
+                event.process_path = Some(layout.image.to_string_lossy().to_string());
+                event
+            };
+            let first_at = Instant::now();
+            let (first, first_work) =
+                handled(&store, event_of_size(engine.len() as u64), &scope, first_at);
+            // Read at its first look, then the copy goes.
+            let read_at = first_work.ready_at;
+            process_fim_layout_hash_work_item(&store, first_work, read_at);
+            assert_eq!(measurement_of(&store, &first).0, Some(hash_of(engine)));
+
+            let second_at = first_at + later_by;
+            let (second, second_work) = handled(&store, event_of_size(4_096), &scope, second_at);
+            fs::remove_file(&layout.clean_room).expect("remove the copy");
+            run_looks(&store, second_work, second_at, |_| {});
+            let (hash, measurement) = measurement_of(&store, &second);
+            assert_eq!(hash, known.then(|| hash_of(engine)), "{what}");
+            assert_eq!(
+                measurement.writer_image_prefix_patched_bytes,
+                known.then(|| layout.bundle.rewritten()),
+                "{what}"
+            );
+            assert_eq!(measurement.pending_until, None, "{what}");
         }
     }
 

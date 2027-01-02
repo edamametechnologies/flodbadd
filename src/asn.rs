@@ -193,14 +193,39 @@ pub async fn get_ipv6_asn(ipv6: &Ipv6Addr) -> Option<Record> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::asn_db::network_name;
     use serial_test::serial;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    /// The networks the published lists name still carry that name in the
+    /// embedded table: a table that renames them is adopted with a change of
+    /// the lists, not as a refresh (`update-asn.sh` keeps the current one).
+    #[tokio::test]
+    #[serial]
+    async fn the_embedded_table_names_the_networks_the_published_lists_name() {
+        ASN_CACHE.clear();
+        for (ip, number, name) in [
+            ("1.1.1.1", 13335, "CLOUDFLARENET"),
+            ("8.8.8.8", 15169, "GOOGLE"),
+            ("52.216.0.1", 16509, "AMAZON-02"),
+            ("20.60.0.1", 8075, "MICROSOFT-CORP-MSN-AS-BLOCK"),
+            ("140.82.121.4", 36459, "GITHUB"),
+            ("151.101.1.1", 54113, "FASTLY"),
+            ("17.253.144.10", 714, "APPLE-ENGINEERING"),
+        ] {
+            let record = get_ipv4_asn(&ip.parse().unwrap())
+                .await
+                .unwrap_or_else(|| panic!("{ip} has no network"));
+            assert_eq!(record.as_number, number, "{ip}");
+            assert_eq!(network_name(&record.owner), name, "{ip}");
+        }
+    }
 
     #[tokio::test]
     #[serial]
     async fn test_get_ipv4_asn() {
         // Use a known good IPv4 address (non local):
-        // 217.147.96.0	217.147.111.255	174	US	COGENT-174
+        // 217.147.96.0	217.147.111.255	174	US	COGENT-174 - Cogent Communications, LLC
         ASN_CACHE.clear();
 
         let ipv4 = Ipv4Addr::new(217, 147, 96, 0);
@@ -209,7 +234,7 @@ mod tests {
         let asn = asn.unwrap();
         assert_eq!(asn.as_number, 174);
         assert_eq!(asn.country, "US");
-        assert_eq!(asn.owner, "COGENT-174");
+        assert_eq!(asn.owner, "COGENT-174 - Cogent Communications, LLC");
     }
 
     #[tokio::test]
@@ -217,7 +242,7 @@ mod tests {
     async fn test_get_ipv6_asn() {
         // Use a known good IPv6 address (non local):
         // 2001:200::
-        // 2001:200:5ff:ffff:ffff:ffff:ffff:ffff	2500	JP	WIDE-BB WIDE Project
+        // 2001:200:5ff:ffff:ffff:ffff:ffff:ffff	2500	JP	WIDE-BB - WIDE Project
         ASN_CACHE.clear();
 
         let ipv6 = Ipv6Addr::new(0x2001, 0x200, 0, 0, 0, 0, 0, 1);
@@ -226,7 +251,7 @@ mod tests {
         let asn = asn.unwrap();
         assert_eq!(asn.as_number, 2500);
         assert_eq!(asn.country, "JP");
-        assert_eq!(asn.owner, "WIDE-BB WIDE Project");
+        assert_eq!(asn.owner, "WIDE-BB - WIDE Project");
     }
 
     #[tokio::test]
@@ -303,7 +328,7 @@ mod tests {
         let asn = asn.unwrap();
         assert_eq!(asn.as_number, 33191);
         assert_eq!(asn.country, "US");
-        assert_eq!(asn.owner, "NOTION");
+        assert_eq!(asn.owner, "NOTION-WEB - Notion Labs, Inc.");
     }
 
     /// A NAT64 address (an iPhone hotspot's 64:ff9b::/96) has the ASN of the
@@ -319,7 +344,7 @@ mod tests {
             .await
             .expect("the embedded IPv4 address's ASN");
         assert_eq!(asn.as_number, 174);
-        assert_eq!(asn.owner, "COGENT-174");
+        assert_eq!(asn.owner, "COGENT-174 - Cogent Communications, LLC");
         // 64:ff9b::208.103.161.1 -> NOTION
         let nat64: Ipv6Addr = "64:ff9b::d067:a101".parse().unwrap();
         assert_eq!(get_ipv6_asn(&nat64).await.map(|r| r.as_number), Some(33191));

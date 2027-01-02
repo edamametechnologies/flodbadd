@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use tracing::{debug, info, warn};
-use undeadlock::{CustomMutex, CustomMutexExt};
+use undeadlock::CustomDashMap;
 
 /// Pairs of records whose merge was refused for conflicting characteristics,
 /// by [`DeviceInfo::merge_identity`]. The lists are deduplicated on every
@@ -23,8 +23,8 @@ use undeadlock::{CustomMutex, CustomMutexExt};
 /// stays in the lists: until 2.3.2 each pass evaluated the conflict again
 /// and logged both records whole (~116 MB of log a day on one host). A
 /// known pair skips the check; the refusal is logged once, at debug.
-static REFUSED_MERGES: Lazy<CustomMutex<HashSet<(u64, u64)>>> =
-    Lazy::new(|| CustomMutex::new(HashSet::new()));
+static REFUSED_MERGES: Lazy<CustomDashMap<(u64, u64), ()>> =
+    Lazy::new(|| CustomDashMap::new("Refused device merges"));
 
 /// Memo bound; a full memo starts over (the next pass re-evaluates once).
 const REFUSED_MERGES_MAX: usize = 4_096;
@@ -1150,25 +1150,24 @@ impl DeviceInfo {
         }
     }
 
-    /// Whether the pair's merge was refused on an earlier pass. A contended
-    /// memo reads as unknown: the check simply runs again.
+    /// Whether the pair's merge was refused on an earlier pass, also while
+    /// another pass uses the memo: a memo that read as empty while it was in
+    /// use forgot the refusal and logged the pair again.
     fn is_refused_merge(key: (u64, u64)) -> bool {
-        REFUSED_MERGES
-            .try_with(|memo| memo.contains(&key))
-            .unwrap_or(false)
+        REFUSED_MERGES.contains_key(&key)
     }
 
     /// Record a refused pair; `true` the first time it is seen (the caller
     /// logs it then and never again).
     fn note_refused_merge(key: (u64, u64)) -> bool {
-        REFUSED_MERGES
-            .try_with(|memo| {
-                if memo.len() >= REFUSED_MERGES_MAX {
-                    memo.clear();
-                }
-                memo.insert(key)
-            })
-            .unwrap_or(true)
+        if REFUSED_MERGES.contains_key(&key) {
+            return false;
+        }
+        if REFUSED_MERGES.len() >= REFUSED_MERGES_MAX {
+            REFUSED_MERGES.clear();
+        }
+        REFUSED_MERGES.insert(key, ());
+        true
     }
 
     /// `ip (hostname, mac)` for a one-line log.
@@ -6981,6 +6980,28 @@ mod ipv6_merge_bounds_tests {
         let mut again = vec![a.clone(), b.clone()];
         DeviceInfo::dedup_vec(&mut again);
         assert_eq!(again.len(), 2);
+
+        // Known while other passes use the memo too.
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let forgotten = std::thread::scope(|scope| {
+            for worker in 0..4u64 {
+                let done = &done;
+                scope.spawn(move || {
+                    let mut n = 0;
+                    while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                        // A few keys of its own, so the memo never fills up.
+                        n = (n + 1) % 16;
+                        DeviceInfo::note_refused_merge((worker, n));
+                    }
+                });
+            }
+            let forgotten = (0..20_000)
+                .filter(|_| !DeviceInfo::is_refused_merge(key))
+                .count();
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            forgotten
+        });
+        assert_eq!(forgotten, 0, "a memo in use still knows the pair");
 
         // A record that learns its vendor is a new pair: compared again.
         let mut c = b.clone();

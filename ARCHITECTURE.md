@@ -36,8 +36,10 @@ src/
 │   Network capture and sessions
 ├── capture.rs            # Main orchestration (FlodbaddCapture); starts the sensors
 ├── capture_start.rs      # Why a capture did not start, logged once per change of cause
+├── capture_end.rs        # How a capture task ended: asked, or by itself, and why
 ├── packets.rs            # Packet parsing and session processing
 ├── sessions.rs           # Session data structures, retention constants
+├── session_cursor.rs     # What each incremental reader has already been given
 ├── packetstats.rs        # Capture counters
 ├── interface.rs          # Network interface enumeration
 ├── ip.rs                 # IP utilities, local-network detection
@@ -134,7 +136,10 @@ The roots come in three classes (`FimWatchRoots`). Every event under an
 watch roots, the temp roots) are kept only when the path is sensitive, under a
 temp root or labelled by the sensitive-path catalog. A **store** root is
 published to the kernel sensors for the store-writer record
-(`store_writers.rs`) and adds no file event of its own. Build outputs and
+(`store_writers.rs`) and adds no file event of its own. In a CI job
+(`FimMode::CI`) the default roots are the job's workspace and temp directory
+and the coding agents' configuration directories the catalog's `watch_roots_ci`
+lists, those that exist in the home when the monitor starts. Build outputs and
 browser caches named by the catalog's exclusion patterns are dropped whatever
 the root, and a filesystem root or top-level system tree is never watched
 recursively.
@@ -178,7 +183,8 @@ Attribution is a ladder, tried in order:
 2. A path-keyed cache of earlier answers (5,000 entries, 10 s, 60 s for a
    negative answer).
 3. A live probe of who holds the path open: `lsof` plus `sysinfo` on macOS and
-   Linux (a 2 s deadline; one overrun suspends `lsof` for ten minutes), the
+   Linux (a 2 s deadline; one overrun suspends `lsof` for ten minutes; a
+   program that only runs from the file is not its writer), the
    file system's own list of handle holders (`FileProcessIdsUsingFileInformation`)
    on Windows, which for a sensitive event may also walk up to two parent
    directories (an inferred writer). Only four such probes run per backfill pass.
@@ -263,14 +269,17 @@ back. Those headers give the copy's length and every rewritten value, so the
 copy an image makes is known byte for byte (`burn_engine::EngineCopy`; the
 headers are read as untrusted input, with fixed-size reads checked against
 the file's length). When the write's content is not the writer's image, the
-worker compares it with that copy, and only when it is that copy reports how
-many of its bytes changed value
+worker makes that copy in memory from the image, hashes it, and only when the
+write's hash is the same reports how many of its bytes changed value
 (`LayoutHashMeasurement::writer_image_prefix_patched_bytes`, at most the
-scope's `max_patched_bytes`). Both files are read again in that pass and must
-hold the contents already hashed, so a count is never between two other
-files; a comparison without a count is not remembered. An image already
+scope's `max_patched_bytes`). The image is read again in that pass and must
+hold the content already hashed, so a count is never of two other files; a
+comparison without a count is not remembered. The write is not read a second
+time: the writer is often named only once the copy is gone. An image already
 removed when the writer is attributed is known by the worker's own read of
-that path within the budget.
+that path within the budget, and a write gone at an event's look by the
+worker's read of it for another event, when that read came after this event
+was handled. An older read is never used for it.
 
 What was measured is of the image it names (`writer_image_path`). A later
 lookup can name another writer: the store then drops the values of the first
@@ -316,6 +325,27 @@ Raw Packet → Parse → Normalize Direction → Update Session Stats
 Capture does the upper half on its own. The analyzer is a separate object the
 application feeds with sessions; it adds the `anomaly:` tag next to any
 `blacklist:` tag already there.
+
+### What a running capture is
+
+A capture runs one task for each device. `FlodbaddCapture::start` waits until
+a device has opened, 10 s at most, and fails with its cause
+(`CaptureStartCause`, `capture_start.rs`) when none did: a process without the
+right to capture gets an error, not a capture without sessions.
+
+`FlodbaddCapture::is_capturing` is true while at least one task reads its
+device. A task can end without being asked: its interface goes away (looked at
+every 10 s), reading it keeps failing, the task is killed.
+`FlodbaddCapture::capture_run` says what the capture covers (`CaptureRun`,
+`capture_end.rs`): the interfaces captured now, the tasks of the last start
+that ended since, and how many tasks ended unasked since the capture was
+created, the last 32 of them kept. That count never goes down, so a reader
+that kept an earlier value knows of a gap also when the capture runs again.
+An end (`CaptureEnd`) says its cause (`CaptureEndCause`), its time, whether
+the interface had carried the host's default route while it was captured
+(`interface::carries_default_route`, looked at when the device opens and every
+10 s), and how many interfaces were left. The types are compiled everywhere:
+the application reads them from its helper.
 
 ## Session Tracking
 
@@ -373,6 +403,17 @@ Where a privileged helper runs the capture for an application, the
 application's users get the Windows change once that helper is built with
 this version.
 
+`FlodbaddCapture::capture_run` says how far the packets' clock is behind the
+system clock (`CaptureRun::clock`, `capture_clock`), for a reader that orders a
+packet and another event of the system. Each capture task compares the packets
+it reads with the system time, one every 10 ms of their stamps at most. The
+difference is the lag and the time the packet waited, so the smallest of a
+minute is an upper bound of the lag, and a clock that is set meanwhile (by
+more than 50 ms) begins another minute. Told is the largest of the last half
+hour's minutes, over all tasks and the capture's restarts, with the stamp it
+goes back to; nothing when it is more than 10 seconds either way, which is no
+drift.
+
 The system clock can step backwards (time synchronization), so a packet's
 time can be earlier than the previous one of its session. The segment
 statistics skip a negative interarrival (with a warning) and a negative gap
@@ -400,9 +441,25 @@ time.
 
 A destination's name comes from the session's TLS ClientHello (SNI), else a
 DNS answer the capture saw for the address (`dns.rs`), else a reverse lookup
-of the address (`resolver.rs`); `dst_domain_type` says which. The reverse
-lookups go to three public DNS services, in this order: Google, Cloudflare,
-Quad9 (`create_resolvers`), not to the resolver configured on the device.
+of the address (`resolver.rs`); `dst_domain_type` says which.
+
+Who is asked for the reverse lookups is a setting (`NameLookup`,
+`FlodbaddCapture::set_name_lookup`), followed within seconds while a capture
+runs:
+
+| Value | Who is asked |
+|-------|--------------|
+| `public` (default) | three public DNS services, in this order: Google, Cloudflare, Quad9 (`create_resolvers`), not the resolver configured on the device |
+| `system` | the resolvers the device uses, read again every 30 s (`read_system_servers`): `/etc/resolv.conf` on Linux, the system's network configuration on macOS, the network adapters on Windows |
+| `none` | nobody: names come from the ClientHello and the DNS answers the capture sees |
+
+With `system`, when the device's resolvers cannot be read (none is set, or
+the system does not answer within 5 s) nobody is asked and the addresses wait
+until they can: the public services are never asked instead.
+`resolver::name_lookup_status` returns the setting, the resolvers found and
+why they could not be read. A change of the setting gives up the
+lookups in flight and asks again for them; a name already found stays until
+the cache drops it.
 
 Destination names are measured only when the capture is asked to
 (`FlodbaddCapture::set_destination_name_measurement(true)`, read when the
@@ -442,7 +499,11 @@ applies:
   and its forward lookup runs apart: A records for an IPv4 address, AAAA for
   an IPv6 one, through the same public resolvers, at most 16 at once. These
   lookups show up among the sessions as the capturing process's own port-53
-  sessions. The forward answer is read for the looked-up address only.
+  sessions. The forward answer is read for the looked-up address only. They
+  run with the `public` setting only: a resolver of the device asks on for
+  the capturing process, and the capture would take the answer it receives
+  for one a program asked for. With `system` a reverse name stays
+  `unmeasured`.
 - Names compare in one form: ASCII (the `xn--` form of an internationalized
   label), lowercase, without a trailing dot (`canonical_dns_name`).
 - A name `answered` or `reverse_confirmed` stays so while the session keeps
@@ -475,17 +536,20 @@ let new_sessions = capture.get_sessions(true).await;
 | `get_whitelist_exceptions(incremental)` | Sessions not matching whitelist |
 
 **Incremental fetch behavior:**
-- Each method tracks its own fetch timestamp (`last_get_sessions_fetch_timestamp`,
-  `last_get_current_sessions_fetch_timestamp`, ...)
-- When `incremental=true`: returns sessions where `last_modified > last_fetch_timestamp`
-- Timestamp is updated after **every** fetch (both full and incremental)
-- Sessions are only returned once unless they are modified again
-- `last_modified` is a packet's time (see Session Times) and the fetch
-  timestamp is the system clock's: an update whose packet is stamped no later
-  than the previous fetch (a packet handled after a fetch that came later
-  than its stamp, a step of the system clock back, a packet clock behind the
-  system clock) is not returned incrementally until the session is modified
-  again; a full fetch returns it
+- Each method keeps, for each session, the `last_modified` it gave out last
+  (`SessionCursor`, 16 bytes a session), and `incremental=true` returns the
+  sessions whose `last_modified` is another one now. No clock is compared.
+- Every change of a session gives it a new `last_modified`
+  (`SessionInfo::touch`): the time of the change, or one nanosecond after the
+  previous value when that time is not later (two changes in one instant, a
+  packet handled late, a clock set back). So no change is missed and a
+  session is returned once per change
+- The record is updated by **every** fetch, full or incremental
+- A session the method's filter leaves out (the global/local filter, a method
+  that returns the active sessions only) counts as not given: it is returned
+  once the filter lets it through
+- A failed or abandoned transfer to another process is not known here: the
+  reader fetches in full to start again
 - Use `incremental=false` on startup to establish baseline, then `true` for polling
 
 **Typical usage pattern:**
@@ -549,6 +613,13 @@ To prevent unbounded memory growth on high-activity devices:
 | store-writer record | `store_writers.rs` | 1,024 files (`MAX_FILES`), 4 process rows each | What leaves is counted |
 | credential opens | `credential_opens.rs` | 4,096 processes (`MAX_PIDS`), 32 paths each | Least recently active dropped |
 | own checks | `own_checks.rs` | 1,024 processes (`own_checks::MAX_ENTRIES`), each forgotten 10 min after its handle is released | A child launched past the bound is not recorded; its files are kept |
+
+The session map gives back the room a burst took: once fewer than a third of
+the most sessions it held are left, and it held more than 8,192, an update of
+the sessions resizes it (`release_burst_room`). The vendor
+vulnerability list is held once, sorted by vendor, and lookups share its
+records (`vendor_vulns.rs`). `tests/held_memory.rs` measures both with a
+counting allocator, and `tests/packet_path.rs` the time a packet takes.
 
 ### Analyzer Caches
 
@@ -722,7 +793,15 @@ microseconds is never seen by an open-file poll. Only the cold part of the
 sensitive-path catalog is watched (files a healthy host opens a few times an
 hour), so the kernel delivers only those paths. The table keeps one slot per
 (process, path), bounded (`MAX_PIDS`, `MAX_PATHS_PER_PID`) and expired after
-the catalog's `open_ttl_secs`; nothing is written to disk.
+the catalog's `open_ttl_secs`; nothing is written to disk. A sensor that has
+only the program's file name at the open records it so: a caller that gives the
+full path matches it by file name, and the first full path seen replaces it.
+`recent_with_opener` returns with the paths the program that made the opens
+(`Opener`), the programs it acted for (`ActedFor`: the responsible one on
+macOS, the parent on all three systems) and where each name comes from
+(`ImageSource`). A program often reads a credential for another, a shell's
+`cat` or an application's helper, and the name alone does not say so. What
+could not be told is absent, never guessed.
 
 ### The store-writer record
 
@@ -759,7 +838,7 @@ parent chain. It observes only.
   holder; a server that called itself is. On macOS a socket is made
   close-on-exec just after it is created, so a child started meanwhile can
   hold it too. The answer is `Found` (possibly no holder), `NotFound`, or
-  `Unmeasured`: without `packetcapture`, on another platform, off the
+  `Unmeasured`: without `caller-lookup`, on another platform, off the
   loopback, or with an unreadable table.
 - A read of the holders is a snapshot, and a client can stay out of every
   snapshot: right after `connect` it passes its socket to another process
@@ -826,6 +905,7 @@ See [L7.md](L7.md) for the measured comparison.
 | Feature | Description |
 |---------|-------------|
 | `packetcapture` | Live packet capture (requires root/CAP_NET_RAW) |
+| `caller-lookup` | The processes behind a local connection (`local_peer`). Needs no capture; `packetcapture` turns it on. Never with `appstore` |
 | `asyncpacketcapture` | Async capture API over pcap; enables async channel-based packet delivery. Depends on `packetcapture` being enabled in the consuming crate. |
 | `ebpf` | Linux eBPF sensor (x86_64/aarch64) and the fanotify credential-open sensor; with `fim`, also the fanotify writer tables |
 | `etw` | Windows ETW kernel sessions: process lineage, file-writer attribution, task access |

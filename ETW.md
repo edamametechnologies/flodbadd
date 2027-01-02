@@ -676,7 +676,8 @@ the FIM watch roots.
 | Key | One slot per (pid, path), holding the time of the last open |
 | Bounds | 32 paths per pid (`MAX_PATHS_PER_PID`), 4,096 pids (`MAX_PIDS`); the oldest goes first |
 | TTL | `credential_open_ttl_ms()`, published |
-| Process image | The process table's entry for the pid; a pid later seen with another image starts an empty slot |
+| Process image | The image of the process that held the pid at the open's kernel time; its bare file name when no path is known yet, which matches the full path of the same name later. A pid later seen with another image starts an empty slot |
+| Acted for | The program that started it (`recent_with_opener`), from the process table: only when the row's process had started by the open and the parent's row is no younger than it. A start nobody read names no parent. Windows has no notion of a program responsible for another |
 | Excluded | The sensor's own pid and image |
 | Locking | Try-lock like the ring: a contended record is dropped and counted (`credential_opens::counters()`) |
 
@@ -737,6 +738,9 @@ Beside the operations, the session tells the record what it can vouch for:
 | A directory removed or renamed away | Every delete and rename also calls `note_tree_changed`: when the path is a store directory, or holds a store root, the records below it are complete from then only |
 | A directory renamed into place | The new name of a rename is checked on disk (one `symlink_metadata`, and only for a path related to a published store): a directory moved in is a gap of its store up to then (`note_tree_moved_in`) |
 
+A row written before its process's image path was known has none. It is asked
+for again when the rows are read (`rows_since`), by the pid and its start.
+
 `store_writers::sensor()` reports the sensor of the build: `etw`, active while
 `l7_etw::is_available()`, with `lost_event_reports()` as its dropped-report
 count. On Windows the directory watcher also marks a store file changed for
@@ -749,6 +753,32 @@ rows each), and a report made while the record is held is queued
 blocks on it. `l7_etw::tests::etw_feeds_the_store_writer_record` checks the
 feed on an elevated Windows host (create and write, append by a second
 process, delete by a third) and skips without the session.
+
+## Changes in 2027
+
+### 2027-01-01 -- a session that ended without this process is named
+
+A session that ended reads `available` false and its counters keep their last
+values, so a reader of the counts alone saw a sensor that had delivered and
+looked quiet. `session_states()` gives the state of each session: not open,
+running, ended by this process (`shutdown`), or ended without it. It reads two
+atomics, opens nothing and answers `None` before something asked for the
+sessions. The process that starts its sessions says in its log when one of the
+same name was already open.
+
+What stays as it was: the sessions are not opened again in that process, and
+`process_events::sensor_active()` and the delivery marks keep the last thing
+delivered. While the kernel session is gone the file monitor names writers from
+the files' open handles, as on a host without the session.
+
+### 2027-01-02 -- a session that has ended is left alone
+
+A session handle names a session only while it is open. When `ProcessTrace`
+returns, the thread closes its own session by handle only if it may still be
+open (`session_left_to_close`): the status is neither `ERROR_SUCCESS` (the
+session ended) nor `ERROR_WMI_INSTANCE_NOT_FOUND` (it is not there), and
+`shutdown` had not closed it. Before, it did so after every return. A session
+whose reading failed is closed as before, since nobody else would close it.
 
 ## Changes in 2026
 
@@ -1902,8 +1932,8 @@ of the L7 and FIM paths continue on their own fallbacks.
 | Session A `StartTraceW` fails | `warn!("ETW StartTrace failed: ... (need Administrator privileges)")`, thread returns, `available` stays false | `Disabled: ETW kernel trace session is not running (needs Administrator)` |
 | Session A `OpenTraceW` fails | `error!("ETW OpenTrace failed")`, session stopped, thread returns | Same as above |
 | Session A healthy | `available` set true after `OpenTraceW`, the outcome reported to `init` | `Enabled: Windows ETW kernel trace with TCP/IP, Process, and FileIo providers` |
-| Session A ends later (`shutdown`, or another controller stopped it) | `ProcessTrace` returns, `available` set false, `info!("ETW kernel trace session ended")`, the end reported to the store-writer record as lost events; nothing restarts the session in that process | The `Disabled:` string from then on |
-| Session A loses events | Each `RT_LostEvent` is counted (`lost_event_reports()`) and reported to the store-writer record; the tables and the ring are not told | Unchanged |
+| Session A ends later (`shutdown`, or another controller stopped it) | `ProcessTrace` returns, `available` set false, an `info!` line that says whether this process ended it, the end reported to the store-writer record as lost events; the session is closed by its handle only when the status `ProcessTrace` returned leaves it possibly open; nothing restarts the session in that process | The `Disabled:` string from then on; `session_states()` reads `ended_here` after `shutdown`, `ended_elsewhere` otherwise |
+| Session A loses events | Each `RT_LostEvent` is counted (`lost_event_reports()`, `fim::sensor_loss_reports()`) and reported to the store-writer record; the file monitor counts the writes it may explain; the tables and the ring are not told | Unchanged |
 | Session B `StartTraceW` / `EnableTraceEx2` / `OpenTraceW` fails | Debug log, session stopped, thread returns; task-access stream absent, everything else unaffected | Not reflected in `init_status` |
 | Built on Windows without the feature | No-op stubs | `Not enabled: compiled without 'etw' feature flag` |
 | Built on a non-Windows target | No-op stubs | `Not supported: ETW requires Windows` |
@@ -2092,11 +2122,15 @@ has to re-derive that from `EnableFlags`, not as a roadmap.
   truncating disposition as a write whether or not the open succeeded, and the
   store-writer record never carries a creation from Windows (see 93a5fe2
   above).
-- **Lost events reach the store-writer record only.** An `RT_LostEvent` is
-  counted and tells that record its rows are complete from then only. The
-  process table, the connection table, the attribution tables and the ring
-  are not told: a lost Process/End leaves its rows in place, and a lost write
-  is a Tier 1 miss.
+- **Lost events reach the store-writer record and the writer counts only.** An
+  `RT_LostEvent` is counted and tells that record its rows are complete from
+  then only. It does not say which events were lost, so the file monitor
+  reads its time (`l7_etw::may_have_lost_events_at`): a write that ends its
+  lookups without a writer, made before the last report or up to a second after
+  it, is counted as one whose record is incomplete (`FimWriterOutcomes`), not
+  as one the session vouches for. The process table, the
+  connection table, the attribution tables and the ring are not told: a lost
+  Process/End leaves its rows in place, and a lost write is a Tier 1 miss.
 - **Task-access events are not coalesced on Windows.** Every forwarded open is
   one ring event, so a requester that opens the same target repeatedly takes
   one slot per open. Only the pre-filter of READ-grade opens by OS-shipped
@@ -2152,7 +2186,8 @@ feature built in. `logman query -ets` lists live sessions.
    32-byte payload preview. If those lines appear but no edge does, the payload
    shape on that kernel is the thing to check.
 3. Query-only opens are never forwarded, nor are masks spelled only in generic
-   rights or `MAXIMUM_ALLOWED`, and READ-grade opens from requesters under
+   rights or `MAXIMUM_ALLOWED` (`l7_etw::generic_opens_not_graded()` counts
+   those), and READ-grade opens from requesters under
    `%SystemRoot%` (its user-writable subtrees excepted) or the Defender roots
    are dropped as background. Drive the check with an explicit `0x0438` open,
    not a `0x0410` one.

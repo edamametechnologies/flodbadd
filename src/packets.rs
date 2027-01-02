@@ -530,7 +530,7 @@ pub async fn process_parsed_packet(
                 forget_client_hello_reassembly(&key);
             }
         }
-        entry.last_modified = now;
+        entry.touch(now);
         return;
     }
 
@@ -722,14 +722,14 @@ pub async fn process_parsed_packet(
         // Another packet of this flow created it the other way round while we
         // did the lookups: keep that orientation.
         update_session_stats(&mut mirror.stats, &parsed_packet, now, !is_originator);
-        mirror.last_modified = now;
+        mirror.touch(now);
         return;
     }
     match sessions.entry(key.clone()) {
         Entry::Occupied(mut occ) => {
             let info = occ.get_mut();
             update_session_stats(&mut info.stats, &parsed_packet, now, is_originator);
-            info.last_modified = now;
+            info.touch(now);
         }
         Entry::Vacant(vacant) => {
             vacant.insert(session_info);

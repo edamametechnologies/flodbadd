@@ -73,6 +73,8 @@ async fn await_join_with_timeout<T>(
 ///   - `feature_name:DeviatesFromNorm`: This feature has zero variance in the dataset (all other
 ///     sessions have the same value) but this session has a different value
 ///   - `feature_name:Unusual`: For categorical features that differ from the training set norm
+///   - `VolumeSide:Inbound`, `:Outbound`, `:Both` or `:Neither` ([`VolumeSide`]): which way the
+///     session's volume is unusual. Every anomalous session measured has one; it moves no score
 
 // Define a timeout for cache entries (in seconds)
 static ANALYZER_CACHE_TIMEOUT: i64 = 3600;
@@ -128,8 +130,93 @@ fn frequency_encoding(count: u32) -> f64 {
     (count as f64 + 1.0).ln()
 }
 
-/// Pre-computed mean / std-dev for each feature (None if not computable).
-type FeatureStats = [Option<(f64, f64)>; NUM_FEATURES];
+/// Mean and standard deviation of a column of the training window.
+type MeanStd = (f64, f64);
+
+/// What the diagnostic of a session is read against: the mean and standard
+/// deviation of each feature over the training window (None if not
+/// computable), and of the volume each way.
+struct FeatureStats {
+    features: [Option<MeanStd>; NUM_FEATURES],
+    /// `ln(bytes + 1)` received, over the sessions that moved bytes both ways.
+    inbound: Option<MeanStd>,
+    /// The same for the bytes sent.
+    outbound: Option<MeanStd>,
+}
+
+const FEATURE_BYTES: usize = 2;
+const FEATURE_IN_OUT_RATIO: usize = 5;
+
+/// How far above the window's mean, in standard deviations, a session's
+/// volume is unusual one way. Lower for what the session sent: calling an
+/// upload ordinary is the statement that must not be made too easily.
+const INBOUND_UNUSUAL_Z: f64 = 2.5;
+const OUTBOUND_UNUSUAL_Z: f64 = 1.5;
+
+/// Which way the volume of an anomalous session is unusual, for the readers
+/// of its tag (`anomaly:<level>/... VolumeSide:<side>`): a session is in the
+/// band for its whole shape, and a large download alone puts it there. A
+/// description of the session, not a grade: the score and the band do not
+/// read it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VolumeSide {
+    /// It received an unusual volume and sent an ordinary one.
+    Inbound,
+    /// It sent an unusual volume and received an ordinary one.
+    Outbound,
+    Both,
+    /// Neither volume is unusual: the session is in the band for another
+    /// feature.
+    Neither,
+}
+
+impl VolumeSide {
+    const TAG: &'static str = "VolumeSide:";
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inbound => "Inbound",
+            Self::Outbound => "Outbound",
+            Self::Both => "Both",
+            Self::Neither => "Neither",
+        }
+    }
+
+    /// The side a session's `criticality` carries. `None`: not measured (a
+    /// normal session, or one an earlier release tagged).
+    pub fn of_criticality(criticality: &str) -> Option<Self> {
+        let value = criticality
+            .split([',', '/', ' '])
+            .find_map(|part| part.strip_prefix(Self::TAG))?;
+        [Self::Inbound, Self::Outbound, Self::Both, Self::Neither]
+            .into_iter()
+            .find(|side| side.as_str() == value)
+    }
+}
+
+/// Mean and sample standard deviation; `None` under two values.
+fn mean_std(values: &[f64]) -> Option<MeanStd> {
+    if values.len() < 2 {
+        return None;
+    }
+    let mean = values.iter().sum::<f64>() / values.len() as f64;
+    let variance =
+        values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (values.len() as f64 - 1.0);
+    Some((mean, variance.sqrt()))
+}
+
+/// `ln(bytes + 1)` each way of a training row, from its total volume and its
+/// inbound/outbound ratio. `None` where the ratio is 0: one way moved
+/// nothing, and the row does not say which.
+fn volume_each_way(row: &[f64; NUM_FEATURES]) -> Option<(f64, f64)> {
+    let ratio = row[FEATURE_IN_OUT_RATIO];
+    if ratio <= 0.0 {
+        return None;
+    }
+    let total = row[FEATURE_BYTES].exp_m1();
+    let outbound = total / (1.0 + ratio);
+    Some(((total - outbound).max(0.0).ln_1p(), outbound.ln_1p()))
+}
 
 /// Per-feature robust standardisation fitted on the training window: the
 /// median and the scaled median absolute deviation (1.4826 x MAD, the sigma
@@ -423,9 +510,12 @@ struct IsolationForestModel {
     scaler: Option<FeatureScaler>,
     /// The standardised matrix the current forest was trained on
     training_matrix: Vec<[f64; NUM_FEATURES]>,
-    /// Per-flow sampling counters used to downsample repeated snapshots from the same flow signature
-    per_flow_downsample: CustomDashMap<u64, u32>,
-    /// Only 1 out of `downsample_factor` snapshots per flow signature will be kept in `recent_data`
+    /// When each flow signature last gave `recent_data` a snapshot, in Unix
+    /// milliseconds: repeated snapshots of one flow are downsampled.
+    per_flow_downsample: CustomDashMap<u64, i64>,
+    /// A flow gives `recent_data` one snapshot in this many passes of the
+    /// capture's one-minute poll, by the time that takes
+    /// (`IsolationForestModel::sample_interval_ms`), whatever else runs a pass.
     downsample_factor: u32,
     /// Indicates if a training task is currently running. Prevents spawning overlapping CPU heavy jobs.
     training_in_progress: Arc<AtomicBool>,
@@ -521,14 +611,28 @@ impl IsolationForestModel {
     /// This avoids unbounded growth when many distinct flow signatures are observed.
     fn cap_per_flow_downsample(&self) {
         if self.per_flow_downsample.len() > PER_FLOW_DOWNSAMPLE_MAX_ENTRIES {
-            // Reset counters; this only affects downsampling cadence, not correctness.
+            // Forget the times; this only affects downsampling cadence, not correctness.
             self.per_flow_downsample.clear();
         }
+    }
+
+    /// The time between two snapshots of one flow in `recent_data`:
+    /// `downsample_factor` passes of the one-minute poll, less half a pass so
+    /// that a pass a little early still counts. A time and not a count of
+    /// passes: the pass also runs when the sessions are read, and a flow has
+    /// the same weight in the window however often that is.
+    fn sample_interval_ms(&self) -> i64 {
+        (i64::from(self.downsample_factor.max(1)) * 60 - 30) * 1000
     }
 
     /// Add new session data to the analyzer's memory.
     /// If the buffer is full, remove the oldest entry.
     fn add_session_data(&mut self, session: &SessionInfo) {
+        self.add_session_data_at(session, Utc::now().timestamp_millis());
+    }
+
+    /// [`Self::add_session_data`] at `now_ms`.
+    fn add_session_data_at(&mut self, session: &SessionInfo, now_ms: i64) {
         // Only exclude externally-confirmed bad traffic from training.
         // Model-generated anomaly labels (anomaly:suspicious, anomaly:abnormal) are NOT excluded
         // to avoid a self-reinforcing feedback loop where false positives permanently bias the baseline.
@@ -543,7 +647,7 @@ impl IsolationForestModel {
             return;
         }
 
-        // Downsample repeated snapshots from the same flow signature (keep only 1 in `downsample_factor`)
+        // Downsample repeated snapshots from the same flow signature
         let flow_sig = {
             use std::hash::{Hash, Hasher};
             let mut hasher = DefaultHasher::new();
@@ -555,25 +659,28 @@ impl IsolationForestModel {
             session.session.dst_port.hash(&mut hasher);
             hasher.finish()
         };
-        let next_count = self
+        // Accept the first snapshot for each flow signature, then one per
+        // interval. A last one ahead of now: the clock was set back.
+        let since_last = self
             .per_flow_downsample
             .get(&flow_sig)
-            .map(|e| *e.value())
-            .unwrap_or(0)
-            .saturating_add(1);
-        self.per_flow_downsample.insert(flow_sig, next_count);
-        // Bound auxiliary state size to prevent unbounded memory growth
-        self.cap_per_flow_downsample();
-        // Accept the first snapshot for each flow signature, then every Nth thereafter
-        if self.downsample_factor > 1 && (next_count % self.downsample_factor) != 1 {
+            .map(|last| now_ms.saturating_sub(*last.value()));
+        let due = match since_last {
+            Some(since) => since < 0 || since >= self.sample_interval_ms(),
+            None => true,
+        };
+        if self.downsample_factor > 1 && !due {
             trace!(
-                "add_session_data: Downsampling UID {} (count={}, factor={})",
+                "add_session_data: Downsampling UID {} ({:?} ms after the last one, factor={})",
                 session.uid,
-                next_count,
+                since_last,
                 self.downsample_factor
             );
             return;
         }
+        self.per_flow_downsample.insert(flow_sig, now_ms);
+        // Bound auxiliary state size to prevent unbounded memory growth
+        self.cap_per_flow_downsample();
 
         let process_name = session
             .l7
@@ -830,7 +937,11 @@ impl IsolationForestModel {
         let counts: usize = self.recent_data.len();
 
         if counts == 0 {
-            return [None; NUM_FEATURES];
+            return FeatureStats {
+                features: [None; NUM_FEATURES],
+                inbound: None,
+                outbound: None,
+            };
         }
 
         for feats in &self.recent_data {
@@ -850,7 +961,7 @@ impl IsolationForestModel {
             }
         }
 
-        let mut out: FeatureStats = [None; NUM_FEATURES];
+        let mut out: [Option<MeanStd>; NUM_FEATURES] = [None; NUM_FEATURES];
         for i in 0..NUM_FEATURES {
             if counts > 1 {
                 let variance = sq_sums[i] / (counts as f64 - 1.0);
@@ -859,7 +970,48 @@ impl IsolationForestModel {
             }
         }
 
-        out
+        let (inbound, outbound): (Vec<f64>, Vec<f64>) =
+            self.recent_data.iter().filter_map(volume_each_way).unzip();
+        FeatureStats {
+            features: out,
+            inbound: mean_std(&inbound),
+            outbound: mean_std(&outbound),
+        }
+    }
+
+    /// Which way the session's volume is unusual, against the training
+    /// window. `None` while the window says nothing of either way.
+    fn volume_side(session: &SessionInfo, stats: &FeatureStats) -> Option<VolumeSide> {
+        let above = |bytes: u64, stats: Option<MeanStd>, from: f64| {
+            let (mean, std_dev) = stats?;
+            let deviation = (bytes as f64).ln_1p() - mean;
+            Some(if std_dev > 1e-6 {
+                deviation / std_dev >= from
+            } else {
+                deviation > 1e-6
+            })
+        };
+        let inbound = above(
+            session.stats.inbound_bytes,
+            stats.inbound,
+            INBOUND_UNUSUAL_Z,
+        )?;
+        let outbound = above(
+            session.stats.outbound_bytes,
+            stats.outbound,
+            OUTBOUND_UNUSUAL_Z,
+        )?;
+        // The ratio the band was read on counts for the side it leans to.
+        let ratio_high = stats.features[FEATURE_IN_OUT_RATIO].is_some_and(|(mean, std_dev)| {
+            std_dev > 1e-6
+                && (session.stats.inbound_outbound_ratio - mean) / std_dev >= INBOUND_UNUSUAL_Z
+        });
+        Some(match (inbound || ratio_high, outbound) {
+            (true, false) => VolumeSide::Inbound,
+            (false, true) => VolumeSide::Outbound,
+            (true, true) => VolumeSide::Both,
+            (false, false) => VolumeSide::Neither,
+        })
     }
 
     /// Generate a human-readable diagnostic string for anomalous sessions.
@@ -905,7 +1057,7 @@ impl IsolationForestModel {
                 i, feature_name, is_categorical
             );
 
-            if let Some((mean, std_dev)) = feature_stats[i] {
+            if let Some((mean, std_dev)) = feature_stats.features[i] {
                 debug!(
                     "Feature {} stats: mean={}, std_dev={}",
                     feature_name, mean, std_dev
@@ -1121,7 +1273,10 @@ impl IsolationForestModel {
                 // Generate diagnostic string only for non-normal levels
                 let diag_time = std::time::Instant::now();
                 let diag_str = if level != SessionCriticality::Normal {
-                    let diagnostic = self.generate_anomaly_diagnostic(&features, feature_stats); // reuse stats
+                    let mut diagnostic = self.generate_anomaly_diagnostic(&features, feature_stats); // reuse stats
+                    if let Some(side) = Self::volume_side(session, feature_stats) {
+                        diagnostic.push_str(&format!("/{}{}", VolumeSide::TAG, side.as_str()));
+                    }
                     if detailed_logging && diag_time.elapsed().as_millis() > 20 {
                         debug!(
                             "Diagnostic generation for session {} took {:?}",
@@ -2832,18 +2987,20 @@ impl SessionAnalyzer {
     pub async fn get_current_sessions(&self) -> Vec<SessionInfo> {
         let current_session_timeout = CONNECTION_CURRENT_TIMEOUT;
         let now = Utc::now();
-        let cached_sessions: Vec<SessionCache> = self
+        // Chosen before the copy: the store keeps hours of sessions, and
+        // the current ones are the last few minutes'.
+        let cached_sessions: Vec<Arc<SessionInfo>> = self
             .all_sessions
             .iter()
-            .map(|entry| entry.value().clone())
+            .filter_map(|entry| entry.value().full_session.clone())
+            .filter(|session| {
+                now.signed_duration_since(session.stats.last_activity) < current_session_timeout
+            })
             .collect();
 
         let mut current_sessions: Vec<SessionInfo> = cached_sessions
             .into_iter()
-            .filter_map(|mut cache| cache.get_full_session(None))
-            .filter(|session| {
-                now.signed_duration_since(session.stats.last_activity) < current_session_timeout
-            })
+            .map(|session| (*session).clone().with_refreshed_status(now))
             .collect();
 
         current_sessions.sort_by(|a, b| b.stats.last_activity.cmp(&a.stats.last_activity));
@@ -4747,6 +4904,33 @@ pub(crate) mod tests {
         model.last_training_time = Utc::now();
     }
 
+    /// One flow has the weight of its time in the training window, not of
+    /// the passes run: at the poll's pace one snapshot in five passes, and as
+    /// many when the passes come every second.
+    #[test]
+    fn a_flow_offered_faster_weighs_no_more() {
+        let flow = synthetic_session(60_100, "Google Chrome", 443, 7.0, 60_000, 20, 0.45);
+        let start = 1_800_000_000_000;
+        let kept = |seconds_per_pass: i64| {
+            let mut model = IsolationForestModel::new();
+            // Half an hour, the passes a little early or late.
+            for pass in 0..(30 * 60 / seconds_per_pass) {
+                let jitter = if pass % 2 == 0 { 0 } else { -400 };
+                model.add_session_data_at(&flow, start + pass * seconds_per_pass * 1000 + jitter);
+            }
+            model.recent_data.len()
+        };
+        assert_eq!(kept(60), 6);
+        for seconds in [1, 5, 20] {
+            assert!((6..=7).contains(&kept(seconds)), "a pass every {seconds} s");
+        }
+        // A clock set back does not silence the flow.
+        let mut model = IsolationForestModel::new();
+        model.add_session_data_at(&flow, start);
+        model.add_session_data_at(&flow, start - 3_600_000);
+        assert_eq!(model.recent_data.len(), 2);
+    }
+
     #[tokio::test]
     async fn a_regular_beacon_from_an_unseen_process_scores_above_the_abnormal_threshold() {
         let mut rng = Lcg(0x5eed);
@@ -4801,6 +4985,67 @@ pub(crate) mod tests {
             "typical {typical_score:.3} vs suspicious threshold {:.3}",
             model.suspicious_threshold
         );
+    }
+
+    /// Which way the volume of a session is unusual is said against the
+    /// window: a large download with a small request is `Inbound`, whatever
+    /// the total; an upload counts as unusual sooner than a download. The
+    /// score and the features are those of the session without it.
+    #[test]
+    fn the_unusual_side_of_a_session_is_measured_against_the_window() {
+        let mut rng = Lcg(0x5eed);
+        let mut model = IsolationForestModel::new();
+        for session in benign_sessions(400, &mut rng) {
+            model.add_session_data(&session);
+        }
+        let stats = model.compute_feature_stats_bulk();
+        let side = |inbound: u64, outbound: u64| {
+            let mut session =
+                synthetic_session(60_002, "backup", 443, 20.0, inbound + outbound, 20, 0.4);
+            session.stats.inbound_bytes = inbound;
+            session.stats.outbound_bytes = outbound;
+            session.stats.inbound_outbound_ratio = inbound as f64 / outbound.max(1) as f64;
+            IsolationForestModel::volume_side(&session, &stats)
+        };
+        assert_eq!(side(60_000, 60_000), Some(VolumeSide::Neither));
+        assert_eq!(side(4_000_000_000, 60_000), Some(VolumeSide::Inbound));
+        assert_eq!(side(60_000, 4_000_000_000), Some(VolumeSide::Outbound));
+        assert_eq!(side(4_000_000_000, 4_000_000_000), Some(VolumeSide::Both));
+        // Unusual enough for what was sent, not for what was received.
+        let (mean, std_dev) = stats.outbound.expect("the window moved bytes both ways");
+        let between = (mean + 2.0 * std_dev).exp() as u64;
+        assert_eq!(side(between, between), Some(VolumeSide::Outbound));
+        // Nothing to compare with.
+        let empty = IsolationForestModel::new().compute_feature_stats_bulk();
+        let session = synthetic_session(60_003, "backup", 443, 20.0, 60_000, 20, 0.4);
+        assert_eq!(IsolationForestModel::volume_side(&session, &empty), None);
+    }
+
+    /// The tag's reader and writer agree; a session without the tag, or with
+    /// a word it does not know, has no side.
+    #[test]
+    fn the_unusual_side_is_read_back_from_the_criticality() {
+        for side in [
+            VolumeSide::Inbound,
+            VolumeSide::Outbound,
+            VolumeSide::Both,
+            VolumeSide::Neither,
+        ] {
+            let tag = format!(
+                "anomaly:abnormal/score=0.7;susp=0.6;abn=0.6 InOutRatio:UnusuallyHigh/{}{},blacklist:example",
+                VolumeSide::TAG,
+                side.as_str()
+            );
+            assert_eq!(VolumeSide::of_criticality(&tag), Some(side));
+        }
+        for tag in [
+            "",
+            "anomaly:normal",
+            "anomaly:abnormal/score=0.7;susp=0.6;abn=0.6 OverallScoreHigh",
+            "anomaly:abnormal/VolumeSide:Sideways",
+        ] {
+            assert_eq!(VolumeSide::of_criticality(tag), None, "{tag}");
+        }
     }
 
     #[test]

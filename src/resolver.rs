@@ -1,4 +1,5 @@
 use crate::dns::{canonical_dns_name, OwnQueries, OwnQueryKey};
+use crate::name_lookup::{NameLookup, NameLookupStatus};
 use crate::sessions::{DomainResolutionType, Protocol, ReverseNameCheck};
 use crate::task::TaskHandle;
 use futures::StreamExt;
@@ -10,6 +11,7 @@ use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::net::NetError;
 use hickory_resolver::proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_resolver::proto::rr::{Name, RData, RecordType};
+use hickory_resolver::system_conf::read_system_conf;
 use hickory_resolver::TokioResolver;
 use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -55,6 +57,13 @@ const RESOLVER_ATTEMPTS: usize = 2;
 /// Responses hickory caches per resolver. 0.26 raised its default from 32 to
 /// 8,192; FlodbaddResolver keeps its own reverse DNS cache, so this stays small.
 const RESOLVER_CACHE_SIZE: u64 = 32;
+
+/// How often the computer's resolvers are read again while they are the ones
+/// asked: another network brings its own.
+const SYSTEM_SERVERS_REREAD: Duration = Duration::from_secs(30);
+/// The longest a read of them is waited for. It asks a service of the system
+/// on macOS, and the stop of a capture waits for it.
+const SYSTEM_SERVERS_READ_LIMIT: Duration = Duration::from_secs(5);
 
 /// Run `task` for every item, at most `limit` at a time.
 async fn for_each_bounded<T, F, Fut>(items: Vec<T>, limit: usize, task: F)
@@ -510,6 +519,206 @@ impl ProviderResolver {
     }
 }
 
+/// The computer's resolvers, or why they cannot be read.
+type SystemServers = Result<Vec<NameServerConfig>, String>;
+
+/// The resolvers the computer is set to use now: the primary network
+/// service's on macOS, those of the adapters that are up on Windows,
+/// `/etc/resolv.conf` on Linux.
+fn read_system_servers() -> SystemServers {
+    let read = read_system_conf()
+        .map(|(config, _)| config.name_servers().to_vec())
+        .map_err(|e| e.to_string());
+    // One address with an interface (`fe80::1%en0`, what many home routers
+    // announce) fails the whole read on macOS. The system writes the same
+    // resolvers to this file.
+    #[cfg(target_os = "macos")]
+    let read = read.or_else(|e| {
+        std::fs::read_to_string("/etc/resolv.conf")
+            .map(|text| resolv_conf_servers(&text))
+            .map_err(|_| e)
+    });
+    usable_servers(read?)
+}
+
+/// The servers a `resolv.conf` names, without the interface an address may
+/// carry.
+#[cfg(any(target_os = "macos", test))]
+fn resolv_conf_servers(text: &str) -> Vec<NameServerConfig> {
+    text.lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            (words.next() == Some("nameserver")).then(|| words.next())?
+        })
+        .filter_map(|address| address.split('%').next()?.parse().ok())
+        .map(NameServerConfig::udp_and_tcp)
+        .collect()
+}
+
+/// The servers that can be asked, each once. An IPv6 link-local address is
+/// reached through the interface it belongs to, which no reader gives.
+fn usable_servers(servers: Vec<NameServerConfig>) -> SystemServers {
+    if servers.is_empty() {
+        return Err("no resolver is set on this computer".to_string());
+    }
+    let mut usable: Vec<NameServerConfig> = Vec::new();
+    for server in servers {
+        let link_local = matches!(server.ip, IpAddr::V6(ip) if ip.is_unicast_link_local());
+        if !link_local && !usable.iter().any(|known| known.ip == server.ip) {
+            usable.push(server);
+        }
+    }
+    if usable.is_empty() {
+        return Err(
+            "the resolvers set on this computer have link-local addresses only".to_string(),
+        );
+    }
+    Ok(usable)
+}
+
+/// `read` off the async workers, given up after [`SYSTEM_SERVERS_READ_LIMIT`].
+async fn system_servers(read: fn() -> SystemServers) -> SystemServers {
+    match tokio::time::timeout(SYSTEM_SERVERS_READ_LIMIT, tokio::task::spawn_blocking(read)).await {
+        Ok(Ok(servers)) => servers,
+        Ok(Err(e)) => Err(format!("reading them failed: {e}")),
+        Err(_) => Err(format!(
+            "the system did not answer within {} s",
+            SYSTEM_SERVERS_READ_LIMIT.as_secs()
+        )),
+    }
+}
+
+/// What `lookup` means on this computer now: with `system`, its resolvers as
+/// they read now. The same whether a capture runs or not.
+pub async fn name_lookup_status(lookup: NameLookup) -> NameLookupStatus {
+    let (servers, error) = match lookup {
+        NameLookup::System => match system_servers(read_system_servers).await {
+            Ok(servers) => (servers, String::new()),
+            Err(e) => (Vec::new(), e),
+        },
+        NameLookup::Public | NameLookup::None => (Vec::new(), String::new()),
+    };
+    NameLookupStatus {
+        lookup,
+        system_servers: servers.iter().map(|server| server.ip.to_string()).collect(),
+        system_error: error,
+    }
+}
+
+/// Whether two reads of the computer's resolvers said the same.
+fn same_servers(one: &SystemServers, other: &SystemServers) -> bool {
+    match (one, other) {
+        (Ok(one), Ok(other)) => {
+            ForwardServer::from_configs(one.iter()) == ForwardServer::from_configs(other.iter())
+        }
+        (Err(one), Err(other)) => one == other,
+        (Ok(_), Err(_)) | (Err(_), Ok(_)) => false,
+    }
+}
+
+/// Where each value of the setting sends the lookups.
+#[derive(Debug)]
+struct LookupSources {
+    /// The public services, in the order they are asked.
+    public: Vec<ProviderResolver>,
+    /// Reads the computer's resolvers.
+    read_system: fn() -> SystemServers,
+    /// How often they are read again.
+    reread: Duration,
+}
+
+/// Who is asked now.
+#[derive(Debug, Default)]
+struct Asked {
+    /// The value of the setting `resolvers` are for.
+    lookup: NameLookup,
+    /// Empty when nobody is asked.
+    resolvers: Vec<ProviderResolver>,
+}
+
+/// Keeps who is asked on the setting while the resolver runs.
+struct SettingFollower {
+    sources: LookupSources,
+    asked: Arc<CustomRwLock<Asked>>,
+    /// The value followed last, `None` before the first.
+    followed: Option<NameLookup>,
+    /// With `system`, the computer's resolvers as last read, and when.
+    system: Option<(SystemServers, Instant)>,
+}
+
+impl SettingFollower {
+    /// Settle who is asked for `lookup`. Whether that is somebody else than
+    /// at the call before.
+    async fn follow(&mut self, lookup: NameLookup) -> bool {
+        let first = self.followed.is_none();
+        let switched = self.followed != Some(lookup);
+        if switched {
+            self.followed = Some(lookup);
+            self.system = None;
+        }
+        let resolvers = match lookup {
+            NameLookup::Public if switched => self.sources.public.clone(),
+            NameLookup::None if switched => Vec::new(),
+            NameLookup::System if self.system_read_is_due() => {
+                let read = system_servers(self.sources.read_system).await;
+                let same = self
+                    .system
+                    .as_ref()
+                    .is_some_and(|(last, _)| same_servers(last, &read));
+                let resolvers = if same {
+                    None
+                } else {
+                    Some(Self::system_resolvers(&read))
+                };
+                self.system = Some((read, Instant::now()));
+                match resolvers {
+                    Some(resolvers) => resolvers,
+                    None => return false,
+                }
+            }
+            NameLookup::Public | NameLookup::None | NameLookup::System => return false,
+        };
+        *self.asked.write().await = Asked { lookup, resolvers };
+        !first
+    }
+
+    fn system_read_is_due(&self) -> bool {
+        self.system
+            .as_ref()
+            .is_none_or(|(_, read_at)| read_at.elapsed() >= self.sources.reread)
+    }
+
+    /// The resolver that asks the computer's servers, none when they cannot
+    /// be read: nobody is asked then, the public services least of all. Said
+    /// once per change, without the addresses.
+    fn system_resolvers(read: &SystemServers) -> Vec<ProviderResolver> {
+        let built = read.as_ref().map_err(Clone::clone).and_then(|servers| {
+            let tcp_only = servers
+                .iter()
+                .map(|server| NameServerConfig::tcp(server.ip))
+                .collect();
+            ProviderResolver::from_name_servers("the computer's", servers.clone(), tcp_only)
+                .map_err(|e| e.to_string())
+        });
+        match built {
+            Ok(resolver) => {
+                info!(
+                    "Names of network addresses are asked of the computer's {} resolver(s)",
+                    resolver.forward_servers.len()
+                );
+                vec![resolver]
+            }
+            Err(e) => {
+                warn!(
+                    "The computer's resolvers cannot be used ({}): no name is looked up until they can",
+                    e
+                );
+                Vec::new()
+            }
+        }
+    }
+}
+
 /// A PTR name, as displayed and in its ASCII form.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PtrName {
@@ -523,7 +732,11 @@ struct PtrName {
 
 #[derive(Debug)]
 pub struct FlodbaddResolver {
-    resolvers: Arc<CustomRwLock<Vec<ProviderResolver>>>,
+    /// Who is to be asked for names. The capture's own, when it follows one
+    /// ([`Self::following`]).
+    setting: Arc<watch::Sender<NameLookup>>,
+    /// Who is asked, as the running task last settled it.
+    asked: Arc<CustomRwLock<Asked>>,
     reverse_dns: Arc<CustomDashMap<IpAddr, ReverseDnsEntry>>,
     resolver_queue: Arc<CustomRwLock<VecDeque<IpAddr>>>,
     /// Reverse names waiting for their forward check.
@@ -537,7 +750,8 @@ pub struct FlodbaddResolver {
 impl FlodbaddResolver {
     pub fn new() -> Self {
         Self {
-            resolvers: Arc::new(CustomRwLock::new(Vec::new())),
+            setting: Arc::new(watch::Sender::new(NameLookup::default())),
+            asked: Arc::new(CustomRwLock::new(Asked::default())),
             reverse_dns: Arc::new(CustomDashMap::new("reverse_dns")),
             resolver_queue: Arc::new(CustomRwLock::new(VecDeque::new())),
             forward_check_queue: Arc::new(CustomRwLock::new(ForwardCheckQueueState::default())),
@@ -553,6 +767,20 @@ impl FlodbaddResolver {
         let mut resolver = Self::new();
         resolver.own_queries = Some(own_queries);
         resolver
+    }
+
+    /// The resolver asks whom `setting` says, and follows it while it runs.
+    pub(crate) fn following(mut self, setting: Arc<watch::Sender<NameLookup>>) -> Self {
+        self.setting = setting;
+        self
+    }
+
+    /// Completes once the setting is no longer `lookup`; never when nobody
+    /// can change it any more.
+    async fn setting_left(setting: &mut watch::Receiver<NameLookup>, lookup: NameLookup) {
+        if setting.wait_for(|now| *now != lookup).await.is_err() {
+            std::future::pending::<()>().await;
+        }
     }
 
     /// The queue of forward checks, when the resolver makes them.
@@ -782,16 +1010,25 @@ impl FlodbaddResolver {
     /// that they do not slow the naming of sessions: one pass of the queue
     /// at a time, then a pause, until asked to stop. A stop abandons the
     /// checks in flight and the queue; their names stay `Pending`.
+    ///
+    /// Only the public services (`resolvers`) are asked, while the setting
+    /// names them. A resolver of the computer can be a program on it that
+    /// asks others in turn: the capture would see that exchange, take its
+    /// answer for one a program had asked for, and read the name as answered.
     async fn forward_check_loop(
         forward_checks: ForwardCheckQueue,
         reverse_dns: Arc<CustomDashMap<IpAddr, ReverseDnsEntry>>,
         resolvers: Vec<ProviderResolver>,
         own: OwnQueries,
         mut stop_rx: watch::Receiver<bool>,
+        mut setting: watch::Receiver<NameLookup>,
     ) {
         loop {
             let checks: Vec<(IpAddr, String)> = {
                 let mut queue = forward_checks.write().await;
+                if *setting.borrow() != NameLookup::Public {
+                    queue.checks.clear();
+                }
                 let take = queue.checks.len().min(MAX_REVERSE_LOOKUPS_PER_PASS);
                 queue.checks.drain(..take).collect()
             };
@@ -799,6 +1036,7 @@ impl FlodbaddResolver {
                 tokio::select! {
                     biased;
                     _ = Self::stop_requested(&mut stop_rx) => break,
+                    _ = Self::setting_left(&mut setting, NameLookup::Public) => {}
                     _ = Self::forward_check_batch(checks, &reverse_dns, &resolvers, &own) => {}
                 }
             }
@@ -862,26 +1100,72 @@ impl FlodbaddResolver {
         marked
     }
 
+    /// Gives the addresses of `ips` still waiting for their lookup back to
+    /// the front of the queue, in their order: their lookup was given up
+    /// because somebody else is to be asked, or nobody.
+    async fn requeue(
+        reverse_dns: &CustomDashMap<IpAddr, ReverseDnsEntry>,
+        resolver_queue: &CustomRwLock<VecDeque<IpAddr>>,
+        ips: Vec<IpAddr>,
+    ) {
+        let mut queue = resolver_queue.write().await;
+        for ip in ips.into_iter().rev() {
+            if reverse_dns
+                .get(&ip)
+                .is_some_and(|entry| entry.domain == "Resolving")
+            {
+                queue.push_front(ip);
+            }
+        }
+    }
+
     pub async fn start(&self) {
-        self.start_with_resolvers(Self::create_resolvers()).await;
+        self.start_with_sources(LookupSources {
+            public: Self::create_resolvers(),
+            read_system: read_system_servers,
+            reread: SYSTEM_SERVERS_REREAD,
+        })
+        .await;
     }
 
     /// [`Self::start`] with the given resolvers instead of the public ones.
-    async fn start_with_resolvers(&self, resolvers: Vec<ProviderResolver>) {
+    #[cfg(test)]
+    async fn start_with_resolvers(&self, public: Vec<ProviderResolver>) {
+        self.start_with_sources(LookupSources {
+            public,
+            read_system: || Err("not read in this test".to_string()),
+            reread: SYSTEM_SERVERS_REREAD,
+        })
+        .await;
+    }
+
+    /// [`Self::start`] with the given sources. The task runs whoever is
+    /// asked, nobody included: it keeps the cache within its bound and
+    /// follows the setting.
+    async fn start_with_sources(&self, sources: LookupSources) {
         if self.resolver_handle.read().await.is_some() {
             warn!("Resolver task is already running");
             return;
         }
 
-        *self.resolvers.write().await = resolvers.clone();
-
         // Spawn resolver task
-        if !resolvers.is_empty() {
+        {
             let resolver_queue = self.resolver_queue.clone();
             let reverse_dns = self.reverse_dns.clone();
             let (stop_tx, mut stop_rx) = watch::channel(false);
             let stop_tx = Arc::new(stop_tx);
-            let resolvers_clone = resolvers.clone();
+            let resolvers = sources.public.clone();
+            let asked = self.asked.clone();
+            let mut setting = self.setting.subscribe();
+            let mut follower = SettingFollower {
+                sources,
+                asked: asked.clone(),
+                followed: None,
+                system: None,
+            };
+            // Settled before the first address can be asked for.
+            let lookup = *setting.borrow();
+            follower.follow(lookup).await;
             let forward_checks = self.forward_checks();
             // The forward checks run only on a resolver that makes them.
             let forward_check_loop = match &self.own_queries {
@@ -890,9 +1174,10 @@ impl FlodbaddResolver {
                     Some(Self::forward_check_loop(
                         self.forward_check_queue.clone(),
                         self.reverse_dns.clone(),
-                        resolvers.clone(),
+                        resolvers,
                         own.clone(),
                         stop_rx.clone(),
+                        self.setting.subscribe(),
                     ))
                 }
                 None => None,
@@ -911,14 +1196,31 @@ impl FlodbaddResolver {
                     // flight are abandoned and the rest of the queue is left
                     // unresolved.
                     loop {
-                        // Take at most one pass of the queue, oldest first
+                        // Who is asked now. An address nobody had a name for
+                        // is asked of somebody else when it is seen again.
+                        let lookup = *setting.borrow();
+                        if follower.follow(lookup).await && lookup != NameLookup::None {
+                            reverse_dns.retain(|_, entry| entry.domain != "Unknown");
+                        }
+                        let resolvers = asked.read().await.resolvers.clone();
+
+                        // Take at most one pass of the queue, oldest first.
+                        // All of it when nobody is to be asked, and none
+                        // while the computer's resolvers cannot be read: the
+                        // addresses wait for them.
                         let to_resolve: Vec<IpAddr> = {
                             let mut queue = resolver_queue.write().await;
-                            let take = queue.len().min(MAX_REVERSE_LOOKUPS_PER_PASS);
+                            let take = match lookup {
+                                NameLookup::None => queue.len(),
+                                _ if resolvers.is_empty() => 0,
+                                _ => queue.len().min(MAX_REVERSE_LOOKUPS_PER_PASS),
+                            };
                             queue.drain(..take).collect()
                         };
                         let to_resolve_len = to_resolve.len();
-                        if to_resolve_len > 0 {
+                        if lookup == NameLookup::None {
+                            Self::mark_unresolved(&reverse_dns, to_resolve);
+                        } else if to_resolve_len > 0 {
                             trace!("Resolving {} IPs", to_resolve_len);
 
                             tokio::select! {
@@ -927,11 +1229,19 @@ impl FlodbaddResolver {
                                     unresolved += Self::mark_unresolved(&reverse_dns, to_resolve);
                                     break;
                                 }
+                                _ = Self::setting_left(&mut setting, lookup) => {
+                                    Self::requeue(&reverse_dns, &resolver_queue, to_resolve).await;
+                                    continue;
+                                }
                                 _ = Self::resolve_batch(
                                     to_resolve.clone(),
                                     &reverse_dns,
-                                    &resolvers_clone,
-                                    &forward_checks,
+                                    &resolvers,
+                                    if lookup == NameLookup::Public {
+                                        &forward_checks
+                                    } else {
+                                        &None
+                                    },
                                 ) => {
                                     info!("Resolved {} IPs", to_resolve_len);
                                 }
@@ -971,6 +1281,7 @@ impl FlodbaddResolver {
                         tokio::select! {
                             biased;
                             _ = Self::stop_requested(&mut stop_rx) => break,
+                            _ = Self::setting_left(&mut setting, lookup) => {}
                             _ = sleep(Duration::from_secs(2)) => {}
                         }
                     }
@@ -1018,6 +1329,22 @@ impl FlodbaddResolver {
     pub async fn add_ip_to_resolver(&self, ip_addr: &IpAddr) {
         // Check if the IP has already been resolved
         if self.reverse_dns.get(ip_addr).is_some() {
+            return;
+        }
+
+        // Nobody is asked: it reads as an address nobody has a name for. A
+        // DNS answer the capture observes still names it.
+        if *self.setting.borrow() == NameLookup::None {
+            self.reverse_dns.insert(
+                *ip_addr,
+                ReverseDnsEntry {
+                    domain: "Unknown".to_string(),
+                    inserted_at: Instant::now(),
+                    forward: false,
+                    forward_check: ForwardCheck::NotReverse,
+                    wire_name: None,
+                },
+            );
             return;
         }
 
@@ -1244,21 +1571,40 @@ impl FlodbaddResolver {
         // For important IPs (e.g., connected servers), try to resolve immediately
         // instead of waiting for the background task
         if is_important {
-            if let Some(resolver) = self.resolvers.read().await.first().cloned() {
+            let mut setting = self.setting.subscribe();
+            let lookup = *setting.borrow();
+            let first = {
+                let asked = self.asked.read().await;
+                // The task has not followed a change yet: the address waits
+                // in the queue for whom it settles on.
+                if asked.lookup == lookup {
+                    asked.resolvers.first().cloned()
+                } else {
+                    None
+                }
+            };
+            if let Some(resolver) = first {
                 // Try immediate resolution in a separate task
                 let ip_copy = *ip;
                 let reverse_dns = self.reverse_dns.clone();
                 let resolvers_vec = vec![resolver];
-                let forward_checks = self.forward_checks();
+                let forward_checks = if lookup == NameLookup::Public {
+                    self.forward_checks()
+                } else {
+                    None
+                };
 
                 tokio::spawn(async move {
-                    Self::perform_reverse_dns_lookup(
-                        ip_copy,
-                        reverse_dns,
-                        resolvers_vec,
-                        forward_checks,
-                    )
-                    .await;
+                    tokio::select! {
+                        biased;
+                        _ = Self::setting_left(&mut setting, lookup) => {}
+                        _ = Self::perform_reverse_dns_lookup(
+                            ip_copy,
+                            reverse_dns,
+                            resolvers_vec,
+                            forward_checks,
+                        ) => {}
+                    }
                 });
             }
         }
@@ -2534,6 +2880,267 @@ mod tests {
         assert_eq!(local.seen.queries(), 0);
         assert!(!resolver.forward_check_queue.read().await.running);
         resolver.stop().await;
+    }
+
+    // ---- Who is asked: the setting (local servers) ----------------------------
+
+    /// A provider on 127.0.0.1 that names every address `ptr_name`, and the
+    /// queries it got.
+    async fn counting_provider() -> (ProviderResolver, u16, Arc<AtomicUsize>) {
+        let queries = Arc::new(AtomicUsize::new(0));
+        let port = udp_dns_server(queries.clone()).await;
+        let provider = ProviderResolver::from_name_servers(
+            "local",
+            vec![localhost(vec![udp_on(port)])],
+            vec![localhost(vec![tcp_on(port)])],
+        )
+        .unwrap();
+        (provider, port, queries)
+    }
+
+    fn address(last: u8) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(203, 0, 113, last))
+    }
+
+    /// Waits until the resolver says `expected` of `ip` (`None`: waiting).
+    async fn named(resolver: &FlodbaddResolver, ip: &IpAddr, expected: &str) {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while resolver.get_resolved_ip(ip).await.as_deref() != Some(expected) {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{ip} never read {expected}"));
+    }
+
+    fn unreadable() -> SystemServers {
+        Err("not read in this test".to_string())
+    }
+
+    /// With `none` nobody is asked, the important addresses included, and an
+    /// address reads like one nobody has a name for. A DNS answer the capture
+    /// observed still names it.
+    #[tokio::test]
+    async fn none_asks_nobody_and_keeps_the_observed_names() {
+        let (public, _, queries) = counting_provider().await;
+        let setting = Arc::new(watch::Sender::new(NameLookup::None));
+        let resolver = FlodbaddResolver::new().following(setting);
+        resolver.start_with_resolvers(vec![public]).await;
+
+        resolver.add_ip_to_resolver(&address(1)).await;
+        resolver.prioritize_resolution(&address(2), true).await;
+        for ip in [address(1), address(2)] {
+            assert_eq!(
+                resolver.get_resolved_ip(&ip).await.as_deref(),
+                Some("Unknown")
+            );
+        }
+        assert_eq!(resolver.resolver_queue_size().await, 0);
+        let observed = CustomDashMap::new("observed");
+        observed.insert(address(1), "seen.example".to_string());
+        assert_eq!(resolver.add_dns_resolutions(&observed), 1);
+        assert_eq!(
+            resolver.get_resolved_name(&address(1)).await,
+            Some(("seen.example".to_string(), DomainResolutionType::Forward))
+        );
+        // Longer than a pass and its pause.
+        sleep(Duration::from_millis(2_500)).await;
+        assert_eq!(queries.load(Ordering::SeqCst), 0);
+        resolver.stop().await;
+    }
+
+    /// `none` while lookups are under way: they are given up at once, the
+    /// queue behind them too, and no query follows. Back to the public
+    /// services, an address that was not looked up is, when it is seen again.
+    #[tokio::test]
+    async fn the_setting_is_followed_while_the_resolver_runs() {
+        let unanswered = Arc::new(AtomicUsize::new(0));
+        let port = silent_udp_dns_server(unanswered.clone()).await;
+        let silent = ProviderResolver::from_name_servers(
+            "silent",
+            vec![localhost(vec![udp_on(port)])],
+            vec![localhost(vec![tcp_on(port)])],
+        )
+        .unwrap();
+        let setting = Arc::new(watch::Sender::new(NameLookup::Public));
+        let resolver = FlodbaddResolver::new().following(setting.clone());
+        let ips: Vec<IpAddr> = (0..=255u8)
+            .map(|i| IpAddr::V4(Ipv4Addr::new(198, 51, 100, i)))
+            .chain((0..44).map(address))
+            .collect();
+        for ip in &ips {
+            resolver.add_ip_to_resolver(ip).await;
+        }
+        resolver.start_with_resolvers(vec![silent]).await;
+        resolver.prioritize_resolution(&address(200), true).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while unanswered.load(Ordering::SeqCst) == 0 {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the public services are asked first");
+
+        let changed = Instant::now();
+        setting.send_replace(NameLookup::None);
+        for ip in ips.iter().chain([&address(200)]) {
+            named(&resolver, ip, "Unknown").await;
+        }
+        assert!(changed.elapsed() < Duration::from_secs(2));
+        assert_eq!(resolver.resolver_queue_size().await, 0);
+        // A query on its way when the setting changed may still arrive; past
+        // that, hickory's own retry of an unanswered one would come after 5 s.
+        sleep(Duration::from_millis(200)).await;
+        let sent = unanswered.load(Ordering::SeqCst);
+        sleep(Duration::from_millis(5_500)).await;
+        assert_eq!(unanswered.load(Ordering::SeqCst), sent);
+        resolver.stop().await;
+
+        let (public, _, queries) = counting_provider().await;
+        let resolver = FlodbaddResolver::new().following(setting.clone());
+        resolver.start_with_resolvers(vec![public]).await;
+        resolver.add_ip_to_resolver(&address(1)).await;
+        named(&resolver, &address(1), "Unknown").await;
+        setting.send_replace(NameLookup::Public);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while resolver.get_resolved_ip(&address(1)).await.is_some() {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("an address nobody was asked about is forgotten");
+        assert_eq!(queries.load(Ordering::SeqCst), 0);
+        resolver.add_ip_to_resolver(&address(1)).await;
+        named(&resolver, &address(1), "host.example").await;
+        resolver.stop().await;
+    }
+
+    /// With `system` the computer's resolver names the addresses, the public
+    /// services get no query, and no name is checked forward.
+    #[tokio::test]
+    async fn system_asks_the_computers_resolvers_only() {
+        static PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+        fn servers() -> SystemServers {
+            Ok(vec![localhost(vec![udp_on(PORT.load(Ordering::SeqCst))])])
+        }
+        let (public, _, public_queries) = counting_provider().await;
+        let (_, port, queries) = counting_provider().await;
+        PORT.store(port, Ordering::SeqCst);
+        let setting = Arc::new(watch::Sender::new(NameLookup::System));
+        let resolver =
+            FlodbaddResolver::with_forward_checks(OwnQueries::new()).following(setting.clone());
+        resolver
+            .start_with_sources(LookupSources {
+                public: vec![public],
+                read_system: servers,
+                reread: SYSTEM_SERVERS_REREAD,
+            })
+            .await;
+        resolver.add_ip_to_resolver(&address(1)).await;
+        resolver.prioritize_resolution(&address(2), true).await;
+        for ip in [address(1), address(2)] {
+            named(&resolver, &ip, "host.example").await;
+            assert_eq!(
+                resolver.reverse_dns.get(&ip).unwrap().forward_check,
+                ForwardCheck::NotChecked
+            );
+        }
+        assert!(queries.load(Ordering::SeqCst) >= 2);
+        assert_eq!(resolver.forward_check_queue_size().await, 0);
+        assert_eq!(public_queries.load(Ordering::SeqCst), 0);
+        resolver.stop().await;
+    }
+
+    /// While the computer's resolvers cannot be read nobody is asked, the
+    /// public services least of all: the addresses wait, and are looked up
+    /// once the resolvers can be read.
+    #[tokio::test]
+    async fn system_never_falls_back_to_the_public_services() {
+        static PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+        fn servers() -> SystemServers {
+            match PORT.load(Ordering::SeqCst) {
+                0 => Err("no network".to_string()),
+                port => Ok(vec![localhost(vec![udp_on(port)])]),
+            }
+        }
+        let (public, _, public_queries) = counting_provider().await;
+        let (_, port, _) = counting_provider().await;
+        let setting = Arc::new(watch::Sender::new(NameLookup::System));
+        let resolver = FlodbaddResolver::new().following(setting);
+        resolver
+            .start_with_sources(LookupSources {
+                public: vec![public],
+                read_system: servers,
+                reread: Duration::from_millis(100),
+            })
+            .await;
+        resolver.add_ip_to_resolver(&address(1)).await;
+        resolver.prioritize_resolution(&address(2), true).await;
+        // Longer than a pass and its pause.
+        sleep(Duration::from_millis(2_500)).await;
+        for ip in [address(1), address(2)] {
+            assert_eq!(resolver.get_resolved_ip(&ip).await, None);
+        }
+        assert_eq!(resolver.resolver_queue_size().await, 2);
+        assert_eq!(public_queries.load(Ordering::SeqCst), 0);
+
+        PORT.store(port, Ordering::SeqCst);
+        for ip in [address(1), address(2)] {
+            named(&resolver, &ip, "host.example").await;
+        }
+        assert_eq!(public_queries.load(Ordering::SeqCst), 0);
+        resolver.stop().await;
+    }
+
+    /// The computer's resolvers, each once. One that cannot be asked, an
+    /// IPv6 link-local address, does not hide the others.
+    #[test]
+    fn a_link_local_resolver_does_not_hide_the_others() {
+        let servers = |text: &str| {
+            usable_servers(resolv_conf_servers(text))
+                .map(|servers| servers.iter().map(|s| s.ip.to_string()).collect::<Vec<_>>())
+        };
+        assert_eq!(
+            servers(
+                "# written by the system\nsearch home\nnameserver fe80::1%en0\n\
+                 nameserver 192.0.2.1\nnameserver 2001:db8::53\nnameserver 192.0.2.1\n"
+            ),
+            Ok(vec!["192.0.2.1".to_string(), "2001:db8::53".to_string()])
+        );
+        for text in [
+            "nameserver fe80::1%en0\n",
+            "nameserver\n",
+            "search home\n",
+            "",
+        ] {
+            assert!(servers(text).is_err(), "{text:?}");
+        }
+    }
+
+    /// The status names the computer's resolvers, or says why they cannot be
+    /// read, for `system` only.
+    #[tokio::test]
+    async fn the_status_reads_the_computers_resolvers_for_system_only() {
+        for lookup in [NameLookup::Public, NameLookup::None] {
+            assert_eq!(
+                name_lookup_status(lookup).await,
+                NameLookupStatus {
+                    lookup,
+                    ..NameLookupStatus::default()
+                }
+            );
+        }
+        let system = name_lookup_status(NameLookup::System).await;
+        assert_eq!(system.lookup, NameLookup::System);
+        assert_ne!(
+            system.system_servers.is_empty(),
+            system.system_error.is_empty(),
+            "{system:?}"
+        );
+        assert_eq!(
+            system_servers(unreadable).await.err().as_deref(),
+            Some("not read in this test")
+        );
     }
 
     // ---- Public resolvers (network) ------------------------------------------

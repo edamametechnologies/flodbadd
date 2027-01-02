@@ -57,12 +57,15 @@ connect probes write `socket_to_process` keyed by the socket pointer;
 task when there is none.
 
 The kernel side cannot resolve an image. `process_info` carries the pid, the
-uid, a username formatted from the uid, and the connecting thread's `comm`,
+uid, a username formatted from the uid, the connecting thread's `comm`,
 which also fills the path slot as a placeholder (and a worker thread's name
-is not the process's). While
-`/proc/<pid>` exists, `l7.rs` replaces name and path with the image from
-`/proc/<pid>/exe` (`enrich_ebpf_l7_from_proc`, a4be01b) and clears the path
-when the link cannot be read, rather than keep a thread name as a path.
+is not the process's), and which processes the pids name: the process's start
+and its parent's pid and start, as they are at the connect ("Which process a
+pid names" below). While `/proc/<pid>` is still that process, `l7.rs`
+replaces name and path with the image from `/proc/<pid>/exe`
+(`l7_of_connecting`). A process that is gone is named by the record of its
+start, and the path is cleared when there is none, rather than keep a thread
+name as a path.
 
 Connection lifetime (since 2026-09-29): on `TCP_CLOSE` the same probe
 deletes the `socket_to_process` row (also for a connect that never got
@@ -102,19 +105,55 @@ then fell back to the softirq context's task).
 | `socket_to_process` | HASH | 65536 | `struct sock *` (u64) -> `process_info`, connect to close (or to a connect call that failed before the handshake) |
 | `connect_in_progress` | LRU_HASH | 16384 | `pid_tgid` -> `struct sock *` of a connect call in progress, for its return probe |
 | `proc_events` | RINGBUF | 262144 bytes (256 KiB) | `proc_event` records |
-| `proc_parent` | HASH | 65536 | child pid -> parent pid |
+| `proc_parent` | HASH | 65536 | child pid -> the process that forked it, pid and start, and when |
 | `proc_tp_cfg` | ARRAY | 1 | Live tracepoint field offsets from the loader |
-| `task_access_cfg` | ARRAY | 1 | Sensor tgid + PTRACE_MODE mask + the resolving thread's tid (`view_tid`) |
+| `task_access_cfg` | ARRAY | 1 | Sensor tgid + PTRACE_MODE mask + the resolving thread's tid (`view_tid`) + the process it looks up (`view_pid`, without BTF) |
+| `process_of_task` | HASH | 32768, 1 with BTF | main thread's task address -> the process, used without BTF only ("Kernels without BTF") |
 | `image_view` | LRU_HASH | 1024 | target tgid -> the image identity the resolving thread's last procfs lookup of it saw, and when (`bpf_ktime_get_ns`) |
 | `net_intent_seen` | LRU_HASH | 8192 | `(tgid, family, proto, port, addr)` -> last-seen ns |
 
-`proc_event` is a fixed 296-byte record (272 until 2.3.4): `kind`, `pid`,
-`ppid`, `uid`, a 256-byte text slot whose meaning depends on `kind` (exec
-path, comm, or the packed network destination), then the image identity:
-`image_ino` (u64), `image_dev`, `image_gen`, `image_valid` and a pad word
-(u32 each). Exec and task-access records fill the identity; the others clear
-it (`image_valid` 0). Kinds are 1 exec, 2 fork, 3 exit, 4 task access, 5 net
-connect. The 256 KiB ring holds about 885 records.
+`proc_event` is a fixed 320-byte record (272 until 2.3.4, 296 until 2.4.3):
+`kind`, `pid`, `ppid`, `uid`, a 256-byte text slot whose meaning depends on
+`kind` (exec path, comm, or the packed network destination), then the image
+identity: `image_ino` (u64), `image_dev`, `image_gen`, `image_valid` (u32
+each). Exec and task-access records fill the identity; the others clear it
+(`image_valid` 0). Then which processes the pids name: `start_ns` and
+`ppid_start_ns` (u64), and, for a task access, whose `ppid` and `uid` slots
+hold the target and the mode, the requester's `requester_uid` and
+`requester_ppid` (u32). Kinds are 1 exec, 2 fork, 3 exit, 4 task access, 5
+net connect. The 256 KiB ring holds about 800 records.
+
+## Which process a pid names
+
+An event names a process by its pid. What the kernel side does not carry (the
+image path, the arguments, the open files) is read from `/proc/<pid>` when the
+event is delivered or, for a session, when it is resolved. By then the
+process may have ended, and its pid may be another program's. So the programs
+record when each process started (`read_process_start`: `start_boottime` of
+the main thread, in nanoseconds on the boot clock), and every read goes
+through `linux_process::ProcessRef`, which takes an answer only when
+`/proc/<pid>/stat` shows that start after the read. The kernel shows the same
+value there in clock ticks, so the comparison is exact.
+
+| Event | Checked against | When it does not hold |
+|---|---|---|
+| Session (connect) | The start of the process and of its parent at the connect | The program and its parent are named by the stream's record of their starts (an absolute path only); arguments, working directory, open files and the grandparent stay empty |
+| Exec | The start of the process, and of the process that forked it (`proc_parent`), or of its parent at the exec when the fork was not seen | No argv digest; the parent's image from the record of its start, else none |
+| Task access | The start of the requester and of the target | Each is named by the record of its start, the requester as not verified; the target else by its `comm`. The requester's parent and uid come from the record itself |
+| Net connect | The time of the connect: the holder of the pid now is the process that connected when it had started by then. Only in the kernel's first pid and time namespaces | No path; the name is the thread's `comm` |
+| A file operation (fanotify) | The time its batch of events was read, in the same way: fanotify gives neither a start nor a time | The record of a process of that pid that had started by then, else no name |
+
+The moment a batch was read is taken from `CLOCK_BOOTTIME`, the clock of those
+starts, and not from `/proc/uptime`, which a container may be shown with its
+own uptime (lxcfs). In a time namespace with a boot offset `/proc` shows every
+start moved by it, and that clock with them: file operations are checked as
+elsewhere. The starts and the times the eBPF programs recorded are not moved:
+there a start matches no process, and nothing is compared by the time of an
+event (`linux_process::in_initial_namespaces`), so nothing is read from `/proc`
+for them.
+
+A kernel that shows no BTF gives the programs no start: there every event is
+checked by time, as the table's net connect ("Kernels without BTF" below).
 
 ## DNS object
 
@@ -157,10 +196,10 @@ on 6.8.0-88-generic (`skc_daddr` 0, `skc_rcv_saddr` 4, `skc_dport` 12,
 `skc_num` 14, `skc_family` 16, `skc_v6_daddr` 56, `skc_v6_rcv_saddr` 72).
 These offsets are stable across the kernels in scope, and the alternative
 would be either vendoring a full generated `vmlinux.h` (megabytes, and a new
-one per architecture) or depending on kernel BTF at load time for the L7
-path, which would lose attribution on every kernel built without BTF. The
-tradeoff is deliberate: the L7 path works without BTF, at the cost of an
-assumption that must be rechecked if `sock_common` ever changes layout.
+one per architecture) or depending on kernel BTF for the addresses of a
+connection, which would lose attribution on every kernel built without BTF.
+The tradeoff is deliberate: a connection is recorded without BTF, at the cost
+of an assumption that must be rechecked if `sock_common` ever changes layout.
 
 **`task_struct` does use CO-RE.** The task-access programs need `tgid` and
 `comm`, and the trimmed `vmlinux.h` has no `task_struct` at all (again, only
@@ -187,10 +226,46 @@ target's, for the resolving thread's own lookups) through
 leaves the identity unread (`image_valid` 0), never a guess. A field the
 running kernel's BTF does not have poisons the relocation, and the verifier
 then refuses the programs that read it: the exec tracepoint and the
-task-access programs. The other programs load on their own. On a kernel
-without BTF no relocation is applied and the reads use the flavours' own
-offsets, which are not the kernel's: the identities are not to be trusted
-there, any more than the task-access `tgid` and `comm` already were.
+task-access programs. The other programs load on their own.
+
+### Kernels without BTF
+
+A kernel can be built without BTF (`CONFIG_DEBUG_INFO_BTF`; Ubuntu 20.04's
+5.8 is one): `/sys/kernel/btf/vmlinux` is not there, and no CO-RE relocation
+can be applied. The loader asks for that file before it loads the object
+(`Btf::from_sys_fs`). When it cannot be read or parsed:
+
+- The object is loaded without its relocations. aya refuses an object that
+  has any when there is nothing to apply them against, so the loader gives it
+  a copy in which the length of the relocation table is 0, at its place in the
+  header of `.BTF.ext` (`without_relocations` in `src/l7_ebpf.rs`). Programs,
+  maps and the object's own BTF are byte for byte the same.
+- The program is told (`kernel_types`, a constant the loader sets before the
+  load: 1 with BTF, 0 without). The compiled offsets are then no kernel's, and
+  nothing is read through them: no start, no parent, no image identity, no
+  `tgid` or `comm` of a task. What a record says comes from the helpers (pid,
+  uid, `comm` and times of the current task) and from what the programs saw
+  themselves.
+- The sensor keeps one state, `KernelTypes` in `src/l7_ebpf.rs`, which says
+  what the times of its records are: the start of each process, or the first
+  moment the program knows at which the process held its pid (its fork, or the
+  event for one forked before the programs attached). The process that holds
+  the pid is then taken when it had started by that moment
+  (`ProcessRef::holding_at`), only in the kernel's first pid and time
+  namespaces.
+- The log says which way was taken, at info, and the status line ends with
+  `process starts and images not read from the kernel (no BTF at
+  /sys/kernel/btf/vmlinux), processes compared by time`.
+
+| | With BTF | Without |
+|---|---|---|
+| Sessions, program starts and ends, net connects | Yes | Yes |
+| A process that still runs: image, arguments, parent, start | By its start | By time |
+| A process that ended before it was read | Named by the record of its start | A session keeps the connecting thread's name, without a path; a start keeps the path the kernel gave, without the digest of its arguments |
+| Parent | The one the kernel holds at the event, or the process that forked it | The process that forked it; of one forked before the programs attached, its parent when it is read |
+| Target of a task access | Read from the task | Known by the address of its main thread: a process seen to exec or fork, and every process that ran when the sensor started (the rundown looks each one up, and the program notes its task). Another one is reported without its pid |
+| Image that made a task access | Checked (`image_verified`) | Not checked: `image_verified` is false |
+| Task access through the BPF LSM | When the kprobe cannot attach | No: an LSM program needs the kernel's BTF |
 
 ## Process-event stream
 
@@ -207,17 +282,19 @@ try-lock and an event that loses it is dropped. Both are counted (`evicted`,
 `dropped_locked` in `process_events::counters()`). Readers take
 `recent(limit)`, `since(since_ms, limit)` (the events at or after a
 timestamp, with the timestamp of the oldest event still held, for a consumer
-in another process that keeps a watermark; 8108961) or
-`latest_exec_image(pid)` (the in-place lookup the fanotify writer resolution
-uses). The per-minute coalescing of repeated task accesses belongs to the
+in another process that keeps a watermark; 8108961), or look one process up
+in place: `recorded_image(pid, start)` (the image of the process that started
+then) and `image_started_by(pid, time)` (the holder of the pid at a time, which
+the fanotify writer resolution uses). The per-minute coalescing of repeated task accesses belongs to the
 macOS sensor; here the in-kernel filters below are what bound the volume.
 
 Exec argv never crosses the kernel boundary. The consumer reads
 `/proc/<pid>/cmdline` at delivery time and stores only a SHA-256 digest plus
-the argument count (invariant I5). A process that is already gone yields
-`None`, which reads as unmeasured rather than empty. An exec's `ppid` is the
-`proc_parent` row when the fork was seen after attach, else the parent in
-`/proc/<pid>/stat`. No environment is read: `runtime_switches` stays `None`
+the argument count (invariant I5). A process that is already gone, or whose
+pid is another one's, yields `None`, which reads as unmeasured rather than
+empty. An exec's `ppid` is the
+`proc_parent` row when the fork was seen after attach, else the parent the
+kernel holds at the exec (`real_parent`). No environment is read: `runtime_switches` stays `None`
 on every Linux event.
 
 The processes already running when the tracepoints attach are recorded by a
@@ -242,19 +319,21 @@ The consumer moves the process-event delivery mark
 ring to empty, to the pass's start less `EBPF_DELIVERY_SLACK_MS`: every record
 committed before the pass began has been read.
 
-Exec and fork events carry `process_start_ms`, the process's start as the
-kernel records it, in milliseconds since the Unix epoch (cd07651). The
-consumer reads it at delivery through `process_events::process_start_ms(pid)`,
-the one function every sensor and every other reader of a live process
-shares. On Linux it adds the start ticks of `/proc/<pid>/stat` (field 22, at
-100 ticks a second) to `btime` of `/proc/stat`, which the reading process
-reads once. Unlike the event's own timestamp the start does not depend on when
+Events carry `process_start_ms`, the process's start as the kernel records
+it, in milliseconds since the Unix epoch (cd07651): an exec, an exit and a
+task access the start the program read, a fork its own time (microseconds
+after the child's start), a net connect the start of the process that passed
+the check above. The value is the one `process_events::process_start_ms(pid)`
+gives for the live process, the one function every other reader of a live
+process shares: the start in ticks (`/proc/<pid>/stat` field 22, 100 a
+second) added to `btime` of `/proc/stat`, which the reading process reads
+once. Unlike the event's own timestamp the start does not depend on when
 the event was delivered, and it stays the same across an exec, so a pid and a
 start together name one process. The boot time is in whole seconds and the
 kernel derives it from the current clock, so two processes reading the same
-start can differ by a second: compare with a tolerance of at least one. A
-process that is already gone yields `None`; exit, task-access and net-connect
-events leave the field unset.
+start can differ by a second: compare with a tolerance of at least one. Until
+2.4.3 the start was read from `/proc` at delivery: a process that was already
+gone had none, and exit, task-access and net-connect events left it unset.
 
 ### Tracepoint records are not layout-stable
 
@@ -274,7 +353,8 @@ The fix (c5e2a44) is to stop hard-coding those offsets. The loader parses
 The two programs then use `bpf_probe_read_kernel` exclusively with zero
 direct context access, so there is no `max_ctx_offset` for the kernel to trip
 on, and they return early while `cfg->valid` is 0. Unreadable tracefs means
-no fork/exit stream, not a failed load.
+no process stream at all (the exec tracepoint cannot attach either), not a
+failed load: see "Containers and tracefs".
 
 ### Task access
 
@@ -284,10 +364,11 @@ open of `/proc/<pid>/mem`, `maps`, `environ`, `auxv`, `stack`. A kprobe on it
 fires on the attempt, before the kernel decides, which is the half an
 observer wants: the attempt that Yama refuses is exactly the interesting one.
 
-Only the requester tgid, the target tgid, the mode bits, the target comm and
-the identity of the requester's image at the access leave the kernel. The
-consumer resolves both images from `/proc`, along with the requester's parent
-and real uid (on the wire the `uid` slot carries the mode word).
+Only the requester's and the target's tgid and start, the requester's parent
+and real uid (on the wire the `uid` slot carries the mode word), the mode
+bits, the target comm and the identity of the requester's image at the access
+leave the kernel. The consumer resolves both images from `/proc`, each of the
+process its start names.
 
 The requester's path is read at delivery, after the access: a requester that
 exec'd another image in between would be named by that image. The consumer
@@ -312,8 +393,8 @@ Two in-kernel filters carry the design (6caca3c):
   `environ` or `cmdline`; it is ambient noise on any desktop and is already
   covered by the procfs open-file route.
 
-The program also drops `target_tgid == 0` and `target == requester`, since
-reading one's own `/proc/self/*` is not cross-process access.
+The program also drops a target without a tgid and `target == requester`,
+since reading one's own `/proc/self/*` is not cross-process access.
 
 The wire field is `task_access_mode` (18d1134), not an overload of
 `argv_len`. The vocabulary is shared by all three platform backends: 1 READ
@@ -389,7 +470,7 @@ below.
 | Marking | Each FIM root, each published store root no FIM root covers, and their subdirectories, breadth-first, no symlink following |
 | Mark cap | 4096 directories, against a kernel default `max_user_marks` of 8192 per user; the start-time walk stops at 3584 and leaves 512 for directories created later |
 | Writer table | Path to writer, 60 s TTL, pruned when it reaches 50,000 entries |
-| Creator table | Created directory to its creator, 15 s TTL, same pruning bound |
+| Creator table | Created directory to its creator, 15 s TTL, same pruning bound; a removed directory's entry is kept 120 s for the events of before |
 | Threads | `fim-fanotify` (writer group), `fim-fanotify-dir` (creation group) |
 | Privilege | `CAP_SYS_ADMIN`; the creation group also needs `CAP_DAC_READ_SEARCH` |
 
@@ -419,16 +500,19 @@ such a root produced no attributed event.
 
 The reader thread resolves the event path by reading
 `/proc/self/fd/<event fd>` and skips events whose pid is its own. Writer
-image resolution is three steps, in order:
+image resolution is three steps, in order, each for a process that had
+started when the batch of events was read (a later one took the pid since):
 
 1. `/proc/<pid>/exe` -- the normal case, writer still alive.
 2. `/proc/<pid>/comm` -- alive but exe unreadable.
-3. The eBPF exec ring -- the writer has already exited.
+3. The eBPF exec ring -- the writer has already exited. Not in a container
+   with process ids of its own: fanotify gives its ids there, the ring the
+   machine's.
 
 Step 3 is the cross-sensor join that actually closes the race. A
 `sh -c 'echo secret > file'` writer is gone before the reader thread wakes,
 so procfs has nothing; the `sched_process_exec` event for that pid still
-carries the image path. The lookup, `process_events::latest_exec_image()`,
+carries the image path. The lookup, `process_events::image_started_by()`,
 searches the ring in place, newest first (e76fb5b): copying the ring out for
 every such event held its lock long enough to drop the sensor's pushes.
 
@@ -444,7 +528,8 @@ therefore replaces the recorded writer only when the file changed after that
 writer's record was read (`close_names_the_writer()`, on the file's
 status-change time, which no process can set). A write through a shared
 mapping reports no `FAN_MODIFY` and still names the process that closes the
-file. Where no writer is on record (the mark landed between the write and the
+file. The store-writer record below takes the same answer: such a close adds
+no row for the closer. Where no writer is on record (the mark landed between the write and the
 close), the closer is taken as before.
 
 `fim::kernel_table_attribution()` reads this table as Tier 1, the same slot
@@ -489,7 +574,9 @@ returns the creator of the nearest directory the group saw created, provided
 that was within `CREATOR_TTL` (15 s). FIM consults it after the exact table
 and sets `writer_inferred` on the event, so a consumer can tell an inferred
 writer from a measured one. The TTL is short on purpose: past it a write in
-that directory is somebody's, not the creator's by assumption.
+that directory is somebody's, not the creator's by assumption. A directory that
+is removed keeps its creator for what was written in it until then: a build
+tool removes its tree before the pass that asks for its files.
 
 The group fails open in three ways, and its counters say which:
 
@@ -648,12 +735,18 @@ the same listing. Each directory is then planned once however many prefixes
 reach it (94327f6); most missing prefixes of a home fall back to the home
 itself, which used to be walked and marked again for each of them.
 
-The reader resolves the opened path from `/proc/self/fd/<event fd>`, the
-image from `/proc/<pid>/exe` and the uid from `/proc/<pid>/status`, then calls
-`record_open()`, which keeps cold-set paths only and drops the sensor's own
-pid and its own image. `recent_for_pid(pid, process_path)` returns what a
-process opened within the TTL, newest first; when the caller knows the image
-it must match the one that did the opens, so a reused pid inherits nothing.
+The reader resolves the opened path from `/proc/self/fd/<event fd>` and, for a
+path of the cold set, the process: the image from `/proc/<pid>/exe`, the uid
+from `/proc/<pid>/status` and the parent, all of a process that had started by
+the time the batch was read (see "Which process a pid names"); one that has
+ended is named, with its parent, by the record of its start. It then calls
+`record_open()`, which drops the sensor's own pid and its own image.
+`recent_for_pid(pid, process_path)` returns what a process opened within the
+TTL, newest first; when the caller knows the image it must match the one that
+did the opens, so a reused pid inherits nothing. `recent_with_opener()` adds
+the program that made the opens, the one that started it, and where each name
+comes from (`LiveProcess` or `ProcessRecord`). Linux has no notion of a
+program responsible for another, so the parent is the only one named.
 As with the process-event ring, a record that meets a contended table is
 dropped and counted (`credential_opens::counters()`) rather than blocking the
 sensor thread, and nothing is written to disk.
@@ -785,13 +878,13 @@ that produces the objects the crate actually embeds.
 | Requirement | Details |
 |---|---|
 | Architecture | `x86_64`, `aarch64` |
-| Kernel (L7 kprobes) | 5.3 minimum, enforced by the loader preflight |
-| Kernel (`proc_events` ringbuf) | 5.8 (`BPF_MAP_TYPE_RINGBUF`) |
+| Kernel | 5.8 (`BPF_MAP_TYPE_RINGBUF`): the L7 object holds the `proc_events` ring buffer and the DNS object `dns_events`, and a kernel without that map type refuses the whole object |
 | Kernel (cgroup links) | 5.7 |
 | BPF-LSM | `CONFIG_BPF_LSM`, `bpf` present in the `lsm=` boot line, and kernel BTF at `/sys/kernel/btf/vmlinux` |
 | fanotify (FIM writer group, credential opens) | `CAP_SYS_ADMIN` |
 | fanotify (FIM creation group) | Kernel 5.9 (`FAN_REPORT_DFID_NAME`), a filesystem that gives file handles, `CAP_DAC_READ_SEARCH` for `open_by_handle_at` |
 | Privileges | root, or `CAP_BPF` + `CAP_SYS_ADMIN`; while `unprivileged_bpf_disabled` is 1 or 2 the loader preflight accepts root only |
+| Kernel BTF (`CONFIG_DEBUG_INFO_BTF`) | Not required; without it processes are told apart by time and images are not checked, see "Kernels without BTF" |
 | Kernel config | `CONFIG_BPF=y`, `CONFIG_BPF_SYSCALL=y` |
 
 ### Loader preflight
@@ -802,7 +895,8 @@ Before touching the object, `Inner::new_with_status()` checks, in order:
    the effective uid is non-zero returns `Disabled: unprivileged_bpf_disabled=N
    and not running as root`.
 2. Kernel version from `uname()` -- below 5.3 returns
-   `Disabled: kernel M.m < 5.3`.
+   `Disabled: kernel M.m < 5.3`. From 5.3 to 5.7 the load is tried and
+   refused (``failed to create map `proc_events` ``): measured on 5.4.
 3. LinuxKit detection (`linuxkit` in the release string) and container
    detection (`/.dockerenv`, or `/docker/`, `/lxc/`, `/containerd/` in
    `/proc/1/cgroup`). Neither aborts the load; both sharpen the message the
@@ -821,7 +915,7 @@ cat /proc/sys/kernel/unprivileged_bpf_disabled
 # 1 = unprivileged BPF disabled (need root)
 # 2 = permanently disabled until reboot
 
-ls -la /sys/kernel/btf/vmlinux        # needed for the BPF-LSM fallback
+ls -la /sys/kernel/btf/vmlinux        # absent: see "Kernels without BTF"
 cat /sys/kernel/security/lsm          # is 'bpf' in the list, and last?
 mount | grep -E 'cgroup2|tracefs|debugfs'
 ```
@@ -832,7 +926,7 @@ mount | grep -E 'cgroup2|tracefs|debugfs'
 |---|---|---|
 | Linux (native) | Yes | All sensors |
 | Linux (VM) | Yes | Lima and similar; the validation environment |
-| Linux (container) | Limited | Needs privileged mode or explicit capabilities |
+| Linux (container) | Limited | Needs privileged mode or explicit capabilities; the program starts need tracefs too, see "Containers and tracefs" |
 | Docker Desktop | No | LinuxKit kernel lacks kprobe support |
 | macOS | No | Endpoint Security instead, see ENDPOINTSECURITY.md |
 | Windows | No | netstat2, with ETW for FIM, see ETW.md |
@@ -849,6 +943,25 @@ services:
     security_opt:
       - seccomp:unconfined
 ```
+
+### Containers and tracefs
+
+Attaching a tracepoint reads its id under `/sys/kernel/tracing`. A container
+has that directory empty, `--privileged` or not, unless tracefs is mounted:
+
+```bash
+docker run --volume /sys/kernel/tracing:/sys/kernel/tracing:ro ...
+```
+
+Without it the kprobes work and the three process tracepoints do not: no
+program start, fork or exit is seen, the processes already running are not
+recorded, the process stream is never marked delivered
+(`process_events::sensor_active` is false), and the status says
+`program starts not seen`. The sensors give the process ids of the machine,
+so in a container with process ids of its own (the default) a session's
+process is not found in `/proc`. With tracefs it is named by the record of
+its start (name and image, no command line and no parent); without it, it
+keeps the name of the thread that connected and has no path.
 
 The fanotify creation group needs `DAC_READ_SEARCH` on top of that list
 (Docker's default capabilities lack it too) and a filesystem that gives file
@@ -882,7 +995,7 @@ the creation group's own counters (`creation_marks_total`,
 `ebpf_support()` returns the composed status. On success:
 
 ```
-Enabled: kernel <release> with tcp_set_state kprobe attached[ (container)][; task access via kprobe|; task access via BPF LSM][; cgroup net-intent observe]
+Enabled: kernel <release> with tcp_set_state kprobe attached[ (container)][; task access via kprobe|; task access via BPF LSM][; cgroup net-intent observe][; program starts not seen (no tracefs on /sys/kernel/tracing)][; process starts and images not read from the kernel (no BTF at /sys/kernel/btf/vmlinux), processes compared by time]
 ```
 
 On failure it is one of the `Disabled: ...` strings above.
@@ -890,7 +1003,11 @@ On failure it is one of the `Disabled: ...` strings above.
 `is_fully_functional()` greps that status for the literal `"kprobe attached"`.
 That is what the integration tests gate on (`tests/ebpf_l7_integration_test.rs`,
 `tests/l7_short_lived_process_test.rs`), so a containerised CI run where the
-kprobe cannot attach skips those tests rather than failing them. The DNS
+kprobe cannot attach skips those tests rather than failing them. A test that
+does nothing says so on the terminal (`SKIPPED`, with the status), and where
+`FLODBADD_REQUIRE_EBPF` is set a test that finds the sensor off fails instead
+(`tests/ebpf_sensor/mod.rs`): set it on a kernel the sensor is expected to run
+on. The DNS
 loader follows the same convention with its own status string
 (`Enabled: kernel <release> with udp_sendmsg[ + sendto][ + IPv6] kprobe attached`).
 
@@ -924,7 +1041,8 @@ Failed to load eBPF program: ... no BTF parsed for object
 ```
 
 BTF was stripped from the object. Check that nothing runs `llvm-strip -g` on
-the `.o`; `build.rs` deliberately does not.
+the `.o`; `build.rs` deliberately does not. The kernel's own BTF is not needed
+("Kernels without BTF").
 
 ```
 Failed to load eBPF program: map error: failed to create map `socket_to_process` with code -1

@@ -223,7 +223,8 @@ Three entry points, all of which answer nothing when ES is unavailable:
   the sockets of every ES-known pid in turn, which was the dominant cost of the helper
   daemon on macOS.
 - `l7_for_pid(pid)` is the row as the table holds it now: image, argv, user, parent and
-  grandparent, and `spawned_from_tmp` from the process, parent and grandparent image paths.
+  grandparent, and `spawned_from_tmp` from their image paths and scripts
+  (`SessionL7::note_ancestor_scripts`, the rule every source shares).
   The eager path ends in it, and the L7 caches re-read an entry through it after an exec.
 - `enrich_session_l7(pid, &mut l7)` fills in only the fields the base resolution left empty
   or left as a placeholder (`/proc/`-prefixed paths, `pid-` names, `uid-` usernames). It
@@ -420,7 +421,7 @@ The ES handler pushes into the cross-platform ring in `src/process_events.rs`:
 
 | Kind | Source event | Notes |
 |---|---|---|
-| `Exec` | `NOTIFY_EXEC` | Carries `signing_id`, `team_id`, `is_platform_binary` from the kernel message, plus `argv_sha256` and `argv_len`, and `runtime_switches` from the environment the message carries |
+| `Exec` | `NOTIFY_EXEC` | Carries `signing_id`, `team_id` (both only while the message's code signing flags hold the signature valid and no debugger is attached, `l7_macos::signature_vouches`), `is_platform_binary` from the kernel message, plus `argv_sha256` and `argv_len`, and `runtime_switches` from the environment the message carries |
 | `Fork` | `NOTIFY_FORK` | No argv (the child has not exec'd). The child's `signing_id`, `team_id` and `is_platform_binary` from the message: it runs its parent's code until it execs |
 | `Exit` | `NOTIFY_EXIT` | Name, path and parent from the removed process-table row, or from the message when the row is missing. Signing id and team id from the row when it holds them, else from the message; `is_platform_binary` from the message |
 | `TaskAccess` | `NOTIFY_GET_TASK` / `NOTIFY_GET_TASK_READ` | `target_pid` and `target_process_path` name the victim; `task_access_mode` is 2 for the control port and 1 for the read-only port. Coalesced (below) |
@@ -567,7 +568,13 @@ Each attempt to configure a client (`credential_open_configure`):
    client does not subscribe. An inverted client with nothing muted would deliver nothing,
    never every open on the machine, so a failed mute fails closed.
 4. `subscribe(NOTIFY_OPEN)`. The handler calls
-   `credential_opens::record_open(pid, euid, image, path)`.
+   `credential_opens::record_open(pid, euid, opener, path)`. The opener is the image the
+   message names (`OpenEvent`) and the programs it acted for, named by the process table
+   (`ProcessRecord`): the one the message holds responsible (`responsible_audit_token`) and
+   the one that started it (its row's parent, else the message's). A program without a row is
+   left out, and so are launchd, which starts every application, and a responsible program
+   whose row is younger than the opener's: the system keeps naming a process that has ended,
+   and its pid may be another's by then.
 
 A refusal at step 2, 3 or 4 is a refused configuration: the client is deleted and a new one
 asked for, on the backoff of a refused creation (10 seconds doubling to 5 minutes).
@@ -580,7 +587,8 @@ processes, each entry expiring after the published `credential_opens.open_ttl_se
 whose image changed loses what the previous image opened, so a reused pid inherits nothing.
 Nothing is written to disk.
 
-Readers call `credential_opens::recent_for_pid(pid, image)`. Once the client is subscribed,
+Readers call `credential_opens::recent_for_pid(pid, image)`, or `recent_with_opener` for the
+same paths and the opener. Once the client is subscribed,
 its prefixes stay as the successful attempt resolved them: a home created later is watched
 after the next start of the process.
 

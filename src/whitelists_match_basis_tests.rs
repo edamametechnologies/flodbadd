@@ -111,6 +111,15 @@ fn expected_basis(
     Some((basis, read_as_unnamed))
 }
 
+/// The position of the first endpoint of `name` the previous matcher matches.
+fn expected_index(model: &Whitelists, name: &str, session: &SessionInfo) -> Option<usize> {
+    let endpoints = model.get_all_endpoints(name, &mut HashSet::new()).ok()?;
+    let fields = SessionFields::of(session);
+    endpoints
+        .iter()
+        .position(|endpoint| previous_endpoint_matches_fields(&fields, endpoint).0)
+}
+
 /// `Whitelists::match_session` as it was before the basis.
 fn previous_match_session(
     model: &Whitelists,
@@ -347,6 +356,12 @@ fn the_matcher_decides_as_before_on_random_inputs() {
                 assert_eq!(now, previous, "{name} {session:?}");
                 assert_eq!((c, r), previous, "{name} {session:?}");
                 assert_eq!(basis.is_some(), c);
+                let (_, _, entry) = model.match_session_with_entry(name, &session);
+                assert_eq!(
+                    entry.map(|entry| entry.index),
+                    expected_index(&model, name, &session),
+                    "{name} {session:?}"
+                );
                 let expected = expected_basis(&model, name, &session);
                 assert_eq!(
                     basis,
